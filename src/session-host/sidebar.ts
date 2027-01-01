@@ -151,6 +151,8 @@
  * actual-written picker frame (`settleSavedPickerRender`) and Delete the
  * written confirmation. Delete hints and acceptance follow the OWNER's live
  * delete exposure only. This module still performs no IO: Main transports.
+ * `sidebar-saved-picker` owns all of this; the controller only lends it the pane,
+ * keyboard fences, and request ids, and keeps its public contract for Main.
  *
  * Settings -> Review settings (issue #653) is a configuration vessel only: the
  * pane renders the screens of the ONE shared persisted settings transaction
@@ -169,6 +171,12 @@
  * and changes no focus or ownership; the settled consent-frame API above is
  * unchanged.
  *
+ * `sidebar-peer-interaction` owns the whole Network interaction: the pane and
+ * its menus, drafts, text fields, and confirmations, and the written frames that
+ * authorize them. This controller keeps the one canonical snapshot, focus and
+ * pane placement, the native text field, and the keyboard fences, and its public
+ * contract for Main.
+ *
  * Stable DTO/API surface for future root-host phases: `SidebarItem`,
  * `SidebarAction`, `SidebarControllerOptions`, `SidebarMainOwnerKey`, and
  * `SidebarController` with the getters/setters documented below. Internal
@@ -179,7 +187,6 @@ import {
   getKeybindings,
   isKeyRelease,
   isKeyRepeat,
-  Input,
   type AutocompleteProvider,
   type KeyId,
   matchesKey,
@@ -207,7 +214,6 @@ import {
   type WorkspaceCreation,
 } from "./workspace-creation";
 import {
-  completeNativeMouseEvent,
   hostCaretEvent,
   hostListPointerEvent,
   nativeMouseHandled,
@@ -255,17 +261,12 @@ import {
   type TerminalDiagnosticsWarningView,
 } from "./terminal-diagnostics";
 import {
-  describePeerUiStorage,
   type PeerConsentPresentation,
-  type PeerSavedUiAction,
   type PeerStorageRepairPresentation,
   type PeerUiAction,
-  type PeerUiConsent,
   type PeerUiHost,
   type PeerUiSnapshot,
-  type PeerUiTrustedPeer,
 } from "./peer-ui-protocol";
-import { isOwnerSavedWindowFacts, type OwnerSavedWindowFacts } from "./network/peer-saved";
 import { isSavedRowRecovery, type SavedRowRecovery } from "./network/peer-recover";
 import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
 import { LoggingPane, type DisplayedLoggingPane } from "./sidebar-logging-pane";
@@ -279,16 +280,15 @@ import {
   sanitizeCount,
   type SidebarNativeCliTarget,
 } from "./sidebar-dto-fields";
+import { PEER_CONSENT_ALERT_ROWS, peerConsentAlertLines } from "./sidebar-peer-consent-review";
+import { PEER_LABEL_MAX_CODEPOINTS } from "./sidebar-peer-form-rules";
 import {
-  PEER_ADDRESS_MAX_CODEPOINTS,
-  PEER_LABEL_MAX_CODEPOINTS,
-  peerHostFieldError,
-  peerLabelFieldError,
-  peerListenDraftFromSettings,
-  peerPortFieldError,
-} from "./sidebar-peer-form-rules";
-import { PeerRepairPane } from "./sidebar-peer-repair-pane";
-import { PEER_MAX_CONSENTS, copyPeerSnapshot, type SidebarPeerHost } from "./sidebar-peer-snapshot";
+  PeerInteraction,
+  type PeerPointerMap,
+  type PeerScene,
+  type PeerTransition,
+} from "./sidebar-peer-interaction";
+import { copyPeerSnapshot, type SidebarPeerHost } from "./sidebar-peer-snapshot";
 import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
@@ -297,11 +297,8 @@ import {
   printableOf,
   sameSettingsPaneRow,
   validHitGeometry,
-  wrapBoundedField,
-  wrapExactField,
   wrapHintLines,
   wrapRow,
-  wrapSentenceLines,
   type DisplayedSettingsRow,
   type SettingsPaneRow,
 } from "./sidebar-pane-support";
@@ -346,22 +343,50 @@ import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-co
 import { parseHostObservation, type HostObservation } from "./host-observation";
 import { formatHostResourceRows, wrapHostResourceRow } from "./host-resources-view";
 import {
-  SAVED_CAPTION_MAX_CODEPOINTS,
-  SAVED_WORKSPACE_MAX_CODEPOINTS,
-  appendSavedPaneTail,
-  formatSavedKeyHint,
-  projectSavedQueryLine,
-  savedHostRow,
-  savedListLine,
-  savedNoticeLines,
-  savedPaneLayout,
-  savedQueryRow,
-  savedVisibleTop,
-  type SavedViewPaint,
-} from "./sidebar-saved-view";
+  openQueryInput,
+  placeQueryInputCaret,
+  queryInputKeyHint,
+  renderQueryInputLine,
+} from "./sidebar-query-input";
+import type { RemoteSavedEntryIntent } from "./sidebar-remote-saved-authority";
+import type { SavedDestination } from "./sidebar-saved-host";
+import {
+  SavedPicker,
+  type DisplayedSavedHost,
+  type DisplayedSavedQuery,
+  type DisplayedSavedRows,
+  type SavedPickerTransition,
+} from "./sidebar-saved-picker";
+import type {
+  SidebarRemoteSavedContext,
+  SidebarRemoteSavedWindowFacts,
+  SidebarSavedAction,
+  SidebarSavedPickerAction,
+  SidebarSavedPickerHost,
+  SidebarSavedPickerPresentation,
+  SidebarSavedQueryInput,
+  SidebarSavedRow,
+} from "./sidebar-saved-types";
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
 export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
+export {
+  REMOTE_SAVED_DELETE_OFF_NOTICE,
+  REMOTE_SAVED_DISCONNECTED_NOTICE,
+  REMOTE_SAVED_HOST_CHANGED_NOTICE,
+  REMOTE_SAVED_NO_RUN_NOTICE,
+  REMOTE_SAVED_OTHER_RUN_NOTICE,
+  REMOTE_SAVED_UNCERTAIN_NOTICE,
+  REMOTE_SAVED_UNSUPPORTED_NOTICE,
+  REMOTE_SAVED_UNWRITTEN_NOTICE,
+  type SidebarRemoteSavedContext,
+  type SidebarRemoteSavedWindowFacts,
+  type SidebarSavedPickerAction,
+  type SidebarSavedPickerHost,
+  type SidebarSavedPickerPresentation,
+  type SidebarSavedQueryInput,
+  type SidebarSavedRow,
+} from "./sidebar-saved-types";
 
 /** One roster row: a top-level snapshot of one host-owned instance. */
 export interface SidebarItem {
@@ -525,48 +550,6 @@ interface HostResourcesView {
   retired?: boolean;
 }
 
-/**
- * One saved-conversation row for the deliberate picker (issue 323): identity
- * and canonical caption only. Never a transcript, tool argument, question
- * text, or credential — the read-only listing API guarantees that shape.
- */
-export interface SidebarSavedRow {
-  readonly id: string;
-  readonly file: string;
-  readonly caption: string;
-  /**
-   * The exact recorded workspace (cwd) for this saved conversation, when the
-   * catalog supplied one. Display-only metadata: it never affects admission,
-   * ordering, or the opaque id/file. Absent/empty means "unavailable".
-   */
-  readonly cwd?: string;
-}
-
-export type SidebarSavedPickerAction =
-  | "tui.select.confirm"
-  | "tui.select.cancel"
-  | "tui.select.up"
-  | "tui.select.down"
-  | "app.session.delete"
-  | "app.session.deleteNoninvasive";
-
-/** A native pi-tui single-line Input and the shared native keybinding matcher. */
-export interface SidebarSavedQueryInput {
-  getValue(): string;
-  handleInput(data: string): void;
-  render(width: number): string[];
-  matches(data: string, action: SidebarSavedPickerAction): boolean;
-  keys?(action: SidebarSavedPickerAction): readonly string[];
-  /**
-   * Optional native caret placement (#714): the pinned Input's own public
-   * `handleMouse`, which maps a left press on its single row through its own
-   * horizontal scroll window. Absent: the query stays keyboard-only.
-   */
-  handleMouse?(event: TextFieldMouseEvent): TextFieldMouseResult | undefined;
-  dispose(): void;
-  readonly notice?: string;
-}
-
 /** Actions the sidebar asks the backend to perform. */
 export type SidebarAction =
   | { readonly type: "forward"; readonly data: string }
@@ -690,22 +673,6 @@ export type SidebarAction =
   | { readonly type: "detach-view" }
   | { readonly type: "edit"; readonly id: string; readonly nativeSession: SessionHostNativeSession }
   | { readonly type: "edit-owned-codex"; readonly id: string }
-  /** Open the saved-conversation picker and list the shared native catalog. */
-  | { readonly type: "saved-list"; readonly requestId: number }
-  /** Re-list after a successful saved-file deletion without losing the query. */
-  | { readonly type: "saved-refresh"; readonly requestId: number; readonly pickerId: number }
-  /** Query changes are resolved only from Main's current branded catalog. */
-  | { readonly type: "saved-search"; readonly pickerId: number; readonly revision: number; readonly query: string }
-  /** Drop Main's private catalog/search references when this pane is dismissed. */
-  | { readonly type: "saved-dismiss"; readonly pickerId: number }
-  /** Synchronous Main-side eligibility check before opening a confirmation. */
-  | { readonly type: "saved-delete-prepare"; readonly pickerId: number; readonly requestId: number; readonly id: string; readonly file: string; readonly revision: number }
-  /** Confirmed deletion of the frozen, prevalidated target. */
-  | { readonly type: "saved-delete"; readonly pickerId: number; readonly requestId: number; readonly id: string; readonly file: string; readonly revision: number }
-  /** Cancel an outstanding listing (dismiss or shutdown); Main aborts its signal. */
-  | { readonly type: "saved-cancel"; readonly requestId: number }
-  /** Deliberately open one listed conversation as a new independently owned child. */
-  | { readonly type: "saved-open"; readonly requestId: number; readonly file: string; readonly sessionId: string }
   /**
    * One deliberate LOCAL New submission. `backend` and `nativeCliTarget` are
    * present only when the operator actually chose a native provider in the New
@@ -874,88 +841,11 @@ export type SidebarAction =
    */
   | PeerUiAction
   /**
-   * Remote Saved picker intents for the selected owner host. They are a closed,
-   * separate family: no remote row or action ever becomes a local `saved-open`,
-   * `saved-delete*`, `saved-search`, or `saved-list`, even when its id, file, or
+   * Saved picker intents. Local and remote are closed, separate families: no
+   * remote row or action ever becomes a local one, even when its id, file, or
    * caption equals a local one.
    */
-  | PeerSavedUiAction;
-
-/**
- * The Saved picker's current Host choice, as drawn. Local is the default at
- * every opening. A remote choice carries the exact observed owner run (or null),
- * whether the destination is still connected, and the OWNER's descriptive Saved
- * support and live delete exposure. Display facts only; nothing here is authority.
- */
-export type SidebarSavedPickerHost =
-  | { readonly kind: "local" }
-  | {
-      readonly kind: "remote";
-      readonly hostId: string;
-      readonly label: string;
-      readonly hostRunId: string | null;
-      readonly connected: boolean;
-      readonly supported: boolean;
-      readonly deleteExposed: boolean | null;
-    };
-
-/**
- * Read-only description of the remote Saved picker for Main: the exact picker,
- * query revision and text, selected destination/run, the bound owner
- * catalog/result (when one completed), the FULL result total, the absolute
- * selection, the bounded retained windows, and the newest outstanding read
- * request ids. It is a view, never authority.
- */
-export interface SidebarRemoteSavedContext {
-  readonly pickerId: number;
-  readonly revision: number;
-  readonly query: string;
-  readonly hostId: string;
-  readonly hostRunId: string | null;
-  readonly catalogId: string | undefined;
-  readonly resultId: string | undefined;
-  readonly total: number | undefined;
-  readonly issueCount: number;
-  readonly selectedIndex: number;
-  readonly windows: readonly { readonly offset: number; readonly length: number }[];
-  readonly pendingReads: readonly number[];
-}
-
-/**
- * The one remote Saved picker frame the last complete render drew: the exact
- * picker/revision/host/run/catalog/result, the absolute selection, the pane
- * geometry, and every completely drawn row's absolute index and opaque owner
- * entry id (loading placeholders are never drawn rows). Main captures it beside
- * the composed frame and settles it through `settleSavedPickerRender` ONLY when
- * its writer reports that exact frame written; until then no Resume or
- * Delete-prepare can be emitted from it.
- */
-export interface SidebarSavedPickerPresentation {
-  readonly renderToken: number;
-  /**
-   * Monotonic Saved view epoch this frame was drawn under. Every actual
-   * selection change, new query/result, Host or run change, and eviction of the
-   * selected row advances it, so a frame (or an operation frozen from it) can
-   * never regain authority by returning to identical values.
-   */
-  readonly viewEpoch: number;
-  readonly pickerId: number;
-  readonly revision: number;
-  readonly hostId: string;
-  readonly hostRunId: string;
-  readonly catalogId: string;
-  readonly resultId: string;
-  readonly total: number;
-  readonly selectedIndex: number;
-  readonly selectedEntryId: string | undefined;
-  readonly deleteExposed: boolean;
-  readonly cols: number;
-  readonly rows: number;
-  readonly drawn: readonly { readonly paneRow: number; readonly index: number; readonly entryId: string }[];
-}
-
-/** The completed owner window facts the sidebar accepts (the wire's `window` fact set). */
-export type SidebarRemoteSavedWindowFacts = Extract<OwnerSavedWindowFacts, { readonly kind: "window" }>;
+  | SidebarSavedAction;
 
 /**
  * Main's answer to one `new-form-native-refresh` request.
@@ -1750,134 +1640,6 @@ interface DisplayedRosterRegion {
   readonly entry: SidebarEntry;
 }
 
-interface DisplayedSavedRow {
-  readonly paneRow: number;
-  readonly index: number;
-  readonly entry: SidebarSavedRow;
-  /**
-   * Present ONLY for a row of the selected REMOTE owner: the opaque owner handles
-   * that are its sole operation identity. A local row never carries it, and a
-   * remote row is never matched to anything by its display id, file, or caption.
-   */
-  readonly remote?: RemoteSavedRowIdentity;
-}
-
-interface DisplayedSavedRows {
-  readonly cols: number;
-  readonly rows: number;
-  readonly entries: readonly DisplayedSavedRow[];
-  /** Remote picker frame token of the render that drew these rows (remote only). */
-  readonly renderToken?: number;
-}
-
-/** Opaque owner identity of one remote Saved row. Never a path or a local id. */
-interface RemoteSavedRowIdentity {
-  readonly hostId: string;
-  readonly hostRunId: string;
-  readonly catalogId: string;
-  readonly resultId: string;
-  readonly entryId: string;
-}
-
-/** One cached owner row: its opaque entry handle plus the exact display row. */
-interface RemoteSavedRow {
-  readonly entryId: string;
-  readonly row: SidebarSavedRow;
-}
-
-/** One bounded contiguous window of ONE owner result, at its absolute offset. */
-interface RemoteSavedWindow {
-  readonly offset: number;
-  readonly rows: readonly RemoteSavedRow[];
-}
-
-/** One read intent this picker emitted and still awaits. */
-interface RemoteSavedReadIntent {
-  readonly requestId: number;
-  readonly kind: "list" | "search" | "window";
-  readonly revision: number;
-  readonly hostRunId: string;
-  readonly catalogId: string | undefined;
-  readonly resultId: string | undefined;
-  readonly offset: number;
-  readonly count: number;
-}
-
-/**
- * The selected remote host's picker state. Only the CURRENT owner result is
- * kept, as at most `REMOTE_SAVED_MAX_WINDOWS` bounded windows: nothing
- * accumulates a whole catalog, a history, or another host's rows. Host identity
- * is never copied here: it stays the picker's one canonical `savedHost` choice.
- */
-interface RemoteSavedState {
-  /** Owner run the bound catalog (and any outstanding result read) belongs to. */
-  catalog: { readonly hostRunId: string; readonly catalogId: string } | undefined;
-  result: {
-    readonly resultId: string;
-    readonly total: number;
-    readonly issueCount: number;
-  } | undefined;
-  windows: RemoteSavedWindow[];
-  /** Outstanding list/search that defines the next result (newest only). */
-  resultRead: RemoteSavedReadIntent | undefined;
-  /** Outstanding window reads of the current result (bounded, newest last). */
-  windowReads: RemoteSavedReadIntent[];
-}
-
-/**
- * One frozen remote entry operation (Resume, Delete-prepare, or the Delete it
- * confirms): the exact picker, query revision, destination, run, owner
- * catalog/result/entry handles, the absolute index it was drawn at, the drawn
- * frame token, and the display row the operator saw (text only, never identity).
- */
-interface RemoteSavedOperation {
-  readonly pickerId: number;
-  readonly requestId: number;
-  readonly revision: number;
-  readonly hostId: string;
-  readonly hostRunId: string;
-  readonly catalogId: string;
-  readonly resultId: string;
-  readonly entryId: string;
-  /** Absolute result index of the acted-on entry (a press may name a non-selected drawn row). */
-  readonly index: number;
-  /** The selection when the operation was frozen; a press never moves it. */
-  readonly selectedIndex: number;
-  /** Saved view epoch the operation was frozen under; any advance retires it for good. */
-  readonly viewEpoch: number;
-  readonly renderToken: number;
-  readonly row: SidebarSavedRow;
-  readonly hostLabel: string;
-}
-
-/** The current remote picker frame candidate (writer receipt pending until settled). */
-interface SavedPickerCandidate {
-  readonly token: number;
-  readonly identity: string;
-  readonly presentation: SidebarSavedPickerPresentation;
-  written: boolean;
-}
-
-/** One Host choice the Saved picker's Host line can name. */
-interface SavedHostOption {
-  readonly kind: "local" | "remote";
-  readonly hostId: string;
-  readonly label: string;
-  readonly hostRunId: string | null;
-  readonly connected: boolean;
-  readonly supported: boolean;
-  readonly deleteExposed: boolean | null;
-}
-
-interface SavedDeleteContext {
-  readonly pickerId: number;
-  readonly requestId: number;
-  readonly id: string;
-  readonly file: string;
-  readonly revision: number;
-  readonly row: SidebarSavedRow;
-}
-
 interface DisplayedRoster {
   readonly signature: string;
   readonly heights: ReadonlyMap<string, number>;
@@ -2170,15 +1932,13 @@ export interface SidebarCreateFormPresentation {
  * frame the operator saw.
  */
 interface DisplayedFormHostRow {
-  /** Which form-slot pane drew this Host line: the New form or the Saved picker. */
-  readonly pane: "new" | "saved";
   readonly cols: number;
   readonly rows: number;
   readonly row: number;
   readonly valueStart: number;
   readonly valueEnd: number;
   readonly optionKey: string;
-  /** New-form generation, or the Saved picker id that drew the line. */
+  /** New-form generation that drew the line. */
   readonly formGeneration: number;
 }
 
@@ -2283,20 +2043,6 @@ interface DisplayedFormTextField {
 }
 
 /**
- * The Saved picker's native query Input exactly as one complete render wrote
- * it (#714): the picker and Input instance it belonged to, the pane geometry,
- * the written row, and the Input's own rendered row.
- */
-interface DisplayedSavedQuery {
-  readonly pickerId: number;
-  readonly input: SidebarSavedQueryInput;
-  readonly cols: number;
-  readonly rows: number;
-  readonly region: NativeTextFieldRegion;
-  readonly source: string;
-}
-
-/**
  * The review-settings screen exactly as one complete render wrote it (#653 on
  * the #714 foundation): the open, screen, view revision, and render token of
  * that frame, the pane geometry, and the written region of the screen
@@ -2349,87 +2095,6 @@ interface ReviewListPress {
   dragged: boolean;
 }
 
-/** One remote roster row exactly as the coordinator projected it (display only). */
-type PeerRosterRow = SidebarRemoteRosterRow;
-
-/**
- * The semantic state one actionable network row's ordinary Enter action reads:
- * a flat list of primitives captured with the row when the pane renders it.
- *
- * Toggles act on the opposite of the state that was drawn, and Apply rows send
- * the local drafts that were shown, so a captured pointer target must bind the
- * intent itself and not merely the row's stable key. Otherwise a snapshot or a
- * draft change behind an unwritten frame could make a press run the opposite
- * action or send values the operator never saw. A press whose intent no longer
- * matches refuses instead of reinterpreting the row.
- */
-type PeerPaneRowIntent = readonly (string | number | boolean | null)[];
-
-/** The row kinds whose Enter action changes state rather than showing information. */
-type PeerActionRowKind =
-  | "toggle-hosting"
-  | "edit-bind-host"
-  | "edit-bind-port"
-  | "apply-hosting"
-  | "toggle-auto"
-  | "toggle-bell"
-  | "toggle-viewer-input"
-  | "toggle-history-delete"
-  | "toggle-remote-review-settings"
-  | "toggle-bidirectional-sync"
-  | "toggle-relay-hosts"
-  | "toggle-allow-host-relay"
-  | "toggle-inter-session-communication"
-  | "repair-storage"
-  | "add-host"
-  | "edit-add-label"
-  | "edit-add-host"
-  | "edit-add-port"
-  | "apply-add"
-  | "edit-host-address"
-  | "apply-edit-host";
-
-/** Selectable network-panel rows; remote rows are a separate typed kind. */
-type PeerPaneRow =
-  | {
-      readonly kind: PeerActionRowKind;
-      readonly key: string;
-      readonly intent: PeerPaneRowIntent;
-    }
-  | { readonly kind: "host"; readonly key: string; readonly host: PeerUiHost }
-  /** Drawn per-destination entry into that one destination's address edit. */
-  | { readonly kind: "edit-host"; readonly key: string; readonly host: PeerUiHost }
-  | { readonly kind: "trusted"; readonly key: string; readonly peer: PeerUiTrustedPeer }
-  | { readonly kind: "consent"; readonly key: string; readonly consent: PeerUiConsent }
-  | {
-      readonly kind: "remote";
-      readonly key: string;
-      readonly hostId: string;
-      readonly hostLabel: string;
-      readonly rosterState: "current" | "stale";
-      readonly row: PeerRosterRow;
-      readonly relayLabel?: string;
-      readonly backendReported?: boolean;
-    };
-
-/**
- * One bounded network field editor: an explicit listen value, or exactly one
- * part of the local Add-destination draft. A purpose never edits two fields.
- */
-type PeerFieldPurpose = "bind-host" | "bind-port" | "add-label" | "add-host" | "add-port" | "edit-host";
-
-/** Which Add-destination part a purpose edits; undefined for a listen field. */
-function peerAddFieldOf(purpose: PeerFieldPurpose): "label" | "host" | "port" | undefined {
-  if (purpose === "add-label") return "label";
-  if (purpose === "add-host") return "host";
-  if (purpose === "add-port") return "port";
-  return undefined;
-}
-
-function peerAddFieldLabel(field: "label" | "host" | "port"): string {
-  return field === "label" ? "Destination name" : field === "host" ? "Host" : "Port";
-}
-
 /**
  * One drawn Network opt-in highlight (#788): the token the sidebar minted for
  * the exact selected opt-in row, its complete text, intent, and geometry. Main
@@ -2438,43 +2103,6 @@ function peerAddFieldLabel(field: "label" | "host" | "port"): string {
  */
 export interface SidebarPeerOptInPresentation {
   readonly renderToken: number;
-}
-
-interface DisplayedPeerOptIn {
-  readonly token: number;
-  readonly identity: string;
-}
-
-type PeerOptInRowKind =
-  | "toggle-bidirectional-sync"
-  | "toggle-relay-hosts"
-  | "toggle-allow-host-relay"
-  | "toggle-inter-session-communication";
-
-function isPeerOptInRowKind(kind: PeerPaneRow["kind"]): kind is PeerOptInRowKind {
-  return kind === "toggle-bidirectional-sync" || kind === "toggle-relay-hosts" || kind === "toggle-allow-host-relay"
-    || kind === "toggle-inter-session-communication";
-}
-
-interface DisplayedPeerRows {
-  readonly cols: number;
-  readonly rows: number;
-  readonly signature: string;
-  readonly selectedKey: string | undefined;
-  readonly entries: readonly DisplayedPeerRow[];
-}
-
-/**
- * One network-menu row paired with the pane row it was actually drawn on, so a
- * pointer target is the written geometry and row identity rather than an index
- * a later snapshot could reinterpret. `complete` is true only when the written
- * row carries its entire text at this geometry; an actionable row that needed
- * truncation authorizes nothing.
- */
-interface DisplayedPeerRow {
-  readonly paneRow: number;
-  readonly row: PeerPaneRow;
-  readonly complete: boolean;
 }
 
 /** Exact rows and geometry of the last complete Settings or Theme render. */
@@ -2693,36 +2321,6 @@ const REVIEW_SETTINGS_NOT_DRAWN_NOTICE = "Review settings changed or are not com
 const REVIEW_SETTINGS_SAVE_MATCH = (data: string): boolean => matchesKey(data, "ctrl+s");
 const REVIEW_SETTINGS_SGR = /\x1b\[([0-9;]*)m/g;
 
-/** Immutable, latched consent identity: snapshot reordering never retargets it. */
-interface PeerConsentLatch {
-  readonly id: string;
-  readonly kind: "incoming" | "server-key";
-  readonly label: string;
-  readonly fingerprint: string;
-  readonly endpoint: string | null;
-  readonly requestedAt: number;
-  readonly expiresAt: number;
-}
-
-/**
- * The exact candidate frame: latched identity + semantic decision + geometry +
- * the control positions/bytes actually emitted. `identity` names the semantic
- * target; `key` additionally covers the rendered lines so any content or
- * position change (for example a notice shifting Approve/Deny) mints a new
- * token instead of silently inheriting the previous written proof.
- */
-interface DisplayedPeerConsent {
-  readonly identity: string;
-  readonly key: string;
-  readonly token: number;
-  readonly consentId: string;
-  readonly choice: "approve" | "deny";
-  readonly cols: number;
-  readonly rows: number;
-  readonly approveRow: number;
-  readonly denyRow: number;
-}
-
 /**
  * Frozen remote-close target: the minimal owner identity a Close names plus the
  * bounded display labels of the card the operator actually saw. The labels are
@@ -2751,58 +2349,6 @@ interface DisplayedRemoteClose {
   readonly target: FrozenRemoteCloseTarget;
 }
 
-function peerPaneRowIdentity(row: PeerPaneRow): readonly unknown[] {
-  switch (row.kind) {
-    case "host":
-      return [row.key, row.kind, row.host.id, row.host.state, row.host.roster.state,
-        row.host.roster.rows === null ? null : row.host.roster.rows.length,
-        row.host.reconnectSuppressed, row.host.previouslyConnected];
-    // The drawn Edit address row names exactly one destination endpoint, so a
-    // destination removed or re-addressed behind the written frame can never be
-    // retargeted by a press that was captured for it.
-    case "edit-host":
-      return [row.key, row.kind, row.host.id, row.host.host, row.host.port];
-    case "trusted":
-      return [row.key, row.kind, row.peer.id, row.peer.hasInboundGrant];
-    case "consent":
-      return [row.key, row.kind, row.consent.id, row.consent.kind, row.consent.expiresAt];
-    case "remote":
-      return [row.key, row.kind, row.hostId, row.rosterState, row.row.id, row.row.lifecycle,
-        row.row.hasLiveProcess];
-    default:
-      // Actionable rows bind their drawn semantic intent, so a captured pointer
-      // target can never run the opposite or unseen action.
-      return [row.key, row.kind, row.intent];
-  }
-}
-
-/** True when a captured drawn row still names the same current pane target. */
-function samePeerPaneRow(a: PeerPaneRow, b: PeerPaneRow): boolean {
-  return JSON.stringify(peerPaneRowIdentity(a)) === JSON.stringify(peerPaneRowIdentity(b));
-}
-
-/**
- * True when a captured pointer map is still the map the pane currently draws:
- * the same pane geometry, the same drawn ordering, and every written row still
- * on its own written pane row. Row identity alone is not enough — a stable key
- * that scrolled, reordered, or re-flowed to a different row would otherwise let
- * an old coordinate activate whatever now sits under it.
- */
-function sameDisplayedPeerRows(
-  captured: DisplayedPeerRows,
-  current: DisplayedPeerRows,
-): boolean {
-  if (captured.cols !== current.cols || captured.rows !== current.rows
-    || captured.signature !== current.signature
-    || captured.entries.length !== current.entries.length) return false;
-  return captured.entries.every((entry, index) => {
-    const live = current.entries[index];
-    return live !== undefined && entry.paneRow === live.paneRow
-      && entry.complete === live.complete
-      && samePeerPaneRow(entry.row, live.row);
-  });
-}
-
 /**
  * True when two drawn scrollbar tracks are the same lane: same column, same
  * window rows, same thumb size, same representable range. The thumb's CURRENT
@@ -2827,10 +2373,9 @@ function sameScrollbarTrack(
 function mouseAuthorizationKey(
   roster: DisplayedRoster | undefined,
   saved: DisplayedSavedRows | undefined,
-  peer: DisplayedPeerRows | undefined,
-  consent: DisplayedPeerConsent | undefined,
-  consentRendered: boolean,
+  network: PeerPointerMap,
   formHost: DisplayedFormHostRow | undefined,
+  savedHost: DisplayedSavedHost | undefined,
   formProvider: DisplayedFormProviderRow | undefined,
   settings: DisplayedSettingsRows | undefined,
   theme: DisplayedThemePane | undefined,
@@ -2869,20 +2414,19 @@ function mouseAuthorizationKey(
     // Network-panel targets and the consent dialog's decision geometry are part
     // of the authorization identity: a presentation captured from a frame with
     // different peer/consent targets can never authorize the current one.
-    peer: peer === undefined ? null : [peer.cols, peer.rows, peer.signature,
-      peer.entries.map((entry) => [entry.paneRow, ...peerPaneRowIdentity(entry.row)])],
-    consent: consent === undefined || !consentRendered ? null : [
-      consent.token, consent.consentId, consent.choice, consent.cols, consent.rows,
-      consent.approveRow, consent.denyRow,
-    ],
-    // The New form's Host line is a written pointer target like every other
-    // host-owned row: its drawn row, value span, and option list are part of
-    // the authorization identity, so a moved or re-labeled control needs its
-    // own written boundary.
-    formHost: formHost === undefined ? null : [
-      formHost.pane, formHost.cols, formHost.rows, formHost.row, formHost.valueStart, formHost.valueEnd,
-      formHost.optionKey, formHost.formGeneration,
-    ],
+    peer: network.rowTargets,
+    consent: network.consentTarget,
+    // The Host line of the New form or the Saved picker is a written pointer
+    // target like every other host-owned row: its drawn row, value span, and
+    // option list are part of the authorization identity, so a moved or
+    // re-labeled control needs its own written boundary. One render draws at most one.
+    formHost: formHost !== undefined
+      ? ["new", formHost.cols, formHost.rows, formHost.row, formHost.valueStart, formHost.valueEnd,
+        formHost.optionKey, formHost.formGeneration]
+      : savedHost !== undefined
+        ? ["saved", savedHost.cols, savedHost.rows, savedHost.row, savedHost.valueStart, savedHost.valueEnd,
+          savedHost.optionKey, savedHost.pickerId]
+        : null,
     // The New form's Provider line is the same kind of written pointer target:
     // its drawn row, value span, and exact option list belong to this identity.
     formProvider: formProvider === undefined ? null : [
@@ -2927,95 +2471,6 @@ function mouseAuthorizationKey(
 
 function regionIdentity(region: NativeTextFieldRegion): readonly number[] {
   return [region.left, region.top, region.width, region.rows, region.firstRow, region.height];
-}
-
-const DEFAULT_SAVED_ACTION_KEYS: Readonly<Record<SidebarSavedPickerAction, readonly string[]>> = {
-  "tui.select.confirm": ["enter"],
-  "tui.select.cancel": ["escape", "ctrl+c"],
-  "tui.select.up": ["up"],
-  "tui.select.down": ["down"],
-  "app.session.delete": ["ctrl+d"],
-  "app.session.deleteNoninvasive": ["ctrl+backspace"],
-};
-
-function defaultSavedActionMatch(data: string, action: SidebarSavedPickerAction): boolean {
-  let manager: ReturnType<typeof getKeybindings> | undefined;
-  try { manager = getKeybindings(); } catch { /* native defaults below */ }
-  if (manager !== undefined) {
-    try {
-      const source = manager as unknown as { matches(data: string, action: string): boolean; getDefinition?: (id: string) => unknown };
-      if (source.getDefinition?.(action) !== undefined) return source.matches(data, action);
-    } catch { /* use a bounded default action chord */ }
-  }
-  return (DEFAULT_SAVED_ACTION_KEYS[action] ?? []).some((key) => matchesKey(data, key as KeyId));
-}
-
-function createDefaultSavedQueryInput(): SidebarSavedQueryInput {
-  const input = new Input();
-  input.focused = true;
-  return {
-    getValue: () => input.getValue(),
-    handleInput: (data) => input.handleInput(data),
-    handleMouse: (event) => input.handleMouse(completeNativeMouseEvent(event)),
-    render: (width) => input.render(width),
-    matches: defaultSavedActionMatch,
-    keys: (action) => {
-      let manager: ReturnType<typeof getKeybindings> | undefined;
-      try { manager = getKeybindings(); } catch { /* native defaults below */ }
-      try {
-        const getKeys = (manager as unknown as { getKeys?: (id: string) => string[] } | undefined)?.getKeys;
-        const keys = getKeys?.call(manager, action);
-        if (Array.isArray(keys) && keys.length > 0) return keys;
-      } catch { /* use the built-in Pi defaults */ }
-      return DEFAULT_SAVED_ACTION_KEYS[action] ?? [];
-    },
-    dispose: () => {
-      input.focused = false;
-      input.setValue("");
-    },
-  };
-}
-
-function sanitizeSavedRows(rows: readonly SidebarSavedRow[]): SidebarSavedRow[] {
-  const accepted: SidebarSavedRow[] = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
-    if (!row || typeof row.id !== "string" || row.id.length === 0
-      || typeof row.file !== "string" || row.file.length === 0
-      || typeof row.caption !== "string") continue;
-    accepted.push({
-      id: row.id,
-      file: row.file,
-      caption: sanitizeBounded(row.caption, SAVED_CAPTION_MAX_CODEPOINTS),
-      ...(typeof row.cwd === "string" && row.cwd.length > 0
-        ? { cwd: sanitizeBounded(row.cwd, SAVED_WORKSPACE_MAX_CODEPOINTS) }
-        : {}),
-    });
-  }
-  return accepted;
-}
-
-/**
- * The common picker row for one REMOTE owner entry, built by the same copy rule
- * `sanitizeSavedRows` applies to a local row: the owner's session id becomes the
- * row id and its saved file path is kept exactly (it is display identity only,
- * never resolved, opened, or used as authority here), while the caption and
- * recorded workspace take the same bounded presentation copy. An empty `cwd` is
- * "unavailable", exactly like a local row without a recorded workspace. Unlike a
- * local catalog copy, no entry is ever dropped: a remote window is positional, so
- * every index of the owner result stays aligned.
- */
-function remoteSavedDisplayRow(entry: {
-  readonly sessionId: string;
-  readonly file: string;
-  readonly caption: string;
-  readonly cwd: string;
-}): SidebarSavedRow {
-  return {
-    id: entry.sessionId,
-    file: entry.file,
-    caption: sanitizeBounded(entry.caption, SAVED_CAPTION_MAX_CODEPOINTS),
-    ...(entry.cwd.length > 0 ? { cwd: sanitizeBounded(entry.cwd, SAVED_WORKSPACE_MAX_CODEPOINTS) } : {}),
-  };
 }
 
 // The pinned matcher knows legacy F1-F12 packets but not parameterized CSI
@@ -3149,27 +2604,6 @@ export function cloneWorkspaceUnsupportedNotice(hostLabel: string): string {
  */
 export const CLONE_WORKSPACE_INVALID_NOTICE =
   "Git clone needs a valid HTTPS or SSH repository URL and an optional branch or tag; nothing was sent";
-/**
- * Fixed, bounded notices for the selected-host Saved picker. Each states only
- * what this side knows locally; none claims an owner outcome, a retry, a
- * reconnect, a cancellation, or a path, and no raw error text is shown.
- */
-export const REMOTE_SAVED_UNWRITTEN_NOTICE =
-  "That Saved list is not the displayed list; nothing was sent";
-export const REMOTE_SAVED_HOST_CHANGED_NOTICE =
-  "That host disconnected or its owner run changed; its Saved list was cleared and nothing was requested";
-export const REMOTE_SAVED_UNSUPPORTED_NOTICE =
-  "That host does not offer Saved history; nothing was requested";
-export const REMOTE_SAVED_NO_RUN_NOTICE =
-  "That host's owner run was not observed; nothing was requested";
-export const REMOTE_SAVED_DISCONNECTED_NOTICE =
-  "That host is disconnected; nothing was requested";
-export const REMOTE_SAVED_DELETE_OFF_NOTICE =
-  "That host does not allow remote history deletion; nothing was deleted";
-export const REMOTE_SAVED_OTHER_RUN_NOTICE =
-  "The remote host reported a different owner run; nothing was selected";
-export const REMOTE_SAVED_UNCERTAIN_NOTICE =
-  "UNCERTAIN: the remote request may have been handed off; outcome unknown";
 /** The one Host line of the New form names Local until the operator changes it. */
 const NEW_FORM_LOCAL_HOST_LABEL = "Local";
 /** The New form's one provider selection line (only when the host offers one). */
@@ -3248,17 +2682,6 @@ const NATIVE_ROW_RESUME_AFFORDANCE = "  Resume (enter to resume)";
 const REMOTE_CARD_COLLAPSED_ROWS = CARD_COLLAPSED_ROWS + 1;
 const REMOTE_CARD_EXPANDED_ROWS = CARD_EXPANDED_ROWS + 1;
 const ACTIVITY_INPUT_MAX_CODEPOINTS = 400;
-/**
- * Remote Saved window sizing reuses the EXISTING metadata-lane bounds instead of
- * inventing a business limit: a request asks for at least one lane page
- * (`maxRowsPerPage`, 32) and at most one transfer's row bound
- * (`maxSnapshotRows`, 4096), otherwise the drawn list height. The owner may
- * still return a shorter honest prefix when its byte budget is reached.
- */
-const REMOTE_SAVED_PAGE_ROWS = 32;
-const REMOTE_SAVED_MAX_WINDOW_ROWS = 4096;
-/** At most the current window and its neighbours are retained (no catalog accumulation). */
-const REMOTE_SAVED_MAX_WINDOWS = 3;
 const ERROR_TEXT_MAX_CODEPOINTS = 300;
 const OWNED_CODEX_RENAME_REFUSED_NOTICE = "Codex rename not sent; reopen Edit from the current row";
 const ROSTER_MIN_COLS = 12;
@@ -3304,17 +2727,6 @@ const ENTRY_DIAGNOSTICS_KEY = "terminal-diagnostics";
 const REMOTE_ENTRY_KEY_PREFIX = "remote:";
 /** Fixed height of the host-owned terminal diagnostics warning entry. */
 const DIAGNOSTICS_ENTRY_ROWS = 3;
-/**
- * Fixed height of the prominent incoming-consent band: heading, name, key
- * fingerprint, origin endpoint, remaining human window, and the review hint.
- * The band is reserved OUTSIDE the scrolling roster so it stays visible while
- * later rows are selected; it never collapses into a tiny indicator. Main also
- * reserves bounded compositor rows when a form or confirmation obscures this
- * roster notice; that notification surface grants no approval authority.
- */
-const PEER_CONSENT_ALERT_ROWS = 6;
-const PEER_FINGERPRINT_MAX_CODEPOINTS = 256;
-const PEER_ENDPOINT_MAX_CODEPOINTS = 512;
 const DIAGNOSTICS_CLEARED_NOTICE = "Terminal warning cleared; the diagnostics log was kept";
 const ITEM_KEY_PREFIX = "item:";
 
@@ -3968,89 +3380,6 @@ function peerHostRosterRunId(host: PeerUiHost): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-/**
- * The hosts Network destination management draws and acts on (#788): the saved
- * direct destinations when the coordinator reports them separately, otherwise
- * the logical hosts (an older coordinator's single list). Owner operations never
- * use this; they always read `hosts`.
- */
-function peerManagedHosts(snapshot: PeerUiSnapshot): readonly PeerUiHost[] | null {
-  return snapshot.savedHosts ?? snapshot.hosts;
-}
-
-/** A logical host with no endpoint of its own (`host: ""`, `port: 0`). */
-function peerHostRouteOnly(host: PeerUiHost): boolean {
-  return host.host.length === 0 && host.port === 0;
-}
-
-/**
- * Fixed text and wiring for the Network opt-in rows: the three #788 rows and
- * the #1020 inter-session communication opt-in. `scope` is optional fixed help
- * drawn on its own non-selectable line directly under the control, before any
- * activation: the longest variant that fits the pane width is used, and a row
- * whose scope cannot be drawn is incomplete and authorizes nothing. It is never
- * derived from session, host, or message data.
- */
-const PEER_NETWORK_OPT_IN_TEXT: Readonly<Record<PeerOptInRowKind, {
-  readonly label: string;
-  readonly compact: string;
-  readonly setting: "bidirectionalSyncEnabled" | "relayHostsEnabled" | "allowHostRelay"
-    | "interSessionCommunicationEnabled";
-  readonly command: "peer-bidirectional-sync" | "peer-relay-hosts" | "peer-allow-host-relay"
-    | "peer-inter-session-communication";
-  readonly scope: readonly string[] | null;
-  /**
-   * Optional short request notice replacing the generic one, so a narrow pane
-   * keeps room for the row and its scope help after a toggle.
-   */
-  readonly requested: string | null;
-}>> = Object.freeze({
-  "toggle-bidirectional-sync": Object.freeze({
-    label: "Allow bidirectional host synchronization",
-    compact: "Bidirectional sync",
-    setting: "bidirectionalSyncEnabled",
-    command: "peer-bidirectional-sync",
-    scope: null,
-    requested: null,
-  }),
-  "toggle-relay-hosts": Object.freeze({
-    label: "Relay hosts from other machines",
-    compact: "Relay hosts",
-    setting: "relayHostsEnabled",
-    command: "peer-relay-hosts",
-    scope: null,
-    requested: null,
-  }),
-  "toggle-allow-host-relay": Object.freeze({
-    label: "Allow host relay",
-    compact: "Host relay",
-    setting: "allowHostRelay",
-    command: "peer-allow-host-relay",
-    scope: null,
-    requested: null,
-  }),
-  "toggle-inter-session-communication": Object.freeze({
-    label: "Allow inter-session communication",
-    compact: "Inter-session comms",
-    setting: "interSessionCommunicationEnabled",
-    command: "peer-inter-session-communication",
-    scope: Object.freeze([
-      "Only top-level sessions on this host or over connections authorized in both directions",
-      "Same host or two-way authorized connections only",
-      "Same host or two-way authorized",
-    ]),
-    requested: "Inter-session change requested",
-  }),
-});
-
-/** Indent of an opt-in row's scope help line, beneath the row's own text. */
-const PEER_SCOPE_HELP_INDENT = "    ";
-
-/** Fixed scope-help variants for a Network pane row, or null when it has none. */
-function peerPaneRowScope(row: PeerPaneRow): readonly string[] | null {
-  return isPeerOptInRowKind(row.kind) ? PEER_NETWORK_OPT_IN_TEXT[row.kind].scope : null;
-}
-
 function assertPaneDimension(value: number, max: number, label: "cols" | "rows"): void {
   if (!Number.isSafeInteger(value) || value < 1 || value > max) {
     throw new Error(
@@ -4154,76 +3483,11 @@ export class SidebarController {
    * incoming-consent alert, and no remote rows exist at all.
    */
   private peerUiSnapshot: PeerUiSnapshot | undefined;
-  /** Highlighted network-panel row key (kept across snapshot updates). */
-  private peerSelectedKey: string | undefined;
-  private peerPaneTop = 0;
-  /** Exact rows/geometry drawn by the last complete network-panel render. */
-  private peerDisplay: DisplayedPeerRows | undefined;
-  /** The drawn Network opt-in highlight candidate (#788), if any. */
-  private peerOptInDisplay: DisplayedPeerOptIn | undefined;
-  /** Token of the opt-in candidate Main's writer actually wrote. */
-  private peerOptInWrittenToken: number | undefined;
-  /**
-   * Bumped whenever opt-in authority is revoked (for example a terminal reflow):
-   * a pointer map captured before the bump can never toggle an opt-in, even when
-   * the geometry and row identities later match again.
-   */
-  private peerOptInPointerEpoch = 0;
-  private nextPeerOptInToken = 1;
-  private peerPaneError: string | undefined;
-  /** Local, fixed notice describing a requested action (never claimed success). */
-  private peerPaneNotice: string | undefined;
-  /** Unsaved explicit listen address/port drafts; no default port is invented. */
-  private peerBindHostDraft = "";
-  private peerBindPortDraft = "";
-  private peerBindDirty = false;
-  /** Unsaved Add-destination drafts. */
-  private peerAddDraft = { label: "", host: "", port: "" };
-  /** True while the Add-destination field menu replaces the network rows. */
-  private peerAddMenuOpen = false;
-  /**
-   * Frozen destination whose address is being edited, captured from the row the
-   * operator activated: its id plus the exact saved endpoint the form drew. A
-   * later snapshot never retargets it, and the emitted command carries that
-   * endpoint so the coordinator can refuse a destination that changed meanwhile.
-   */
-  private peerEditTarget: {
-    readonly hostId: string;
-    readonly label: string;
-    readonly host: string;
-    readonly port: number;
-  } | undefined;
-  /** Unsaved address draft for the open destination edit; address only. */
-  private peerEditHostDraft = "";
-  /** True while the destination address-edit menu replaces the network rows. */
-  private peerEditMenuOpen = false;
-  private peerFieldTarget: { readonly purpose: PeerFieldPurpose } | undefined;
-  /** Frozen destination-removal target; later snapshots never retarget it. */
-  private peerRemoveTarget: { readonly hostId: string; readonly label: string; readonly endpoint: string } | undefined;
-  /** Frozen receiving-revocation target; independent of the outgoing direction. */
-  private peerRevokeTarget: { readonly peerId: string; readonly label: string; readonly fingerprint: string } | undefined;
-  /** True only while the complete remove/revoke warning was drawn. */
-  private peerConfirmDisplayed = false;
-  /** Latched incoming consent identity; never replaced in place by a newer request. */
-  private peerConsentLatch: PeerConsentLatch | undefined;
-  private peerConsentChoice: "approve" | "deny" = "deny";
-  /** Current candidate consent frame (identity + decision + geometry). */
-  private peerConsentDisplay: DisplayedPeerConsent | undefined;
-  /** True only while the last render drew this exact complete consent dialog. */
-  private peerConsentRendered = false;
-  /** Token Main reported as actually written; the ONLY decision authority. */
-  private peerConsentWrittenToken: number | undefined;
-  private peerConsentTokenSequence = 1;
-  /** Bounded local notice shown inside the consent dialog (never a decision). */
-  private peerConsentLocalNotice: string | undefined;
-  /** The storage repair confirmation: its latch, choice, drawing, keys, and written receipt. */
-  private readonly peerRepairPane: PeerRepairPane;
-  private savedQueryInput?: SidebarSavedQueryInput;
+  /** The Network pane, its forms and confirmations, and what each written frame authorizes (#482). */
+  private readonly peer: PeerInteraction;
   private formField?: SessionHostTextField;
   /** The form field's drawn region from the last complete form render (#714). */
   private formTextFieldDisplays: readonly DisplayedFormTextField[] = [];
-  /** The Saved query's drawn row from the last complete picker render (#714). */
-  private savedQueryDisplay: DisplayedSavedQuery | undefined;
   /** The review-settings screen's drawn rows from the last complete render (#653, #714). */
   private reviewSettingsScreenDisplay: DisplayedReviewSettingsScreen | undefined;
   /**
@@ -4437,6 +3701,8 @@ export class SidebarController {
   private themeNoticeValue: string | undefined;
   /** The Theme picker's selection, drawn rows, and outstanding save. */
   private readonly themePane: ThemePane;
+  /** The Saved-conversation picker and its delete confirmation, local and remote (#323). */
+  private readonly savedPicker: SavedPicker;
   /** Highlighted row of the Settings submenu (one of the SettingsRowKey ids). */
   private settingsSelectedKey: string | undefined;
   /** Exact rows/geometry drawn by the last complete Settings-submenu render. */
@@ -4448,10 +3714,6 @@ export class SidebarController {
    * entered from Settings and keeps its existing direct-to-roster behavior.
    */
   private settingsPaneReturn = false;
-  /** Outstanding saved-conversation listing request (issue 323). */
-  private pendingSavedList: { readonly requestId: number } | undefined;
-  /** Deliberate saved-open in flight; late results are fenced by requestId. */
-  private pendingSavedOpen: { readonly requestId: number } | undefined;
   /** #922: the one paired-host recovery whose settlement may still open its row here. */
   private pendingRemoteRecovery:
     | { readonly requestId: number; readonly hostId: string; readonly hostRunId: string; readonly rowId: string }
@@ -4479,67 +3741,8 @@ export class SidebarController {
   private pendingRetryFence:
     | { readonly requestId: number; readonly id: string }
     | undefined;
-  private savedRows: SidebarSavedRow[] = [];
-  private savedPickerId: number | undefined;
-  private savedQueryRevision = 0;
-  private savedQueryNotice: string | undefined;
-  private pendingSavedDeleteCheck: SavedDeleteContext | undefined;
-  private savedDeleteTarget: SavedDeleteContext | undefined;
-  private savedDeleteOperation: SavedDeleteContext | undefined;
-  private savedDeleteConfirmationDisplayed = false;
-  private savedDeleteConfirmationRenderToken: number | undefined;
-  private nextSavedDeleteConfirmationRenderToken = 1;
   /** Held native action packets remain consumed across cancel, dismiss, or focus changes. */
-  private savedActionClaims: Array<(data: string) => boolean> = [];
-  private savedIssueCount = 0;
-  private savedError: string | undefined;
-  private savedSelectedIndex = 0;
-  private savedListTop = 0;
-  /**
-   * The exact saved rows (id|file) fully drawn by the last valid picker render.
-   * A saved-open is refused unless the highlighted tuple is in this set, so a
-   * too-small fallback or an undrawn/hidden row can never be opened. Invalidated
-   * on fallback, dismissal, and catalog replacement.
-   */
-  private displayedSavedRows: DisplayedSavedRows | undefined;
-  /**
-   * The Saved picker's one Host choice. Local at every opening; an ACTUAL change
-   * re-mints the picker identity and clears the query and every result. `label`
-   * is a bounded display copy kept for a destination a later observation stopped
-   * listing; identity is the saved `hostId` plus the DTO's exact owner run.
-   */
-  private savedHost:
-    | { readonly kind: "local" }
-    | { readonly kind: "remote"; readonly hostId: string; readonly label: string } = { kind: "local" };
-  /** True only while the Saved picker's Host line owns the picker's keyboard focus. */
-  private savedHostFocused = false;
-  /** Present exactly while the Saved Host choice is remote (closed discriminator). */
-  private remoteSaved: RemoteSavedState | undefined;
-  /** Remote picker frame drawn by the last complete render (writer receipt pending). */
-  private savedPickerCandidate: SavedPickerCandidate | undefined;
-  private savedPickerTokenSequence = 1;
-  /**
-   * Monotonic Saved view epoch. It only ever increases, so authority retired by
-   * a selection, query, result, Host, run, or eviction change can never be
-   * revived by values that later compare equal again.
-   */
-  private savedViewEpoch = 0;
-  /** Last drawn Saved list height; sizes remote windows within the existing bounds. */
-  private savedLastListRows = REMOTE_SAVED_PAGE_ROWS;
-  /** Bounded notice for a failed or invalidated remote read (cleared on success). */
-  private remoteSavedNotice: string | undefined;
-  /** Deliberate remote Resume in flight; late results are fenced by the exact request. */
-  private pendingRemoteSavedResume: RemoteSavedOperation | undefined;
-  /** Remote Delete prepare awaiting the owner's answer (never a confirmation). */
-  private pendingRemoteSavedDeleteCheck: RemoteSavedOperation | undefined;
-  /** Frozen remote Delete target while its confirmation is open. */
-  private remoteSavedDeleteTarget: RemoteSavedOperation | undefined;
-  /** The confirmed remote Delete that was emitted and still awaits its outcome. */
-  private remoteSavedDeleteOperation: RemoteSavedOperation | undefined;
-  /** Newest live owner delete exposure Main reported for the selected host/run. */
-  private remoteSavedPolicyOverlay:
-    | { readonly hostId: string; readonly hostRunId: string; readonly deleteExposed: boolean | null }
-    | undefined;
+  private heldActionClaims: Array<(data: string) => boolean> = [];
   private editTarget?: EditFormTarget;
   private workspaceDraft: string;
   private editDraft = "";
@@ -4620,10 +3823,7 @@ export class SidebarController {
     | "quit"
     | "stop-remove"
     | "saved-delete"
-    | "peer-consent"
-    | "peer-remove"
-    | "peer-revoke"
-    | "peer-repair"
+    | "network"
     | "remote-close" = "quit";
   /** Frozen stop target id; later navigation never retargets the confirmation. */
   private stopRemoveTargetId: string | undefined;
@@ -4753,7 +3953,7 @@ export class SidebarController {
     this.hostResourcesAvailable = options.hostResourcesAvailable ?? false;
     this.loggingSettings = this.settingsAvailable ? options.logging : undefined;
     this.shortcutPane = this.createShortcutPane();
-    this.peerRepairPane = this.createPeerRepairPane();
+    this.peer = this.createPeerInteraction();
     this.loggingPane = this.createLoggingPane(options.loggingOverrides ?? {});
     this.themeId = options.theme === undefined ? DEFAULT_SIDEBAR_THEME : parseSidebarThemeId(options.theme);
     this.palette = sidebarPaletteFor(this.themeId);
@@ -4770,6 +3970,7 @@ export class SidebarController {
     this.cloneWorkspaceSupported = options.cloneWorkspaceSupported === true;
     this.createTextField = options.createTextField;
     this.createSavedQueryInput = options.createSavedQueryInput;
+    this.savedPicker = this.createSavedPicker();
     this.reviewSettingsHost = options.reviewSettings;
     this.now = options.now ?? (() => Date.now());
     this.getSessionOrder = typeof options.getSessionOrder === "function"
@@ -4839,20 +4040,6 @@ export class SidebarController {
       : { kind: "remote", hostId: owner.hostId, hostRunId: owner.hostRunId, rowId: owner.rowId };
   }
 
-  /** Opaque identity of the currently open Saved picker, when one owns the pane. */
-  get savedPickerRequestId(): number | undefined {
-    return this.formKind === "saved" || this.confirmPurpose === "saved-delete" ? this.savedPickerId : undefined;
-  }
-
-  /** Current native Input query; never copied into display rows or persisted state. */
-  get savedQuery(): string {
-    return this.savedQueryInput?.getValue() ?? "";
-  }
-
-  get savedQueryRevisionNumber(): number {
-    return this.savedQueryRevision;
-  }
-
   /** True only for the Saved-file confirmation; this is a placement signal, not an input-focus alias. */
   get savedDeleteConfirmationActive(): boolean {
     return this._visible && this._focus === "confirm" && this.confirmPurpose === "saved-delete";
@@ -4865,8 +4052,7 @@ export class SidebarController {
    * it is never an input-focus alias and grants no consent authority.
    */
   get peerConsentConfirmationActive(): boolean {
-    return this._visible && this._focus === "confirm" && this.confirmPurpose === "peer-consent"
-      && this.peerConsentLatch !== undefined;
+    return this.networkDialogShown() && this.peer.openDialog === "consent";
   }
 
   /**
@@ -4875,12 +4061,7 @@ export class SidebarController {
    * confirmation slot; it never authorizes a repair.
    */
   get peerRepairConfirmationActive(): boolean {
-    return this.peerRepairPane.active;
-  }
-
-  /** Opaque token for the last fully rendered Saved-delete warning candidate. */
-  get savedDeleteConfirmationRenderTokenNumber(): number | undefined {
-    return this.savedDeleteConfirmationRenderToken;
+    return this.networkDialogShown() && this.peer.openDialog === "repair";
   }
 
   /**
@@ -4990,41 +4171,71 @@ export class SidebarController {
     return "confirmation-opened";
   }
 
-  /** Revoke Saved-delete display authority before any focus, target, or geometry invalidation. */
-  invalidateSavedDeleteConfirmationDisplay(): void {
-    this.savedDeleteConfirmationDisplayed = false;
-    this.savedDeleteConfirmationRenderToken = undefined;
+  // --- Saved-conversation picker: pure API for Main. ---
+  //
+  // None of these performs IO, sends anything, or grants authority. Main feeds
+  // facts in and receives intents out, and every owner re-checks its own guards
+  // on each request.
+
+  /** The Saved picker's current Host choice, as the fresh option list describes it. */
+  get savedPickerHost(): SidebarSavedPickerHost {
+    return this.savedPicker.chosenHost;
   }
 
-  /** Whether a still-current complete warning render is awaiting/has reached writer settlement. */
-  isSavedDeleteConfirmationRenderCurrent(token: number): boolean {
-    // The same written-warning fence covers the local target and the frozen
-    // remote owner target; exactly one of them exists while the dialog is open.
-    const target = this.savedDeleteTarget ?? this.remoteSavedDeleteTarget;
-    return token === this.savedDeleteConfirmationRenderToken
-      && this._visible && this._focus === "confirm" && this.confirmPurpose === "saved-delete"
-      && target !== undefined && this.savedPickerId === target.pickerId
-      && this.savedQueryRevision === target.revision;
+  /** Opaque identity of the currently open Saved picker, when one owns the pane. */
+  get savedPickerRequestId(): number | undefined {
+    return this.savedPicker.openPickerId;
   }
 
-  /** Grant input authority only after Main's writer settles this exact render token. */
-  settleSavedDeleteConfirmationRender(token: number): boolean {
-    if (!this.isSavedDeleteConfirmationRenderCurrent(token)) return false;
-    this.savedDeleteConfirmationDisplayed = true;
-    return true;
+  /** Current native Input query; never copied into display rows or persisted state. */
+  get savedQuery(): string {
+    return this.savedPicker.queryText;
+  }
+
+  get savedQueryRevisionNumber(): number {
+    return this.savedPicker.queryRevision;
   }
 
   /** Release the picker Input and its bounded UI rows during host shutdown. */
   disposeSavedPicker(): void {
-    const wasSavedConfirmation = this.confirmPurpose === "saved-delete";
-    this.clearSavedPickerState();
-    this.savedError = undefined;
-    this.displayedSavedRows = undefined;
+    const confirming = this.confirmPurpose === "saved-delete";
+    this.savedPicker.dispose();
+    this.confirmPurpose = "quit";
     if (this.formKind === "saved") this.formKind = undefined;
-    if (wasSavedConfirmation && this._focus === "confirm") this._focus = "sidebar";
+    if (confirming && this._focus === "confirm") this._focus = "sidebar";
   }
 
-  /** Verify that a deletion preflight came from the exact selected displayed row. */
+  /** Accept one listing only while that exact request still owns the open local picker. */
+  completeSavedList(
+    requestId: number,
+    rows: readonly SidebarSavedRow[],
+    issueCount: number,
+    pickerId = requestId,
+  ): boolean {
+    return this.savedPicker.completeListing(requestId, rows, issueCount, pickerId);
+  }
+
+  /** Show a bounded listing failure; a stale one is ignored. */
+  failSavedList(requestId: number, message: string): void {
+    this.savedPicker.failListing(requestId, message);
+  }
+
+  /** Replace picker rows only for the exact current private-catalog query revision. */
+  completeSavedSearch(pickerId: number, revision: number, rows: readonly SidebarSavedRow[]): boolean {
+    return this.savedPicker.completeSearch(pickerId, revision, rows);
+  }
+
+  /** Show the opened conversation in Main while its request still owns the picker. */
+  completeSavedOpen(requestId: number, id: string): void {
+    this.savedPicker.completeOpen(requestId, id);
+  }
+
+  /** Show a bounded open refusal while its request still owns the picker. */
+  failSavedOpen(requestId: number, message: string): void {
+    this.savedPicker.failOpen(requestId, message);
+  }
+
+  /** Verify that a deletion preflight came from the exact selected row. */
   isSavedDeletePreparationCurrent(
     requestId: number,
     pickerId: number,
@@ -5032,14 +4243,12 @@ export class SidebarController {
     file: string,
     revision: number,
   ): boolean {
-    const check = this.pendingSavedDeleteCheck;
-    return this._visible && this._focus === "form" && this.formKind === "saved"
-      && this.savedHost.kind === "local"
-      && this.savedPickerId === pickerId && this.savedQueryRevision === revision
-      && check !== undefined && check.requestId === requestId && check.pickerId === pickerId
-      && check.id === id && check.file === file && check.revision === revision
-      && this.savedRows[this.savedSelectedIndex]?.id === id
-      && this.savedRows[this.savedSelectedIndex]?.file === file;
+    return this.savedPicker.isDeletePreparationCurrent({ requestId, pickerId, id, file, revision });
+  }
+
+  /** Main has rechecked the exact row and live-child guard synchronously. */
+  completeSavedDeleteCheck(requestId: number, allowed: boolean, message?: string): boolean {
+    return this.savedPicker.completeDeleteCheck(requestId, allowed, message);
   }
 
   /** Confirmation-phase authority checked again by Main immediately before mutation. */
@@ -5050,476 +4259,107 @@ export class SidebarController {
     file: string,
     revision: number,
   ): boolean {
-    const target = this.savedDeleteTarget;
-    const operation = this.savedDeleteOperation;
-    return this._visible && this._focus === "confirm" && this.confirmPurpose === "saved-delete"
-      && this.savedDeleteConfirmationDisplayed && this.savedPickerId === pickerId
-      && this.savedQueryRevision === revision
-      && target !== undefined && operation !== undefined
-      && target.requestId === requestId && operation.requestId === requestId
-      && target.pickerId === pickerId && operation.pickerId === pickerId
-      && target.id === id && operation.id === id && target.file === file && operation.file === file
-      && target.revision === revision && operation.revision === revision;
-  }
-
-  /** Main has rechecked the exact row and live-child guard synchronously. */
-  completeSavedDeleteCheck(requestId: number, allowed: boolean, message?: string): boolean {
-    const context = this.pendingSavedDeleteCheck;
-    if (!context || context.requestId !== requestId) return false;
-    this.pendingSavedDeleteCheck = undefined;
-    if (!this.isSavedDeletePreparationStillCurrent(context)) return false;
-    if (!allowed) {
-      this.savedError = sanitizeBounded(message ?? "Saved conversation is not safe to delete", ERROR_TEXT_MAX_CODEPOINTS);
-      this.onInvalidate?.();
-      return true;
-    }
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.savedDeleteTarget = context;
-    this.savedDeleteOperation = undefined;
-    this.displayedSavedRows = undefined;
-    this.confirmPurpose = "saved-delete";
-    this._focus = "confirm";
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.isDeleteConfirmationCurrent({ requestId, pickerId, id, file, revision });
   }
 
   /** Complete or refuse the one confirmed deletion while preserving the picker draft. */
   completeSavedDelete(requestId: number, message: string, refresh: boolean): boolean {
-    const context = this.savedDeleteOperation;
-    if (!context || context.requestId !== requestId || !this.isSavedDeleteConfirmationCurrent(
-      requestId, context.pickerId, context.id, context.file, context.revision,
-    )) return false;
-    this.savedDeleteOperation = undefined;
-    this.savedDeleteTarget = undefined;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.confirmPurpose = "quit";
-    this._focus = "form";
-    this.savedError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    if (refresh && this.savedPickerId === context.pickerId) {
-      const requestId = this.nextRequestId++;
-      this.pendingSavedList = { requestId };
-      this.displayedSavedRows = undefined;
-      this.emit({ type: "saved-refresh", requestId, pickerId: context.pickerId });
-    }
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.completeDelete(requestId, message, refresh);
   }
 
-  private isSavedDeletePreparationStillCurrent(context: SavedDeleteContext): boolean {
-    return this._visible && this._focus === "form" && this.formKind === "saved"
-      && this.savedHost.kind === "local"
-      && this.savedPickerId === context.pickerId && this.savedQueryRevision === context.revision
-      && this.savedRows[this.savedSelectedIndex]?.id === context.id
-      && this.savedRows[this.savedSelectedIndex]?.file === context.file;
+  /** Opaque token of the last fully rendered Saved-delete warning, local or remote. */
+  get savedDeleteConfirmationRenderTokenNumber(): number | undefined {
+    return this.savedPicker.deleteRenderToken;
   }
 
-  // --- Selected-host Saved picker: pure API for Main (remote owner). ---------
-  //
-  // None of these methods performs IO, sends anything, or grants authority. Main
-  // feeds owner facts in and receives intents out; the owner re-checks its own
-  // run, policy, and file guards on every request.
-
-  /** The Saved picker's current Host choice, as the fresh option list describes it. */
-  get savedPickerHost(): SidebarSavedPickerHost {
-    const chosen = this.savedHost;
-    if (chosen.kind === "local") return Object.freeze({ kind: "local" as const });
-    const option = this.currentSavedHostOption();
-    return Object.freeze({
-      kind: "remote" as const,
-      hostId: chosen.hostId,
-      label: option?.label ?? chosen.label,
-      hostRunId: option?.hostRunId ?? null,
-      connected: option?.connected === true,
-      supported: option?.supported === true,
-      deleteExposed: option?.deleteExposed ?? null,
-    });
+  /** Revoke Saved-delete display authority before any focus, target, or geometry invalidation. */
+  invalidateSavedDeleteConfirmationDisplay(): void {
+    this.savedPicker.invalidateDeleteDisplay();
   }
 
-  /** Read-only remote picker context, or undefined unless a remote Saved picker is open. */
+  /** Whether a still-current complete warning render is awaiting/has reached writer settlement. */
+  isSavedDeleteConfirmationRenderCurrent(token: number): boolean {
+    return this.savedPicker.isDeleteRenderCurrent(token);
+  }
+
+  /** Grant input authority only after Main's writer settles this exact render token. */
+  settleSavedDeleteConfirmationRender(token: number): boolean {
+    return this.savedPicker.settleDeleteRender(token);
+  }
+
+  /** Facts of the open REMOTE picker, or undefined for a local or closed one. */
   savedRemoteContext(): SidebarRemoteSavedContext | undefined {
-    const state = this.remoteSaved;
-    const pickerId = this.savedPickerId;
-    const chosen = this.savedHost;
-    // The `kind` test only re-narrows the canonical choice for the compiler:
-    // `remoteSavedPickerOpen()` already means a remote choice owns the pane.
-    if (state === undefined || pickerId === undefined || chosen.kind !== "remote"
-      || !this.remoteSavedPickerOpen()) return undefined;
-    const option = this.currentSavedHostOption();
-    return Object.freeze({
-      pickerId,
-      revision: this.savedQueryRevision,
-      query: this.savedQuery,
-      hostId: chosen.hostId,
-      hostRunId: option?.hostRunId ?? null,
-      catalogId: state.catalog?.catalogId,
-      resultId: state.result?.resultId,
-      total: state.result?.total,
-      issueCount: state.result?.issueCount ?? 0,
-      selectedIndex: this.savedSelectedIndex,
-      windows: Object.freeze(state.windows.map((window) => Object.freeze({
-        offset: window.offset,
-        length: window.rows.length,
-      }))),
-      pendingReads: Object.freeze([
-        ...(state.resultRead === undefined ? [] : [state.resultRead.requestId]),
-        ...state.windowReads.map((read) => read.requestId),
-      ]),
-    });
+    return this.savedPicker.remoteContext();
   }
 
-  /**
-   * Accept one completed owner window for the EXACT outstanding read it answers:
-   * a `saved-remote-list` (replaces catalog and result), `saved-remote-search`
-   * (same catalog, replaces the result), or `saved-remote-window` (same catalog,
-   * result, and total; never relists). The request must still belong to this
-   * picker, query revision, destination, and owner run. A refused reply retires
-   * its request and changes nothing else; nothing is retried. Only bounded
-   * windows of the current result are retained.
-   */
+  /** Accept one owner window for the exact awaited read; a refused reply changes no row. */
   completeRemoteSavedWindow(requestId: number, facts: SidebarRemoteSavedWindowFacts): boolean {
-    const state = this.remoteSaved;
-    if (state === undefined || !this.remoteSavedPickerOpen()) return false;
-    const intent = state.resultRead?.requestId === requestId
-      ? state.resultRead
-      : state.windowReads.find((candidate) => candidate.requestId === requestId);
-    if (intent === undefined || intent.revision !== this.savedQueryRevision) return false;
-    // The request is answered either way: a refused reply is never re-awaited.
-    this.retireRemoteSavedRead(state, intent);
-    if (!isOwnerSavedWindowFacts(facts) || facts.kind !== "window"
-      || facts.entries.length > REMOTE_SAVED_MAX_WINDOW_ROWS) {
-      this.remoteSavedNotice = "The remote Saved list reply was not usable; nothing was changed";
-      this.onInvalidate?.();
-      return false;
-    }
-    if (facts.hostRunId !== intent.hostRunId) {
-      this.remoteSavedNotice = REMOTE_SAVED_OTHER_RUN_NOTICE;
-      this.onInvalidate?.();
-      return false;
-    }
-    const option = this.currentSavedHostOption();
-    if (!this.remoteSavedHostUsable(option) || option.hostRunId !== intent.hostRunId) return false;
-    if (intent.kind === "search" && facts.catalogId !== intent.catalogId) return false;
-    if (intent.kind === "window") {
-      const catalog = state.catalog;
-      const result = state.result;
-      if (catalog === undefined || result === undefined
-        || catalog.catalogId !== intent.catalogId || result.resultId !== intent.resultId
-        || facts.catalogId !== catalog.catalogId || facts.resultId !== result.resultId
-        || facts.total !== result.total) return false;
-    }
-    const rows: RemoteSavedRow[] = facts.entries.map((entry) => Object.freeze({
-      entryId: entry.entryId,
-      row: Object.freeze(remoteSavedDisplayRow(entry)),
-    }));
-    if (intent.kind !== "window") {
-      state.catalog = Object.freeze({ hostRunId: facts.hostRunId, catalogId: facts.catalogId });
-      state.result = Object.freeze({ resultId: facts.resultId, total: facts.total, issueCount: facts.issueCount });
-      state.windows = [];
-      state.windowReads = [];
-      // Existing query behaviour: the absolute selection is kept and only
-      // clamped when the new result is shorter (Host changes reset it to 0).
-      if (this.savedSelectedIndex >= facts.total) this.savedSelectedIndex = Math.max(0, facts.total - 1);
-      // A new owner result is a new view, even if the owner reused handles.
-      this.retireSavedViewAuthority();
-    }
-    if (rows.length > 0) this.addRemoteSavedWindow(state, { offset: facts.offset, rows });
-    this.remoteSavedNotice = undefined;
-    this.displayedSavedRows = undefined;
-    // A positive reply may leave the selection (or the drawn rows) uncached; one
-    // bounded follow-up window is a new read, never a retry of this one.
-    if (rows.length > 0) this.requestRemoteSavedCoverage();
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.completeRemoteWindow(requestId, facts);
   }
 
-  /** Retire one outstanding remote read with a bounded notice; nothing is retried. */
+  /** Show a bounded read failure and stop awaiting that read; nothing is retried. */
   failRemoteSavedRead(requestId: number, message: string): boolean {
-    const state = this.remoteSaved;
-    if (state === undefined || !this.remoteSavedPickerOpen()) return false;
-    const intent = state.resultRead?.requestId === requestId
-      ? state.resultRead
-      : state.windowReads.find((candidate) => candidate.requestId === requestId);
-    if (intent === undefined) return false;
-    this.retireRemoteSavedRead(state, intent);
-    this.remoteSavedNotice = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.failRemoteRead(requestId, message);
   }
 
-  /**
-   * The remote picker frame the last complete render drew, for Main's writer.
-   * Undefined for a Local picker, a too-small/covered/hidden frame, or a frame
-   * that is no longer current. Capturing authorizes nothing by itself.
-   */
+  /** Forget a read Main never sent, so the same range can be requested again. */
+  retireUnsentRemoteSavedRead(requestId: number): boolean {
+    return this.savedPicker.retireUnsentRead(requestId);
+  }
+
+  /** The current complete remote picker frame for Main's writer, if one exists. */
   captureSavedPickerPresentation(): SidebarSavedPickerPresentation | undefined {
-    const candidate = this.savedPickerCandidate;
-    return candidate !== undefined && this.remoteSavedCandidateCurrent(candidate)
-      ? candidate.presentation
-      : undefined;
+    return this.savedPicker.capturePresentation();
   }
 
   /** Whether this token is still the current complete remote picker frame. */
   isSavedPickerRenderCurrent(renderToken: number): boolean {
-    const candidate = this.savedPickerCandidate;
-    return candidate !== undefined && candidate.token === renderToken
-      && this.remoteSavedCandidateCurrent(candidate);
+    return this.savedPicker.isRenderCurrent(renderToken);
   }
 
-  /**
-   * Main's ACTUAL-writer receipt for this exact remote picker frame. Until it is
-   * reported no Resume or Delete-prepare may be emitted from that frame; a
-   * queued, held, superseded, resized, covered, or merely rendered frame never
-   * becomes a receipt.
-   */
+  /** Main's ACTUAL-writer receipt for this exact remote picker frame. */
   settleSavedPickerRender(renderToken: number): boolean {
-    const candidate = this.savedPickerCandidate;
-    if (candidate === undefined || candidate.token !== renderToken
-      || !this.remoteSavedCandidateCurrent(candidate)) return false;
-    candidate.written = true;
-    return true;
+    return this.savedPicker.settleRender(renderToken);
   }
 
   /** Forget the drawn remote picker frame (covered, resized, hidden, or replaced). */
   invalidateSavedPickerPresentation(): void {
-    this.savedPickerCandidate = undefined;
-    this.savedQueryDisplay = undefined;
+    this.savedPicker.invalidatePresentation();
   }
 
-  /**
-   * Main's last-instant re-proof for one UNSUBMITTED remote entry intent: the
-   * exact pending Resume, Delete-prepare, or confirmed Delete still exists with
-   * every frozen handle and view epoch, still owns this picker/query/selection/
-   * destination/run/result, the CURRENT written receipt it came from still
-   * stands (the same written picker frame, token, and geometry for Resume and
-   * Delete-prepare, which must still draw the entry; the same written
-   * confirmation token for Delete), and for delete the OWNER's live exposure is
-   * still on. Any invalidation, resize, re-minted dialog token, or epoch advance
-   * fails it for good. It never checks a local setting and grants nothing; it
-   * never cancels work the owner already accepted.
-   */
-  remoteSavedIntentStillCurrent(
-    intent: Extract<PeerSavedUiAction, {
-      readonly type: "saved-remote-resume" | "saved-remote-delete-prepare" | "saved-remote-delete";
-    }>,
-  ): boolean {
-    const operation = intent.type === "saved-remote-resume"
-      ? this.pendingRemoteSavedResume
-      : intent.type === "saved-remote-delete-prepare"
-        ? this.pendingRemoteSavedDeleteCheck
-        : this.remoteSavedDeleteOperation;
-    if (operation === undefined || operation.requestId !== intent.requestId
-      || operation.pickerId !== intent.pickerId || operation.revision !== intent.revision
-      || operation.hostId !== intent.hostId || operation.hostRunId !== intent.hostRunId
-      || operation.catalogId !== intent.catalogId || operation.resultId !== intent.resultId
-      || operation.entryId !== intent.entryId || operation.renderToken !== intent.renderToken) return false;
-    if (!this._visible || this.formKind !== "saved") return false;
-    if (intent.type === "saved-remote-delete") {
-      const target = this.remoteSavedDeleteTarget;
-      if (target === undefined || target.entryId !== operation.entryId
-        || this._focus !== "confirm" || this.confirmPurpose !== "saved-delete") return false;
-      // The exact written confirmation frame must still stand: any re-render,
-      // geometry change, or invalidation re-mints or drops its token.
-      if (!this.savedDeleteConfirmationDisplayed
-        || this.savedDeleteConfirmationRenderToken !== intent.renderToken
-        || !this.isSavedDeleteConfirmationRenderCurrent(intent.renderToken)) return false;
-    } else {
-      // The exact written picker frame (token + geometry + epoch) must still be
-      // current and must still draw this exact entry.
-      const candidate = this.savedPickerCandidate;
-      if (this._focus !== "form" || candidate === undefined || !candidate.written
-        || candidate.token !== intent.renderToken
-        || !this.remoteSavedCandidateCurrent(candidate)
-        || !candidate.presentation.drawn.some((row) => row.index === operation.index
-          && row.entryId === operation.entryId)) return false;
-    }
-    if (intent.type !== "saved-remote-resume" && this.currentSavedHostOption()?.deleteExposed !== true) return false;
-    return this.remoteSavedOperationOwned(operation);
+  /** Last-instant re-proof of one UNSUBMITTED remote entry intent, including its written receipt. */
+  remoteSavedIntentStillCurrent(intent: RemoteSavedEntryIntent): boolean {
+    return this.savedPicker.intentStillCurrent(intent);
   }
 
-  /**
-   * Main's QUEUED-write re-proof for one remote entry intent Main has ALREADY
-   * admitted (and consumed) from its own exact actually-written receipt. It is
-   * read-only and REMOTE-only, and it never admits anything by itself: a caller
-   * that has not proved and consumed a written receipt must use
-   * {@link remoteSavedIntentStillCurrent} instead.
-   *
-   * It re-proves the same semantic ownership as that admission check — the exact
-   * pending operation of this kind with every frozen owner handle, the frame
-   * token it was emitted from, and its view epoch; the open picker; the right
-   * focus and confirmation purpose (and, for Delete, the frozen confirmation
-   * target); the same picker, query revision, destination, usable run, catalog,
-   * result, selection, and cached entry; and for Delete-prepare/Delete the
-   * OWNER's live exposure — and deliberately ignores ONLY the per-render mutable
-   * frame token currency and written flag. Those re-mint on every harmless
-   * repaint (the Delete confirmation mints a new token on every render), so
-   * checking them here would let an identical redraw refuse an already admitted
-   * intent; Main's own geometry and lifetime epochs cover what they would add.
-   */
-  remoteSavedAdmittedIntentStillOwned(
-    intent: Extract<PeerSavedUiAction, {
-      readonly type: "saved-remote-resume" | "saved-remote-delete-prepare" | "saved-remote-delete";
-    }>,
-  ): boolean {
-    const operation = intent.type === "saved-remote-resume"
-      ? this.pendingRemoteSavedResume
-      : intent.type === "saved-remote-delete-prepare"
-        ? this.pendingRemoteSavedDeleteCheck
-        : this.remoteSavedDeleteOperation;
-    if (operation === undefined || operation.requestId !== intent.requestId
-      || operation.pickerId !== intent.pickerId || operation.revision !== intent.revision
-      || operation.hostId !== intent.hostId || operation.hostRunId !== intent.hostRunId
-      || operation.catalogId !== intent.catalogId || operation.resultId !== intent.resultId
-      || operation.entryId !== intent.entryId || operation.renderToken !== intent.renderToken) return false;
-    if (!this._visible || this.formKind !== "saved") return false;
-    if (intent.type === "saved-remote-delete") {
-      const target = this.remoteSavedDeleteTarget;
-      if (target === undefined || this._focus !== "confirm" || this.confirmPurpose !== "saved-delete") return false;
-      // The confirmed operation is the frozen target plus its own request id and
-      // confirmation token: every other frozen fact must still be that target's.
-      if (target.pickerId !== operation.pickerId || target.revision !== operation.revision
-        || target.hostId !== operation.hostId || target.hostRunId !== operation.hostRunId
-        || target.catalogId !== operation.catalogId || target.resultId !== operation.resultId
-        || target.entryId !== operation.entryId || target.index !== operation.index
-        || target.selectedIndex !== operation.selectedIndex || target.viewEpoch !== operation.viewEpoch) return false;
-    } else if (this._focus !== "form") {
-      return false;
-    }
-    if (intent.type !== "saved-remote-resume" && this.currentSavedHostOption()?.deleteExposed !== true) return false;
-    return this.remoteSavedOperationOwned(operation);
+  /** Re-proof of a QUEUED write Main already admitted; it admits nothing by itself. */
+  remoteSavedAdmittedIntentStillOwned(intent: RemoteSavedEntryIntent): boolean {
+    return this.savedPicker.admittedIntentStillOwned(intent);
   }
 
-  /**
-   * Main's SILENT retirement of one outstanding remote read it never submitted
-   * (a newer unsent read replaced it before the destination was free). The read
-   * is forgotten exactly like an answered one, so the picker can request that
-   * range again later instead of keeping a permanent loading hole. Nothing else
-   * changes: no notice, redraw request, follow-up read, retry, or cancellation
-   * claim, and a request that is not outstanding here is a no-op (`false`).
-   */
-  retireUnsentRemoteSavedRead(requestId: number): boolean {
-    const state = this.remoteSaved;
-    if (state === undefined) return false;
-    const intent = state.resultRead?.requestId === requestId
-      ? state.resultRead
-      : state.windowReads.find((candidate) => candidate.requestId === requestId);
-    if (intent === undefined) return false;
-    this.retireRemoteSavedRead(state, intent);
-    return true;
-  }
-
-  /**
-   * Resolve one remote Resume. The OWNER created/selected its row; this side
-   * selects that exact owner run/row ONLY while the exact request still owns the
-   * picker (same picker, query, destination, run, catalog, result, entry, and
-   * selection). A late or superseded reply finishes nothing here: it never
-   * steals the pane or focus, never changes a draft or geometry, and never stops
-   * or cancels anything.
-   */
+  /** Select the owner's resumed row only while the exact request still owns the picker. */
   completeRemoteSavedResume(requestId: number, facts: { readonly hostRunId: string; readonly rowId: string }): boolean {
-    const pending = this.pendingRemoteSavedResume;
-    if (pending === undefined || pending.requestId !== requestId) return false;
-    this.pendingRemoteSavedResume = undefined;
-    const owned = this._visible && this._focus === "form" && this.formKind === "saved"
-      && this.remoteSavedOperationOwned(pending);
-    if (typeof facts?.hostRunId !== "string" || facts.hostRunId !== pending.hostRunId
-      || typeof facts.rowId !== "string" || facts.rowId.length === 0) {
-      if (owned) {
-        this.savedError = REMOTE_SAVED_OTHER_RUN_NOTICE;
-        this.onInvalidate?.();
-      }
-      return false;
-    }
-    if (!owned) return false;
-    this.emit({ type: "saved-remote-dismiss", pickerId: pending.pickerId, hostId: pending.hostId });
-    this.savedError = undefined;
-    this.clearSavedPickerState();
-    this.displayedSavedRows = undefined;
-    this.disposeFormField();
-    this.formKind = undefined;
-    this._focus = "main";
-    this.emit({ type: "select-remote", hostId: pending.hostId, hostRunId: facts.hostRunId, rowId: facts.rowId });
-    return true;
+    return this.savedPicker.completeRemoteResume(requestId, facts);
   }
 
   /** Show a bounded Resume refusal/uncertainty only while the request still owns the picker. */
   failRemoteSavedResume(requestId: number, message: string): boolean {
-    const pending = this.pendingRemoteSavedResume;
-    if (pending === undefined || pending.requestId !== requestId) return false;
-    this.pendingRemoteSavedResume = undefined;
-    if (this._focus !== "form" || this.formKind !== "saved" || this.savedPickerId !== pending.pickerId) return false;
-    this.savedError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.failRemoteResume(requestId, message);
   }
 
-  /**
-   * The owner answered one Delete prepare. A prepare is never a confirmation:
-   * only an allowed answer for the still-owned exact row opens the same written
-   * confirmation dialog the local picker uses (annotated with the owner host).
-   */
+  /** An allowed prepare only opens the written confirmation; it confirms nothing. */
   completeRemoteSavedDeletePrepare(requestId: number, allowed: boolean, message?: string): boolean {
-    const context = this.pendingRemoteSavedDeleteCheck;
-    if (context === undefined || context.requestId !== requestId) return false;
-    this.pendingRemoteSavedDeleteCheck = undefined;
-    if (!this._visible || this._focus !== "form" || this.formKind !== "saved"
-      || !this.remoteSavedOperationOwned(context)) return false;
-    if (allowed !== true) {
-      this.savedError = sanitizeBounded(message ?? "Saved conversation is not safe to delete", ERROR_TEXT_MAX_CODEPOINTS);
-      this.onInvalidate?.();
-      return true;
-    }
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.invalidateSavedPickerPresentation();
-    this.savedDeleteTarget = undefined;
-    this.remoteSavedDeleteTarget = context;
-    this.remoteSavedDeleteOperation = undefined;
-    this.displayedSavedRows = undefined;
-    this.confirmPurpose = "saved-delete";
-    this._focus = "confirm";
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.completeRemoteDeletePrepare(requestId, allowed, message);
   }
 
-  /**
-   * Complete the one confirmed remote Delete while its dialog still owns the
-   * pane. The OWNER's live policy is deliberately not re-read here: an accepted
-   * delete keeps its truthful completion ownership even if the policy turned Off
-   * meanwhile. A deletion relists the owner's catalog (a new read, never a retry).
-   */
+  /** Complete the confirmed remote Delete while its dialog still owns the pane. */
   completeRemoteSavedDelete(requestId: number, message: string, deleted: boolean): boolean {
-    const operation = this.remoteSavedDeleteOperation;
-    if (operation === undefined || operation.requestId !== requestId) return false;
-    if (this.remoteSavedDeleteTarget === undefined || !this._visible || this._focus !== "confirm"
-      || this.confirmPurpose !== "saved-delete" || this.savedPickerId !== operation.pickerId
-      || this.savedQueryRevision !== operation.revision) return false;
-    this.remoteSavedDeleteOperation = undefined;
-    this.remoteSavedDeleteTarget = undefined;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.confirmPurpose = "quit";
-    this._focus = "form";
-    this.savedError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    if (deleted === true) this.requestRemoteSavedResult(true);
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.completeRemoteDelete(requestId, message, deleted);
   }
 
-  /**
-   * Newest live OWNER delete exposure for the selected destination and exact
-   * owner run (from a policy fact Main observed). It is a description, never
-   * permission. Off or unknown hides the delete hints and refuses new sends,
-   * without retiring a preparation or confirmation solely for a policy change.
-   * An already emitted confirmed delete keeps its completion ownership. On
-   * restores hints without relisting or rebinding anything. A later snapshot that reports a
-   * concrete exposure for that destination replaces this value.
-   */
+  /** Newest live OWNER delete exposure for the chosen destination and exact run. */
   updateRemoteSavedDeleteExposure(hostId: string, hostRunId: string, deleteExposed: boolean | null): boolean {
-    if (this.savedHost.kind !== "remote" || this.savedHost.hostId !== hostId
-      || typeof hostRunId !== "string" || hostRunId.length === 0
-      || (deleteExposed !== true && deleteExposed !== false && deleteExposed !== null)) return false;
-    this.remoteSavedPolicyOverlay = Object.freeze({ hostId, hostRunId, deleteExposed });
-    this.reconcileSavedPickerHost();
-    this.onInvalidate?.();
-    return true;
+    return this.savedPicker.reportDeleteExposure(hostId, hostRunId, deleteExposed);
   }
 
   /**
@@ -6264,37 +5104,9 @@ export class SidebarController {
       }
     }
     if (chosenHostId !== undefined) this.reconcileNewFormProvider();
-    // A newer snapshot that reports a concrete OWNER delete exposure for the
-    // selected Saved destination supersedes an earlier policy fact Main reported.
-    const policyOverlay = this.remoteSavedPolicyOverlay;
-    if (policyOverlay !== undefined) {
-      const reported = next.hosts?.find((host) => host.id === policyOverlay.hostId)?.saved?.deleteExposed;
-      if (reported === true || reported === false) this.remoteSavedPolicyOverlay = undefined;
-    }
-    // An open Saved picker follows its chosen destination's connection, run, and
-    // live owner policy without relisting, retrying, or retargeting anything.
-    this.reconcileSavedPickerHost();
-    if (this.peerBindDirty && next.settings !== null
-      && next.settings.bindHost === this.peerBindHostDraft.trim()
-      && (next.settings.bindPort === null ? "" : String(next.settings.bindPort)) === this.peerBindPortDraft.trim()) {
-      // The coordinator now reports exactly the value this pane requested, so
-      // the local draft is no longer unsaved.
-      this.peerBindDirty = false;
-    }
-    if (!this.peerBindDirty) {
-      const draft = peerListenDraftFromSettings(next.settings);
-      this.peerBindHostDraft = draft.host;
-      this.peerBindPortDraft = draft.port;
-    }
-    // Arrival is never authority: a latched request that ended (removed,
-    // superseded, or past its human window) loses its frame and written proof.
-    // Unrelated snapshot metadata deliberately leaves an unchanged frame alone.
-    if (this.peerConsentLatch !== undefined
-      && this.peerConsentPendingState(this.peerConsentLatch) !== "current") {
-      this.invalidatePeerConsentDisplay();
-      this.peerConsentLocalNotice = "This request is no longer pending; no decision was sent";
-    }
-    this.peerRepairPane.reconcile();
+    this.savedPicker.destinationsChanged();
+    this.peer.observeSettings(next.settings);
+    this.peer.observeRequests(this.peerUiSnapshot);
     this.rebuildEntries();
     if (this.selectedEntryKey === ENTRY_SETTINGS_KEY && this.currentEntry() === undefined) {
       this.selectedEntryKey = undefined;
@@ -6331,26 +5143,12 @@ export class SidebarController {
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
-    this.pendingSavedOpen = undefined;
+    this.savedPicker.releaseOpen();
     this.editTarget = undefined;
     this.formKind = "peer";
     this.formError = undefined;
     this.noticeError = undefined;
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = undefined;
-    this.peerFieldTarget = undefined;
-    this.peerAddMenuOpen = false;
-    this.peerEditMenuOpen = false;
-    this.peerEditTarget = undefined;
-    this.peerEditHostDraft = "";
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = undefined;
-    this.invalidatePeerConsentDisplay();
-    this.peerConsentLatch = undefined;
-    this.peerConsentLocalNotice = undefined;
-    this.peerRepairPane.clear();
-    this.invalidatePeerOptInDisplay();
+    this.peer.open();
     this.remoteCloseTarget = undefined;
     this.remoteCloseNotice = undefined;
     this.invalidateRemoteCloseConfirmationDisplay();
@@ -6366,9 +5164,7 @@ export class SidebarController {
    * pending inside its human window. Capturing authorizes nothing by itself.
    */
   capturePeerConsentPresentation(): PeerConsentPresentation | undefined {
-    const display = this.peerConsentDisplay;
-    if (display === undefined || !this.isPeerConsentRenderCurrent(display.token)) return undefined;
-    return { consentId: display.consentId, decision: display.choice, renderToken: display.token };
+    return this.peer.captureConsent(this.networkScene());
   }
 
   /**
@@ -6378,21 +5174,7 @@ export class SidebarController {
    * are never current.
    */
   isPeerConsentRenderCurrent(token: number): boolean {
-    const display = this.peerConsentDisplay;
-    const latch = this.peerConsentLatch;
-    if (display === undefined || latch === undefined) return false;
-    if (token !== display.token || !this.peerConsentRendered) return false;
-    if (!this._visible || this._focus !== "confirm" || this.confirmPurpose !== "peer-consent") return false;
-    if (this.peerConsentPendingState(latch) !== "current") return false;
-    if (display.consentId !== latch.id || display.choice !== this.peerConsentChoice) return false;
-    return display.identity === this.peerConsentFrameIdentity(
-      latch,
-      this.peerConsentChoice,
-      display.cols,
-      display.rows,
-      display.approveRow,
-      display.denyRow,
-    );
+    return this.peer.isFrameCurrent("consent", token, this.networkScene());
   }
 
   /**
@@ -6401,9 +5183,7 @@ export class SidebarController {
    * an unchanged, already-written frame is idempotent rather than a revoke.
    */
   settlePeerConsentRender(token: number): boolean {
-    if (!this.isPeerConsentRenderCurrent(token)) return false;
-    this.peerConsentWrittenToken = token;
-    return true;
+    return this.peer.settleFrame("consent", token, this.networkScene());
   }
 
   /**
@@ -6413,9 +5193,7 @@ export class SidebarController {
    * dialog target rendered identical bytes, and on any layout/target invalidation.
    */
   invalidatePeerConsentDisplay(): void {
-    this.peerConsentDisplay = undefined;
-    this.peerConsentRendered = false;
-    this.peerConsentWrittenToken = undefined;
+    this.peer.revokeFrame("consent");
   }
 
   /**
@@ -6425,7 +5203,7 @@ export class SidebarController {
    * authorizes nothing by itself.
    */
   capturePeerRepairPresentation(): PeerStorageRepairPresentation | undefined {
-    return this.peerRepairPane.capturePresentation();
+    return this.peer.captureRepair(this.networkScene());
   }
 
   /**
@@ -6434,12 +5212,12 @@ export class SidebarController {
    * and still offered by the latest snapshot.
    */
   isPeerRepairRenderCurrent(token: number): boolean {
-    return this.peerRepairPane.isRenderCurrent(token);
+    return this.peer.isFrameCurrent("repair", token, this.networkScene());
   }
 
   /** Trusted Main-only settlement of an actually written repair frame. */
   settlePeerRepairRender(token: number): boolean {
-    return this.peerRepairPane.settleRender(token);
+    return this.peer.settleFrame("repair", token, this.networkScene());
   }
 
   /**
@@ -6449,9 +5227,7 @@ export class SidebarController {
    * draw. Capturing authorizes nothing by itself.
    */
   capturePeerOptInPresentation(): SidebarPeerOptInPresentation | undefined {
-    const display = this.peerOptInDisplay;
-    if (display === undefined || !this.isPeerOptInRenderCurrent(display.token)) return undefined;
-    return { renderToken: display.token };
+    return this.peer.captureOptIn(this.networkScene());
   }
 
   /**
@@ -6461,17 +5237,7 @@ export class SidebarController {
    * would draw at the same geometry.
    */
   isPeerOptInRenderCurrent(token: number): boolean {
-    const display = this.peerOptInDisplay;
-    const peer = this.peerDisplay;
-    if (display === undefined || token !== display.token || peer === undefined) return false;
-    if (this.peerAddMenuOpen || this.peerEditMenuOpen) return false;
-    if (peer.selectedKey === undefined || peer.selectedKey !== this.peerSelectedKey) return false;
-    const entry = peer.entries.find((candidate) => candidate.row.key === peer.selectedKey);
-    if (entry === undefined || !isPeerOptInRowKind(entry.row.kind)) return false;
-    // drawnPeerPaneRow re-proves the pane, focus, visibility, row signature,
-    // completeness, and the current semantic intent.
-    if (this.drawnPeerPaneRow(peer.selectedKey) === undefined) return false;
-    return display.identity === this.peerOptInIdentity(entry, peer.cols, peer.rows);
+    return this.peer.isFrameCurrent("opt-in", token, this.networkScene());
   }
 
   /**
@@ -6480,42 +5246,17 @@ export class SidebarController {
    * one). Until then Enter on an opt-in row sends nothing.
    */
   settlePeerOptInRender(token: number): boolean {
-    if (!this.isPeerOptInRenderCurrent(token)) return false;
-    this.peerOptInWrittenToken = token;
-    return true;
+    return this.peer.settleFrame("opt-in", token, this.networkScene());
   }
 
   /** Revokes the opt-in candidate and any written keyboard or pointer proof. */
   invalidatePeerOptInDisplay(): void {
-    this.peerOptInDisplay = undefined;
-    this.peerOptInWrittenToken = undefined;
-    this.peerOptInPointerEpoch += 1;
-  }
-
-  private peerOptInIdentity(entry: DisplayedPeerRow, cols: number, rows: number): string {
-    const row = entry.row;
-    return JSON.stringify([
-      row.key,
-      row.kind,
-      "intent" in row ? row.intent : null,
-      entry.paneRow,
-      entry.complete,
-      this.peerPaneRowText(row, cols),
-      cols,
-      rows,
-    ]);
-  }
-
-  /** Keyboard authority for an opt-in row: the exact current highlight was written. */
-  private peerOptInWritten(): boolean {
-    const display = this.peerOptInDisplay;
-    return display !== undefined && this.peerOptInWrittenToken === display.token
-      && this.isPeerOptInRenderCurrent(display.token);
+    this.peer.revokeFrame("opt-in");
   }
 
   /** Revokes the repair candidate frame and any written proof. */
   invalidatePeerRepairDisplay(): void {
-    this.peerRepairPane.invalidateDisplay();
+    this.peer.revokeFrame("repair");
   }
 
   /**
@@ -6550,41 +5291,8 @@ export class SidebarController {
   private peerAlertLines(cols: number, rows: number): string[] {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
-    const consents = this.orderedPeerConsents();
-    const oldest = consents[0];
-    if (oldest === undefined) return [];
-    const heading = oldest.kind === "incoming"
-      ? "! Incoming connection request"
-      : "! Server key confirmation needed";
-    const count = consents.length > 1 ? ` (${consents.length})` : "";
-    const hint = consents.length > 1
-      // Grouping moved the entry point, not the notification: the band still
-      // names where the review lives now that Network sits under Settings.
-      ? `open Settings > Network to review ${consents.length} pending requests`
-      : "open Settings > Network or the sidebar to review before approving";
-    const identityLines = [
-      `name: ${sanitizeBounded(oldest.label, PEER_LABEL_MAX_CODEPOINTS)}`,
-      `key: ${sanitizeBounded(oldest.fingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`,
-      `from: ${oldest.endpoint === null
-        ? "endpoint not provided"
-        : sanitizeBounded(oldest.endpoint, PEER_ENDPOINT_MAX_CODEPOINTS)}`,
-      this.peerConsentWindowText(oldest),
-    ];
-    const capacity = Math.min(rows, PEER_CONSENT_ALERT_ROWS);
-    const lines: string[] = [];
-    if (capacity === 1) {
-      // A single row cannot show identity; it only points at the real review
-      // surface. Nothing here can be approved.
-      lines.push(wrapRow(`${heading}${count} — review`, cols, this.paint("notice")));
-    } else {
-      lines.push(wrapRow(`${heading}${count}`, cols, this.paint("notice")));
-      for (const line of identityLines.slice(0, capacity - 2)) {
-        lines.push(wrapRow(line, cols, this.paint("secondary")));
-      }
-      lines.push(wrapRow(hint, cols, this.paint("hint")));
-    }
-    while (lines.length < rows) lines.push("");
-    return lines;
+    return peerConsentAlertLines(this.peerUiSnapshot?.consents ?? [], cols, rows,
+      () => this.now(), (role) => this.paint(role));
   }
 
   /** Shows a bounded, sanitized error near the pane's footer. */
@@ -6606,17 +5314,14 @@ export class SidebarController {
    */
   captureMousePresentation(): SidebarMousePresentation {
     const displayedRoster = this.displayedRoster;
-    const displayedSavedRows = this.displayedSavedRows;
-    const displayedPeerRows = this.peerDisplay;
-    const peerOptInPointerEpoch = this.peerOptInPointerEpoch;
-    const displayedPeerConsent = this.peerConsentDisplay;
+    const saved = this.savedPicker.pointerMap;
+    const network = this.peer.pointerMap;
     const displayedFormHost = this.formHostDisplay;
     const displayedFormProvider = this.formProviderDisplay;
     const displayedMode = this.formModeDisplay;
     const displayedSettingsRows = this.settingsDisplay;
     const displayedThemeRows = this.themePane.displayed;
     const displayedFormTextFields = this.formTextFieldDisplays;
-    const displayedSavedQuery = this.savedQueryDisplay;
     const displayedReviewSettingsScreen = this.reviewSettingsScreenDisplay;
     const displayedFormCreate = this.formCreateDisplay;
     const displayedFormHostPicker = this.formHostPickerDisplay;
@@ -6624,17 +5329,16 @@ export class SidebarController {
     return Object.freeze({
       authorizationKey: mouseAuthorizationKey(
         displayedRoster,
-        displayedSavedRows,
-        displayedPeerRows,
-        displayedPeerConsent,
-        this.peerConsentRendered,
+        saved.rows,
+        network,
         displayedFormHost,
+        saved.host,
         displayedFormProvider,
         displayedSettingsRows,
         displayedThemeRows,
         displayedMode,
         displayedFormTextFields,
-        displayedSavedQuery,
+        saved.query,
         displayedReviewSettingsScreen,
         displayedFormCreate,
         displayedFormHostPicker,
@@ -6660,11 +5364,12 @@ export class SidebarController {
         this.moveScrollbarViewFrom(displayedRoster, column, row, cols, rows),
       endScrollbarAt: (): boolean => this.endScrollbarDragFrom(),
       activateSavedAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activateSavedAtFrom(displayedSavedRows, column, row, cols, rows),
+        this.savedPicker.activateRowAt(saved.rows, column, row, cols, rows),
       activatePeerAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch),
+        this.peer.pressRowAt(network.rows, column, row, cols, rows, this.networkScene()),
       activateFormHostAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activateFormHostAtFrom(displayedFormHost, column, row, cols, rows),
+        this.activateFormHostAtFrom(displayedFormHost, column, row, cols, rows)
+          || this.savedPicker.activateHostAt(saved.host, column, row, cols, rows),
       activateFormProviderAt: (column: number, row: number, cols: number, rows: number): boolean =>
         this.activateFormProviderAtFrom(displayedFormProvider, column, row, cols, rows),
       activateFormWorkspaceAt: (column: number, row: number, cols: number, rows: number): boolean =>
@@ -6686,18 +5391,19 @@ export class SidebarController {
         this.activateFormHostPickerAtFrom(displayedFormHostPicker, column, row, cols, rows)
           || this.activateFormCreateAtFrom(displayedFormCreate, column, row, cols, rows)
           || this.activateFormHostAtFrom(displayedFormHost, column, row, cols, rows)
+          || this.savedPicker.activateHostAt(saved.host, column, row, cols, rows)
           || this.activateFormProviderAtFrom(displayedFormProvider, column, row, cols, rows)
           || this.activateFormWorkspaceAtFrom(displayedMode, column, row, cols, rows)
-          || (displayedSavedRows !== undefined
-            ? this.activateSavedAtFrom(displayedSavedRows, column, row, cols, rows)
-            : this.activatePeerAtFrom(displayedPeerRows, column, row, cols, rows, peerOptInPointerEpoch))
+          || (saved.rows !== undefined
+            ? this.savedPicker.activateRowAt(saved.rows, column, row, cols, rows)
+            : this.peer.pressRowAt(network.rows, column, row, cols, rows, this.networkScene()))
           || this.activateSettingsAtFrom(displayedSettingsRows, column, row, cols, rows)
           || this.themePane.activateAt(displayedThemeRows, column, row, cols, rows)
           || this.loggingPane.activateAt(displayedLogging, column, row, cols, rows)
           // A press on the drawn editable text places the native caret (#714)
           // through the same written-frame press route; it activates nothing.
           || displayedFormTextFields.some((field) => this.placeFormFieldCaretFrom(field, column, row, cols, rows))
-          || this.placeSavedQueryCaretFrom(displayedSavedQuery, column, row, cols, rows)
+          || this.savedPicker.placeCaretAt(saved.query, column, row, cols, rows)
           || this.placeReviewSettingsQueryCaretFrom(displayedReviewSettingsScreen, column, row, cols, rows),
       // Review-settings list rows (#723). Each callback stays bound to the
       // screen THIS render drew, so Main drives them with the presentation
@@ -6737,7 +5443,7 @@ export class SidebarController {
     }
     if (this.formKind === "shortcuts") return this.shortcutPane.fieldSlot;
     if (this.formKind === "logging") return this.loggingPane.fieldSlot;
-    if (this.formKind === "peer-field") return `peer:${this.peerFieldTarget?.purpose ?? ""}`;
+    if (this.formKind === "peer-field") return this.peer.fieldSlot;
     if (this.formKind === "host-resources" && this.hostResourcesTransaction) {
       return `host-resources:${this.reviewSettingsSession?.id ?? ""}`;
     }
@@ -6849,59 +5555,6 @@ export class SidebarController {
     this.focusNewForm(cloneSlot ?? "workspace");
     this.onInvalidate?.();
     return true;
-  }
-
-  /**
-   * Places the native Input caret for a press on the Saved query row the
-   * captured, WRITTEN picker render drew (#714): the pinned Input's own press
-   * convention and horizontal scroll window, nothing else. Refused during a
-   * pending open/delete, during a bracketed paste, or when the Input's current
-   * render is not the written row. While the picker's Host line owns focus an
-   * accepted press returns that focus to the query (as Tab/Escape do) without
-   * cycling or otherwise changing the Host choice.
-   */
-  private placeSavedQueryCaretFrom(
-    shown: DisplayedSavedQuery | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    if (shown === undefined || !this._visible || this._focus !== "form" || this.formKind !== "saved"
-      || !validHitGeometry(column, row, cols, rows) || shown.cols !== cols || shown.rows !== rows) return false;
-    const input = this.savedQueryInput;
-    if (input === undefined || input !== shown.input || this.savedPickerId !== shown.pickerId
-      || typeof input.handleMouse !== "function") return false;
-    if (this.formPasteActive || this.formPasteCarry.length > 0) return false;
-    if (this.peerConsentConfirmationActive || this.peerRepairConfirmationActive) return false;
-    if (this.pendingSavedOpen !== undefined || this.pendingSavedDeleteCheck !== undefined
-      || this.savedDeleteTarget !== undefined || this.savedDeleteOperation !== undefined
-      || this.pendingRemoteSavedResume !== undefined || this.pendingRemoteSavedDeleteCheck !== undefined
-      || this.remoteSavedDeleteTarget !== undefined || this.remoteSavedDeleteOperation !== undefined) return false;
-    if (!this.placeQueryInputCaret(input, shown.source, shown.region, column, row, cols, rows)) return false;
-    this.savedHostFocused = false;
-    this.onInvalidate?.();
-    return true;
-  }
-
-  /** Native caret placement in a query Input whose current render is still the drawn row. */
-  private placeQueryInputCaret(
-    input: SidebarSavedQueryInput,
-    source: string,
-    region: NativeTextFieldRegion,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    if (typeof input.handleMouse !== "function") return false;
-    let current: string | undefined;
-    try { current = input.render(cols)[0]; } catch { return false; }
-    if (current !== source) return false;
-    return nativeMouseHandled(routeNativeTextFieldMouse(
-      { handleMouse: (event) => input.handleMouse?.(event) },
-      hostCaretEvent("input", column, row, cols, rows), region,
-    ));
   }
 
   /** The shared screen machinery serves Review settings and Host resources. */
@@ -8289,45 +6942,27 @@ export class SidebarController {
   private cancelRightHandPaneForRosterClick(): boolean {
     if (this._focus === "confirm") {
       if (this.confirmPurpose === "saved-delete") {
-        this.cancelSavedDeleteConfirmation();
-        this.dismissSavedPane();
+        this.savedPicker.cancelDelete();
+        this.savedPicker.dismiss();
         return true;
       }
-      // Only a dismissal, never a decision: the pending request stays in
-      // Main's snapshot and its alert band.
-      if (this.confirmPurpose === "peer-consent") {
-        this.dismissPeerConsentReview();
-        return true;
-      }
-      // Cancelling, never requesting: the whole Network pane closes with it.
-      if (this.confirmPurpose === "peer-repair") {
-        this.peerRepairPane.clear();
-        this.leavePeerRepairReview(false, undefined);
-        return true;
-      }
+      // A cancellation only, never a decision or request.
+      if (this.confirmPurpose === "network") return this.peer.dismissSideDialog();
       return false;
     }
     if (this._focus !== "form") return false;
     switch (this.formKind) {
       case "saved":
-        this.dismissSavedPane();
+        this.savedPicker.dismiss();
         return true;
       case "peer":
-        if (this.peerAddMenuOpen) this.closePeerAddMenu();
-        if (this.peerEditMenuOpen) this.closePeerEditMenu();
-        this.closePeerPane();
-        this._focus = "sidebar";
-        this.onInvalidate?.();
+        this.peer.dismissPane();
         return true;
       case "peer-field":
         // The field editor returns to its Add menu/network pane; the whole
         // containing pane closes after it, so nothing stays open underneath.
         this.closePeerFieldForm();
-        if (this.peerAddMenuOpen) this.closePeerAddMenu();
-        if (this.peerEditMenuOpen) this.closePeerEditMenu();
-        this.closePeerPane();
-        this._focus = "sidebar";
-        this.onInvalidate?.();
+        this.peer.dismissPane();
         return true;
       case "settings":
         this.closeSettingsMenu();
@@ -8365,7 +7000,7 @@ export class SidebarController {
 
   /** Activates a fully drawn saved row in the currently owned Saved pane. */
   activateSavedAt(column: number, row: number, cols: number, rows: number): boolean {
-    return this.activateSavedAtFrom(this.displayedSavedRows, column, row, cols, rows);
+    return this.savedPicker.activateRowAt(this.savedPicker.pointerMap.rows, column, row, cols, rows);
   }
 
   /**
@@ -8374,7 +7009,7 @@ export class SidebarController {
    * action once, exactly like a Saved-picker click and like the Enter key.
    */
   activatePeerAt(column: number, row: number, cols: number, rows: number): boolean {
-    return this.activatePeerAtFrom(this.peerDisplay, column, row, cols, rows);
+    return this.peer.pressRowAt(this.peer.pointerMap.rows, column, row, cols, rows, this.networkScene());
   }
 
   /**
@@ -8391,7 +7026,6 @@ export class SidebarController {
     rows: number,
   ): boolean {
     if (shown === undefined) return false;
-    if (shown.pane === "saved") return this.activateSavedHostAtFrom(shown, column, row, cols, rows);
     if (!this._visible || this._focus !== "form" || this.formKind !== "new"
       || this.pendingCreate !== undefined) return false;
     if (!validHitGeometry(column, row, cols, rows)) return false;
@@ -8465,95 +7099,6 @@ export class SidebarController {
     return true;
   }
 
-  private activateSavedAtFrom(
-    shown: DisplayedSavedRows | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    if (!this._visible || this._focus !== "form" || this.formKind !== "saved"
-      || !validHitGeometry(column, row, cols, rows)) return false;
-    if (shown === undefined || shown.cols !== cols || shown.rows !== rows) return false;
-    const displayed = shown.entries.find((candidate) => candidate.paneRow === row);
-    if (displayed === undefined) return false;
-    if (shown.renderToken !== undefined || displayed.remote !== undefined) {
-      // A REMOTE drawn row acts only through the exact written picker frame that
-      // drew it, and only on the same opaque owner entry: never by matching a
-      // display id, file, or caption, and never through a local route.
-      const remote = displayed.remote;
-      const candidate = this.savedPickerCandidate;
-      if (remote === undefined || shown.renderToken === undefined || this.savedHost.kind !== "remote"
-        || candidate === undefined || candidate.token !== shown.renderToken || !candidate.written
-        || !this.remoteSavedCandidateCurrent(candidate)) return false;
-      if (this.remoteSavedRowAt(displayed.index)?.entryId !== remote.entryId) return false;
-      if (this.savedHostFocused) {
-        this.savedHostFocused = false;
-        this.onInvalidate?.();
-      }
-      // The press acts on the drawn row of the written frame WITHOUT moving the
-      // selection, so the frame it came from stays the current written receipt
-      // that Main's last-instant re-proof requires.
-      this.activateRemoteSavedRow(displayed.index);
-      return true;
-    }
-    if (this.savedHost.kind !== "local") return false;
-    const currentIndex = this.savedRows.findIndex((candidate) => candidate.id === displayed.entry.id
-      && candidate.file === displayed.entry.file);
-    if (currentIndex < 0) return false;
-    this.savedSelectedIndex = currentIndex;
-    this.activateSavedRow();
-    return true;
-  }
-
-  /**
-   * Selects the exact network row this captured render actually drew at the
-   * pressed pane coordinate and performs its ordinary Enter action once through
-   * the pane's single activation routine — the same action the Enter key runs,
-   * so no second copy of any menu action exists.
-   *
-   * The target is the written row's immutable identity, never its index: a
-   * snapshot that reordered, changed, or removed that row refuses the press
-   * instead of retargeting it, and a hidden, replaced, superseded, or
-   * differently sized pane authorizes nothing. Selecting a destination, opening
-   * the Add-destination menu, or opening a pending request's review decides
-   * nothing: consent, removal, and revoke keep their existing separately
-   * confirmed written-confirmation paths, and no field value is touched.
-   */
-  private activatePeerAtFrom(
-    shown: DisplayedPeerRows | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-    optInPointerEpoch = this.peerOptInPointerEpoch,
-  ): boolean {
-    if (!this._visible || this._focus !== "form" || this.formKind !== "peer"
-      || !validHitGeometry(column, row, cols, rows)) return false;
-    if (shown === undefined || shown.cols !== cols || shown.rows !== rows) return false;
-    // The captured map must still be the map the pane currently draws: same
-    // geometry, same drawn ordering, and each written row still on the pane row
-    // it was written on. A reordered, scrolled, or re-flowed pane refuses rather
-    // than letting an old coordinate activate whatever now sits there.
-    const live = this.peerDisplay;
-    if (live === undefined || !sameDisplayedPeerRows(shown, live)) return false;
-    const clicked = shown.entries.find((candidate) => candidate.paneRow === row);
-    if (clicked === undefined) return false;
-    // The row now drawn on that written pane row must still be the same target,
-    // and the current complete render must still draw it with the same semantic
-    // intent it was drawn with. Stale targets refuse rather than reinterpret.
-    const drawn = live.entries.find((candidate) => candidate.paneRow === row);
-    if (drawn === undefined || !samePeerPaneRow(drawn.row, clicked.row)) return false;
-    const current = this.drawnPeerPaneRow(drawn.row.key);
-    if (current === undefined || !samePeerPaneRow(current, drawn.row)) return false;
-    // A Network opt-in (#788) map captured before its authority was revoked
-    // (a reflow) never toggles; other Network rows keep their existing behavior.
-    if (isPeerOptInRowKind(current.kind) && optInPointerEpoch !== this.peerOptInPointerEpoch) return false;
-    this.peerSelectedKey = current.key;
-    this.performPeerPaneAction(current);
-    return true;
-  }
-
   /** Dispatches one input chunk by current focus area. */
   handleInput(data: string): void {
     if (typeof data !== "string" || data.length === 0) {
@@ -8613,16 +7158,15 @@ export class SidebarController {
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
     // A fresh frame starts with no settled consent-dialog authority; only a
     // complete render of the exact dialog can re-establish a candidate token.
-    this.peerConsentRendered = false;
-    this.peerRepairPane.beginFrame();
+    this.peer.beginFrame();
     // The remote-close dialog's written proof is re-established the same way:
     // only a complete render of the exact frozen target can mint/keep its token.
     this.remoteCloseRendered = false;
     if (!this._visible) {
       // A hidden pane draws no form, so nothing of the drawn New form survives it.
       this.invalidateFormPanePresentations();
-      this.invalidateSavedPickerPresentation();
-      this.invalidateSavedDeleteConfirmationDisplay();
+      this.savedPicker.invalidatePresentation();
+      this.savedPicker.invalidateDeleteDisplay();
       this.invalidateRemoteCloseConfirmationDisplay();
       return { lines: [] };
     }
@@ -8652,16 +7196,15 @@ export class SidebarController {
   renderRoster(cols: number, rows: number): { lines: string[] } {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
-    this.peerConsentRendered = false;
-    this.peerRepairPane.beginFrame();
+    this.peer.beginFrame();
     this.remoteCloseRendered = false;
-    this.invalidateSavedDeleteConfirmationDisplay();
+    this.savedPicker.invalidateDeleteDisplay();
     // A standalone roster render draws no form pane. The wide layout renders the
     // roster and then the form in one pass, so only a render that is NOT part of
     // a form pass may retire the drawn New form.
     if (this._focus !== "form") {
       this.invalidateFormPanePresentations();
-      this.invalidateSavedPickerPresentation();
+      this.savedPicker.invalidatePresentation();
     }
     if (cols < ROSTER_MIN_COLS || rows < ROSTER_MIN_ROWS) {
       return { lines: this.withPaneCanvas(this.renderRosterTooSmall(cols, rows).lines, cols) };
@@ -8714,15 +7257,13 @@ export class SidebarController {
   private renderFormSlot(cols: number, rows: number): { lines: string[]; cursor?: { column: number; row: number } } {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
-    this.peerConsentRendered = false;
-    this.peerRepairPane.beginFrame();
+    this.peer.beginFrame();
     this.remoteCloseRendered = false;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.displayedSavedRows = undefined;
-    this.savedQueryDisplay = undefined;
+    this.savedPicker.invalidateDeleteDisplay();
+    this.savedPicker.beginPaneFrame();
     // Only the network pane owns the displayed peer-row mapping; every other
     // form-slot pane forgets it so a stale map can never authorize an action.
-    if (this.formKind !== "peer") this.peerDisplay = undefined;
+    if (this.formKind !== "peer") this.peer.forgetRows();
     // The same rule for the grouped Settings submenu and the Theme pane.
     if (this.formKind !== "settings") this.settingsDisplay = undefined;
     if (this.formKind !== "theme") this.themePane.forgetDisplay();
@@ -8746,19 +7287,16 @@ export class SidebarController {
     }
     // Likewise only an uncovered Saved picker render may keep its drawn frame.
     if (this.formKind !== "saved" || this.peerConsentConfirmationActive || this.peerRepairConfirmationActive) {
-      this.invalidateSavedPickerPresentation();
+      this.savedPicker.invalidatePresentation();
     }
     if (cols < FORM_MIN_COLS || rows < FORM_MIN_ROWS) {
-      this.invalidateSavedPickerPresentation();
+      this.savedPicker.invalidatePresentation();
       // An unshowable form-slot frame forgets the drawn network rows and
       // revokes any consent candidate/proof: nothing off-screen may act, and no
       // earlier receipt may be restored by a later render at the old geometry.
-      this.peerDisplay = undefined;
       // The Network opt-in candidate and its written receipt (#788) go too, so a
       // pane restored to its old size needs a fresh written highlight.
-      this.invalidatePeerOptInDisplay();
-      this.invalidatePeerConsentDisplay();
-      this.invalidatePeerRepairDisplay();
+      this.peer.formSlotUnshowable();
       // An unshowable grouped menu or Theme pane is not on screen either: its
       // drawn rows may not keep authorizing Enter or a captured press.
       this.settingsDisplay = undefined;
@@ -8769,18 +7307,14 @@ export class SidebarController {
       this.releaseHiddenNewFormFocus();
       return this.offerNoticeReaderReturnFallback(this.renderTooSmall(cols, rows), cols, rows);
     }
-    if (this.peerConsentConfirmationActive) {
-      // Wide hostConfirmation slot: the security-sensitive consent dialog is
-      // placed in the right-hand pane while confirm focus is unchanged. The
-      // roster render stays independent for the left-hand notice/rows.
-      // A covering dialog means the New form is not the displayed pane.
+    if (this.peerConsentConfirmationActive || this.peerRepairConfirmationActive) {
+      // Wide hostConfirmation slot: the security-sensitive consent and
+      // storage-repair dialogs are placed in the right-hand pane while confirm
+      // focus is unchanged. The roster render stays independent for the
+      // left-hand notice/rows. A covering dialog means the New form is not the
+      // displayed pane.
       this.invalidateFormPanePresentations();
-      return this.renderPeerConsentPane(cols, rows);
-    }
-    if (this.peerRepairConfirmationActive) {
-      // The same wide hostConfirmation slot holds the storage-repair dialog.
-      this.invalidateFormPanePresentations();
-      return this.peerRepairPane.render(cols, rows);
+      return this.renderNetworkDialog(cols, rows);
     }
     if (this.formKind === "host-resources") {
       this.invalidateFormPanePresentations();
@@ -8792,7 +7326,7 @@ export class SidebarController {
     }
     if (this.formKind === "peer") {
       this.invalidateFormPanePresentations();
-      return this.renderPeerPane(cols, rows);
+      return this.peer.renderPane(cols, rows, this.peerUiSnapshot) ?? this.renderTooSmall(cols, rows);
     }
     if (this.formKind === "peer-field") {
       this.invalidateFormPanePresentations();
@@ -8800,7 +7334,7 @@ export class SidebarController {
     }
     if (this.formKind === "saved") {
       this.invalidateFormPanePresentations();
-      return this.renderSavedPane(cols, rows);
+      return this.savedPicker.render(cols, rows);
     }
     if (this.formKind === "shortcuts") {
       this.invalidateFormPanePresentations();
@@ -8835,18 +7369,17 @@ export class SidebarController {
   renderSavedDeleteConfirmation(cols: number, rows: number): { lines: string[] } {
     assertPaneDimension(cols, PANE_MAX_COLS, "cols");
     assertPaneDimension(rows, PANE_MAX_ROWS, "rows");
-    this.peerConsentRendered = false;
-    this.peerRepairPane.beginFrame();
+    this.peer.beginFrame();
     this.remoteCloseRendered = false;
-    this.invalidateSavedDeleteConfirmationDisplay();
+    this.savedPicker.invalidateDeleteDisplay();
     this.invalidateFormPanePresentations();
     // The confirmation covers the picker: its drawn frame is not on screen.
-    this.invalidateSavedPickerPresentation();
+    this.savedPicker.invalidatePresentation();
     if (!this.savedDeleteConfirmationActive) return { lines: [] };
     if (cols < ROSTER_MIN_COLS || rows < ROSTER_MIN_ROWS) {
       return { lines: this.withPaneCanvas(this.renderTooSmall(cols, rows).lines, cols) };
     }
-    return { lines: this.withPaneCanvas(this.renderSavedDeleteConfirmPane(cols, rows).lines, cols) };
+    return { lines: this.withPaneCanvas(this.savedPicker.renderDelete(cols, rows).lines, cols) };
   }
 
   private renderForFocus(
@@ -8864,13 +7397,11 @@ export class SidebarController {
       this.forgetDisplayedRoster();
       // A confirmation replaces the content pane: the New form is not drawn.
       this.invalidateFormPanePresentations();
-      this.invalidateSavedPickerPresentation();
+      this.savedPicker.invalidatePresentation();
       if (cols < ROSTER_MIN_COLS || rows < ROSTER_MIN_ROWS) {
         this.stopConfirmDisplayed = false;
-        this.peerConfirmDisplayed = false;
-        this.invalidateSavedDeleteConfirmationDisplay();
-        this.invalidatePeerConsentDisplay();
-        this.invalidatePeerRepairDisplay();
+        this.peer.dialogUnshowable();
+        this.savedPicker.invalidateDeleteDisplay();
         // An unshowable confirmation proves nothing: no pending remote close
         // keeps a written receipt or a confirmable token at this geometry.
         this.invalidateRemoteCloseConfirmationDisplay();
@@ -8878,11 +7409,11 @@ export class SidebarController {
       }
       return this.renderConfirmPane(cols, rows);
     }
-    this.invalidateSavedDeleteConfirmationDisplay();
+    this.savedPicker.invalidateDeleteDisplay();
     // Roster-only focus draws no content pane, so nothing of a drawn New form
     // (or Saved picker frame) can be submitted from it.
     this.invalidateFormPanePresentations();
-    this.invalidateSavedPickerPresentation();
+    this.savedPicker.invalidatePresentation();
     if (cols < ROSTER_MIN_COLS || rows < ROSTER_MIN_ROWS) {
       return this.renderRosterTooSmall(cols, rows);
     }
@@ -8984,7 +7515,7 @@ export class SidebarController {
     if (this.consumeFormEscapeClaim(data)) {
       return;
     }
-    if (this.consumeSavedActionClaim(data)) return;
+    if (this.consumeHeldActionClaim(data)) return;
     // The held Enter that submitted the New form or opened a saved
     // conversation must not replay its repeat/release into the newly focused
     // child after that success transferred ownership.
@@ -9032,7 +7563,7 @@ export class SidebarController {
       this.onInvalidate?.();
       return;
     }
-    if (this.consumeSavedActionClaim(data)) return;
+    if (this.consumeHeldActionClaim(data)) return;
     if (isKeyRelease(data)) {
       return;
     }
@@ -9524,7 +8055,8 @@ export class SidebarController {
       return;
     }
     if (entry.kind === "saved") {
-      this.openSavedPane();
+      this.forgetDisplayedRoster(); // narrow layouts overlay the roster
+      this.savedPicker.open();
       return;
     }
     if (entry.kind === "new") {
@@ -9987,7 +8519,7 @@ export class SidebarController {
     const generation = display.generation;
     const renderToken = display.token;
     // Claim the held confirm key so its repeat/release cannot submit twice.
-    this.claimHeldAction(this.peerConsentActionMatcher(data));
+    this.claimHeldAction(this.heldKeyMatcher(data));
     // Dispatch while this exact dialog is still current: Main's synchronous
     // guard must observe a live, current, written dialog for this generation.
     this.emit({
@@ -10045,7 +8577,7 @@ export class SidebarController {
       if (returnEvent === "press") this.claimReturnToMainChord();
       return;
     }
-    if (this.consumeSavedActionClaim(data)) return;
+    if (this.consumeHeldActionClaim(data)) return;
     if (isKeyRelease(data)) return;
     if (matchesKey(data, "escape")) {
       if (isKeyRepeat(data)) return;
@@ -10079,7 +8611,7 @@ export class SidebarController {
       return;
     }
     if (this.formKind === "saved") {
-      this.handleSavedPaneInput(data);
+      this.savedPicker.handleInput(data);
       return;
     }
     if (this.formKind === "peer") {
@@ -10221,1147 +8753,127 @@ export class SidebarController {
     }
   }
 
+  // --- Saved-conversation picker (#323): what the picker borrows from the sidebar. ---
 
+  private createSavedPicker(): SavedPicker {
+    return new SavedPicker({
+      surface: () => this._visible && this._focus === "form" && this.formKind === "saved" ? "picker"
+        : this.savedDeleteConfirmationActive ? "delete" : "other",
+      ownsPane: () => this.formKind === "saved",
+      isOpen: () => this.formKind === "saved" || this.confirmPurpose === "saved-delete",
+      destinations: () => this.savedDestinations(),
+      nextRequestId: () => this.nextRequestId++,
+      pasteInProgress: () => this.formPasteActive || this.formPasteCarry.length > 0,
+      routeBracketedPaste: (data) => this.routeBracketedPaste(data),
+      dropPasteCarry: () => {
+        this.formPasteCarry = "";
+      },
+      consumeReservedInput: (data, beforeToggle) => this.consumeReservedMenuInput(data, beforeToggle),
+      claimHeldAction: (matches) => this.claimHeldAction(matches),
+      claimSubmit: (matches) => {
+        this.formSubmitClaim = matches;
+      },
+      claimEscape: () => {
+        this.formEscapeClaimed = true;
+      },
+      transition: (next) => this.followSavedPicker(next),
+      emit: (action) => this.emit(action),
+      invalidate: () => this.onInvalidate?.(),
+      toggleLabel: () => this.toggleLabel,
+      paint: (role) => this.paint(role),
+      confirmFrame: (header, body, hints, cols, rows) => this.confirmFrameLines(header, body, hints, cols, rows),
+      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+    }, this.createSavedQueryInput);
+  }
 
+  /** The destinations a Saved Host choice may name; undefined before any network snapshot. */
+  private savedDestinations(): readonly SavedDestination[] | undefined {
+    const snapshot = this.peerUiSnapshot;
+    return snapshot === undefined ? undefined : (snapshot.hosts ?? []).map((host) => ({
+      id: host.id,
+      label: host.label,
+      hostRunId: peerHostRosterRunId(host),
+      connected: host.state === "connected",
+      saved: host.saved,
+    }));
+  }
 
-  // --- Saved-conversation picker (issue 323): deliberate, read-only. ---
+  /** Move pane ownership and focus for the picker, which has already settled its own state. */
+  private followSavedPicker(next: SavedPickerTransition): void {
+    switch (next.to) {
+      case "picker":
+        this.disposeFormField();
+        this.formKind = "saved";
+        this.editTarget = undefined;
+        this.pendingCreate = undefined;
+        this.pendingRename = undefined;
+        this.pendingShortcutSave = undefined;
+        this.formError = undefined;
+        this.noticeError = undefined;
+        this._focus = "form";
+        return;
+      case "delete":
+        this.confirmPurpose = "saved-delete";
+        this._focus = "confirm";
+        return;
+      case "list":
+        this.confirmPurpose = "quit";
+        this._focus = "form";
+        return;
+      case "roster":
+        this.confirmPurpose = "quit";
+        this.abandonForm();
+        this._focus = "sidebar";
+        return;
+      case "opened-local":
+        this.leaveSavedPickerForMain(() => this.acceptCompletedRow(next.id));
+        this.emit({ type: "select", id: next.id });
+        return;
+      case "opened-remote":
+        this.leaveSavedPickerForMain();
+        this.emit({ type: "select-remote", hostId: next.hostId, hostRunId: next.hostRunId, rowId: next.rowId });
+        return;
+    }
+  }
 
-  /**
-   * Opens the saved-conversation picker in the form pane slot and requests a
-   * fresh listing of the shared native catalog. Highlighting rows never
-   * touches any running session; only an explicit Enter on a row emits a
-   * saved-open action.
-   */
-  private openSavedPane(): void {
-    this.forgetDisplayedRoster(); // narrow layouts overlay the roster
-    this.disposeSavedQueryInput();
+  private leaveSavedPickerForMain(select?: () => void): void {
+    this.confirmPurpose = "quit";
     this.disposeFormField();
-    this.formKind = "saved";
-    this.editTarget = undefined;
-    this.pendingCreate = undefined;
-    this.pendingRename = undefined;
-    this.pendingShortcutSave = undefined;
-    this.pendingSavedOpen = undefined;
-    this.pendingSavedDeleteCheck = undefined;
-    this.savedDeleteTarget = undefined;
-    this.savedDeleteOperation = undefined;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.formError = undefined;
-    this.noticeError = undefined;
-    this.savedRows = [];
-    this.savedIssueCount = 0;
-    this.savedError = undefined;
-    this.savedSelectedIndex = 0;
-    this.savedListTop = 0;
-    // Every opening shows LOCAL with a blank query; nothing of an earlier
-    // remote choice, its results, or its pending UI ownership survives.
-    this.resetRemoteSavedPicker();
-    this._focus = "form";
-    this.displayedSavedRows = undefined;
-    const requestId = this.nextRequestId++;
-    this.savedPickerId = requestId;
-    this.savedQueryRevision = 0;
-    this.openSavedQueryInput();
-    this.pendingSavedList = { requestId };
-    this.emit({ type: "saved-list", requestId });
-  }
-
-  /** A fresh native query Input (blank), with the same fallback notice as before. */
-  private openSavedQueryInput(): void {
-    this.disposeSavedQueryInput();
-    const { input, notice } = this.createQueryInput();
-    this.savedQueryInput = input;
-    this.savedQueryNotice = notice;
-  }
-
-  private createQueryInput(): { readonly input: SidebarSavedQueryInput; readonly notice: string | undefined } {
-    try {
-      const input = this.createSavedQueryInput?.() ?? createDefaultSavedQueryInput();
-      return { input, notice: input.notice };
-    } catch {
-      return {
-        input: createDefaultSavedQueryInput(),
-        notice: "Native query input is unavailable; using Pi's default keys",
-      };
-    }
-  }
-
-  /** Drop every remote Saved fact and UI ownership; accepted owner work is never cancelled. */
-  private resetRemoteSavedPicker(): void {
-    this.savedHost = { kind: "local" };
-    this.savedHostFocused = false;
-    this.remoteSaved = undefined;
-    this.remoteSavedNotice = undefined;
-    this.pendingRemoteSavedResume = undefined;
-    this.pendingRemoteSavedDeleteCheck = undefined;
-    this.remoteSavedDeleteTarget = undefined;
-    this.remoteSavedDeleteOperation = undefined;
-    this.remoteSavedPolicyOverlay = undefined;
-    this.retireSavedViewAuthority();
-  }
-
-  /**
-   * Advance the monotonic Saved view epoch: the drawn remote frame and every
-   * frozen remote operation lose their UI authority for good (a later return to
-   * identical values cannot revive them), and an unanswered Delete prepare is
-   * dropped. A pending Resume keeps only its duplicate fence; its late reply can
-   * no longer select anything. Accepted owner work is never cancelled.
-   */
-  private retireSavedViewAuthority(): void {
-    this.savedViewEpoch += 1;
-    this.invalidateSavedPickerPresentation();
-    this.pendingRemoteSavedDeleteCheck = undefined;
-  }
-
-  /**
-   * Dismisses the picker and restores the roster display. Cancelling an
-   * outstanding listing only aborts that read; it never pauses, stops, or
-   * rolls back any instance. A pending saved-open keeps running in the
-   * backend; its late result is fenced by requestId.
-   */
-  private dismissSavedPane(): void {
-    const pickerId = this.savedPickerId;
-    if (pickerId !== undefined) {
-      // Closed discriminator: a remote picker retires only through its own
-      // remote intent and never reaches Main's local catalog route.
-      if (this.savedHost.kind === "remote") {
-        this.emit({ type: "saved-remote-dismiss", pickerId, hostId: this.savedHost.hostId });
-      } else {
-        this.emit({ type: "saved-dismiss", pickerId });
-      }
-    }
-    if (this.pendingSavedList !== undefined) {
-      this.emit({ type: "saved-cancel", requestId: this.pendingSavedList.requestId });
-      this.pendingSavedList = undefined;
-    }
-    this.pendingSavedOpen = undefined; // UI ownership only; the backend op continues
-    this.clearSavedPickerState();
-    this.abandonForm();
-    this.savedError = undefined;
-    this.displayedSavedRows = undefined; // dismissal invalidates the display record
-    this._focus = "sidebar";
-  }
-
-  private handleSavedPaneInput(data: string): void {
-    // The Host line (shown only when a remote choice exists) is reached with
-    // standard Shift+Tab, recognized before the bracketed-paste carry exactly as
-    // the New form's Host line is. Nothing is bypassed during a real paste.
-    if (!this.formPasteActive && this.formPasteCarry.length === 0
-      && this.savedHostLineShown() && matchesShiftTab(data)
-      && this.handleSavedHostKey(data)) return;
-    // Bracketed paste is opaque in the picker and never activates a row; a
-    // streamed body chunk that merely equals a host/native action must not
-    // dismiss or delete. The native Input still owns paste insertion, except
-    // while the Host line owns focus: a paste never edits a hidden query.
-    if (this.routeBracketedPaste(data)) {
-      if (!this.savedHostFocused) this.feedSavedQueryInput(data);
-      return;
-    }
-    // Fence the held Escape that canceled only a host-owned form across focus
-    // domains until its release or a fresh Escape press.
-    if (this.consumeFormEscapeClaim(data)) return;
-    if (this.consumeClaimedReturnChord(data)) return;
-    if (this.handleReservedToggle(data, () => this.dismissSavedPane())) return;
-    // Host-owned picker UI: the configured return chord is consumed, never a row action. An
-    // initial press is claimed so its repeat/release stays fenced across any
-    // subsequent focus change while the key is still held; the release clears
-    // the claim.
-    const returnEvent = hostKeyEventType(data, this.returnToMainKey);
-    if (returnEvent !== undefined) {
-      if (returnEvent === "press") this.claimReturnToMainChord();
-      return;
-    }
-    if (this.consumeSavedActionClaim(data)) return;
-    // While the Host line owns focus only its own selection gestures act.
-    if (this.savedHostFocused && this.handleSavedHostKey(data)) return;
-    if (isKeyRelease(data)) return;
-    if (this.savedMatches(data, "tui.select.up")) {
-      this.moveSavedSelection(-1);
-      this.onInvalidate?.();
-      return;
-    }
-    if (this.savedMatches(data, "tui.select.down")) {
-      this.moveSavedSelection(1);
-      this.onInvalidate?.();
-      return;
-    }
-    // Suppress repeats of host actions while preserving native Input editing repeats.
-    if (isKeyRepeat(data)) {
-      const actionRepeat = this.savedMatches(data, "app.session.delete")
-        || this.savedMatches(data, "tui.select.confirm")
-        || this.savedMatches(data, "tui.select.cancel")
-        || (this.savedQuery.length === 0
-          && this.savedMatches(data, "app.session.deleteNoninvasive"));
-      if (!actionRepeat) this.feedSavedQueryInput(data);
-      return;
-    }
-    // Local and remote rows take separate routes: a remote row can never reach a
-    // local saved-open/delete action (or the reverse), whatever its id or file.
-    if (this.savedMatches(data, "app.session.delete")) {
-      if (this.savedHost.kind === "remote") this.beginRemoteSavedDeleteCheck("app.session.delete");
-      else this.beginSavedDeleteCheck("app.session.delete");
-      return;
-    }
-    if (this.savedMatches(data, "app.session.deleteNoninvasive")) {
-      if (this.savedQuery.length !== 0) this.feedSavedQueryInput(data);
-      else if (this.savedHost.kind === "remote") this.beginRemoteSavedDeleteCheck("app.session.deleteNoninvasive");
-      else this.beginSavedDeleteCheck("app.session.deleteNoninvasive");
-      return;
-    }
-    if (this.savedMatches(data, "tui.select.confirm")) {
-      if (this.savedHost.kind === "remote") this.activateRemoteSavedRow(this.savedSelectedIndex);
-      else this.activateSavedRow();
-      return;
-    }
-    if (this.savedMatches(data, "tui.select.cancel")) {
-      this.claimSavedAction(this.savedActionMatcher("tui.select.cancel"));
-      if (matchesKey(data, "escape")) this.formEscapeClaimed = true;
-      this.dismissSavedPane();
-      return;
-    }
-    this.feedSavedQueryInput(data);
-  }
-
-  private savedMatches(data: string, action: SidebarSavedPickerAction): boolean {
-    try {
-      return this.savedQueryInput?.matches(data, action) ?? defaultSavedActionMatch(data, action);
-    } catch {
-      return false;
-    }
-  }
-
-  private feedSavedQueryInput(data: string): void {
-    const input = this.savedQueryInput;
-    if (!input) return;
-    const before = input.getValue();
-    try { input.handleInput(data); } catch { return; }
-    const after = input.getValue();
-    if (after !== before) {
-      this.displayedSavedRows = undefined;
-      this.savedQueryRevision += 1;
-      if (this.savedHost.kind === "remote") {
-        // The OWNER matches the exact query text; this side never searches,
-        // indexes, or filters anything itself.
-        this.requestRemoteSavedResult(false);
-      } else if (this.savedPickerId !== undefined) {
-        this.emit({
-          type: "saved-search",
-          pickerId: this.savedPickerId,
-          revision: this.savedQueryRevision,
-          query: after,
-        });
-      }
-    }
-    this.onInvalidate?.();
-  }
-
-  private beginSavedDeleteCheck(action: "app.session.delete" | "app.session.deleteNoninvasive"): void {
-    if (this.savedHost.kind !== "local") return;
-    if (this.pendingSavedList !== undefined || this.pendingSavedOpen !== undefined
-      || this.pendingSavedDeleteCheck !== undefined || this.savedDeleteTarget !== undefined) return;
-    const row = this.savedRows[this.savedSelectedIndex];
-    const shown = this.displayedSavedRows;
-    const pickerId = this.savedPickerId;
-    if (row === undefined || shown === undefined || pickerId === undefined
-      || !shown.entries.some((entry) => entry.index === this.savedSelectedIndex && entry.entry === row)) return;
-    const requestId = this.nextRequestId++;
-    const context: SavedDeleteContext = Object.freeze({
-      pickerId,
-      requestId,
-      id: row.id,
-      file: row.file,
-      revision: this.savedQueryRevision,
-      row: Object.freeze({ ...row }),
-    });
-    this.pendingSavedDeleteCheck = context;
-    this.displayedSavedRows = undefined;
-    this.savedError = undefined;
-    this.claimSavedAction(this.savedActionMatcher(action));
-    this.emit({
-      type: "saved-delete-prepare",
-      pickerId,
-      requestId,
-      id: row.id,
-      file: row.file,
-      revision: this.savedQueryRevision,
-    });
-  }
-
-  private claimSavedAction(matches: (data: string) => boolean): void {
-    this.claimHeldAction(matches);
+    this.formKind = undefined;
+    select?.();
+    this._focus = "main";
   }
 
   /** Bounded held-key fence shared by picker and network-consent actions. */
   private claimHeldAction(matches: (data: string) => boolean): void {
-    this.savedActionClaims.push(matches);
-    if (this.savedActionClaims.length > 8) this.savedActionClaims.splice(0, this.savedActionClaims.length - 8);
+    this.heldActionClaims.push(matches);
+    if (this.heldActionClaims.length > 8) this.heldActionClaims.splice(0, this.heldActionClaims.length - 8);
   }
 
-  private savedActionMatcher(action: SidebarSavedPickerAction): (data: string) => boolean {
-    const input = this.savedQueryInput;
-    return input === undefined
-      ? (data) => defaultSavedActionMatch(data, action)
-      : (data) => input.matches(data, action);
+  /** Matches every event of the one key that sent `data`, whatever its encoding. */
+  private heldKeyMatcher(data: string): (candidate: string) => boolean {
+    const key = parseKey(data) as KeyId | undefined;
+    if (key !== undefined) return (candidate) => matchesKey(candidate, key);
+    const printable = printableOf(data);
+    return (candidate) => printable !== undefined && printableOf(candidate) === printable;
   }
 
-  private consumeSavedActionClaim(data: string): boolean {
+  private consumeHeldActionClaim(data: string): boolean {
     let consumed = false;
-    for (const matches of [...this.savedActionClaims]) {
+    for (const matches of [...this.heldActionClaims]) {
       let matched = false;
       try { matched = matches(data); } catch { /* malformed event is not a match */ }
       if (!matched) continue;
       if (isKeyRelease(data)) {
-        this.savedActionClaims.splice(this.savedActionClaims.indexOf(matches), 1);
+        this.heldActionClaims.splice(this.heldActionClaims.indexOf(matches), 1);
         consumed = true;
       } else if (isKeyRepeat(data)) {
         consumed = true;
       } else {
-        this.savedActionClaims.splice(this.savedActionClaims.indexOf(matches), 1);
+        this.heldActionClaims.splice(this.heldActionClaims.indexOf(matches), 1);
       }
     }
     return consumed;
-  }
-
-  private moveSavedSelection(delta: number): void {
-    if (this.savedHost.kind === "remote") {
-      // Absolute wrap over the FULL owner total (0 -> last and last -> 0); an
-      // uncached target is reached through one bounded window read.
-      const total = this.remoteSaved?.result?.total ?? 0;
-      if (total === 0) return;
-      const current = Math.min(this.savedSelectedIndex, total - 1);
-      const next = delta > 0
-        ? (current + 1 >= total ? 0 : current + 1)
-        : (current === 0 ? total - 1 : current - 1);
-      if (next !== this.savedSelectedIndex) {
-        this.savedSelectedIndex = next;
-        // An actual selection change permanently retires every written frame
-        // and pending UI ownership; moving back never revives them.
-        this.retireSavedViewAuthority();
-      }
-      this.requestRemoteSavedCoverage();
-      return;
-    }
-    if (this.savedRows.length === 0) return;
-    const current = this.savedSelectedIndex;
-    this.savedSelectedIndex = (current + delta + this.savedRows.length) % this.savedRows.length;
-  }
-
-  /**
-   * Deliberately opens the highlighted conversation. While a listing is still
-   * in flight there is nothing to open; while an open is already pending the
-   * row is not re-emitted.
-   */
-  private activateSavedRow(): void {
-    if (this.savedHost.kind !== "local") return;
-    if (this.pendingSavedList !== undefined) return;
-    const row = this.savedRows[this.savedSelectedIndex];
-    if (row === undefined) return;
-    // Refuse to open a row the last valid picker render could not show whole:
-    // a too-small fallback or an undrawn/hidden selection never opens.
-    if (this.displayedSavedRows === undefined
-      || !this.displayedSavedRows.entries.some((displayed) => displayed.index === this.savedSelectedIndex
-        && displayed.entry === row)) return;
-    if (this.pendingSavedOpen !== undefined) {
-      this.savedError = "A saved conversation is already starting";
-      return;
-    }
-    const requestId = this.nextRequestId++;
-    this.pendingSavedOpen = { requestId };
-    this.savedError = undefined;
-    // Claim the fresh submit key that opened the saved conversation: its
-    // repeat/release must not reach the newly focused native child after a
-    // successful completion. The picker's open key is Enter.
-    const confirmMatcher = this.savedActionMatcher("tui.select.confirm");
-    this.formSubmitClaim = confirmMatcher;
-    this.claimSavedAction(confirmMatcher);
-    this.emit({ type: "saved-open", requestId, file: row.file, sessionId: row.id });
-  }
-
-  /**
-   * Accepts one saved-conversation listing only while that request still owns
-   * the pane. Stale completions (dismissed or superseded panes) are ignored
-   * entirely and never seize a later-opened or dismissed UI.
-   */
-  completeSavedList(
-    requestId: number,
-    rows: readonly SidebarSavedRow[],
-    issueCount: number,
-    pickerId = requestId,
-  ): boolean {
-    if (this.pendingSavedList?.requestId !== requestId) return false; // stale: ignore
-    if (this.savedHost.kind !== "local") return false;
-    if (this.savedPickerId !== pickerId || (this.formKind !== "saved" && this.confirmPurpose !== "saved-delete")) return false;
-    this.pendingSavedList = undefined;
-    this.savedRows = sanitizeSavedRows(rows);
-    this.displayedSavedRows = undefined; // catalog replacement invalidates the display record
-    this.savedIssueCount = Number.isSafeInteger(issueCount) && issueCount > 0 ? issueCount : 0;
-    this.savedError = this.savedError ?? this.savedQueryNotice;
-    if (this.savedSelectedIndex >= this.savedRows.length) this.savedSelectedIndex = Math.max(0, this.savedRows.length - 1);
-    return true;
-  }
-
-  /** Replace picker rows only for the exact current private-catalog query revision. */
-  completeSavedSearch(pickerId: number, revision: number, rows: readonly SidebarSavedRow[]): boolean {
-    if (this.savedPickerId !== pickerId || this.savedQueryRevision !== revision
-      || this.formKind !== "saved" || this.pendingSavedList !== undefined
-      || this.savedHost.kind !== "local") return false;
-    const accepted = sanitizeSavedRows(rows);
-    this.displayedSavedRows = undefined;
-    this.savedRows = accepted;
-    if (this.savedSelectedIndex >= this.savedRows.length) this.savedSelectedIndex = Math.max(0, this.savedRows.length - 1);
-    this.onInvalidate?.();
-    return true;
-  }
-
-  /** Shows a bounded, truthful unavailable notice for a failed listing. */
-  failSavedList(requestId: number, message: string): void {
-    if (this.pendingSavedList?.requestId !== requestId) return; // stale: ignore
-    this.pendingSavedList = undefined;
-    this.savedError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    this.displayedSavedRows = undefined;
-  }
-
-  /**
-   * Completes a deliberate saved-open. A successful explicit Saved submission
-   * activates the restored child as the Main input owner without a second
-   * host-row Enter (the pane stays visible exactly as it was); the new row is
-   * highlighted only while the request still owns the open pane. Late
-   * completions never steal ownership or visibility.
-   */
-  completeSavedOpen(requestId: number, id: string): void {
-    if (this.pendingSavedOpen?.requestId !== requestId) return; // stale: ignore
-    this.pendingSavedOpen = undefined;
-    if (this._focus === "form" && this.formKind === "saved") {
-      this.savedError = undefined;
-      if (this.savedPickerId !== undefined) this.emit({ type: "saved-dismiss", pickerId: this.savedPickerId });
-      this.clearSavedPickerState();
-      this.displayedSavedRows = undefined;
-      this.disposeFormField();
-      this.formKind = undefined;
-      this.acceptCompletedRow(id);
-      this._focus = "main";
-      this.emit({ type: "select", id });
-    }
-  }
-
-  /** Shows a bounded refusal/failure notice while the picker still owns the pane. */
-  failSavedOpen(requestId: number, message: string): void {
-    if (this.pendingSavedOpen?.requestId !== requestId) return; // stale: ignore
-    this.pendingSavedOpen = undefined;
-    if (this._focus === "form" && this.formKind === "saved") {
-      this.savedError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-    }
-  }
-
-  private clearSavedPickerState(): void {
-    this.disposeSavedQueryInput();
-    this.savedPickerId = undefined;
-    this.savedQueryRevision = 0;
-    this.savedQueryNotice = undefined;
-    this.savedRows = [];
-    this.savedIssueCount = 0;
-    this.savedSelectedIndex = 0;
-    this.savedListTop = 0;
-    this.pendingSavedDeleteCheck = undefined;
-    this.savedDeleteTarget = undefined;
-    this.savedDeleteOperation = undefined;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.confirmPurpose = "quit";
-    // Remote picker state never outlives its pane. This releases UI ownership
-    // only: accepted owner work is never cancelled, stopped, or replayed.
-    this.resetRemoteSavedPicker();
-  }
-
-  private disposeSavedQueryInput(): void {
-    const input = this.savedQueryInput;
-    this.savedQueryInput = undefined;
-    this.savedQueryDisplay = undefined;
-    try { input?.dispose(); } catch { /* private query text is discarded even if UI cleanup fails */ }
-  }
-
-  // --- Saved picker Host line: Local by default, one host-owned selection. ---
-
-  /**
-   * The Host choices the Saved picker can name: Local first, then every
-   * destination the attached DTO reports connected AND describes with the
-   * optional Saved facts, with its exact observed owner run (an empty roster
-   * still reports one) and the OWNER's descriptive Saved support and delete
-   * exposure. A connected legacy owner described as unsupported stays an honest
-   * unsupported choice; a destination whose DTO carries no Saved description at
-   * all (an older coordinator) is not offered, so a Main without the Saved
-   * provider exposes no remote Saved choice. A destination the operator already
-   * chose stays listed after it disconnects or vanishes, so nothing silently
-   * falls back to Local or retargets another host. This viewer's own network
-   * settings are never consulted.
-   */
-  private savedHostOptions(): SavedHostOption[] {
-    const options: SavedHostOption[] = [{
-      kind: "local", hostId: "", label: NEW_FORM_LOCAL_HOST_LABEL, hostRunId: null,
-      connected: true, supported: true, deleteExposed: null,
-    }];
-    const chosen = this.savedHost;
-    const chosenHostId = chosen.kind === "remote" ? chosen.hostId : undefined;
-    let chosenListed = false;
-    for (const host of this.peerUiSnapshot?.hosts ?? []) {
-      const chosenHere = chosenHostId !== undefined && host.id === chosenHostId;
-      if (!chosenHere && (host.state !== "connected" || host.saved === undefined)) continue;
-      if (chosenHere) chosenListed = true;
-      const hostRunId = peerHostRosterRunId(host);
-      const supported = host.saved?.supported === true;
-      const overlay = this.remoteSavedPolicyOverlay;
-      const exposure = chosenHere && overlay !== undefined && overlay.hostId === host.id
-        && hostRunId !== null && overlay.hostRunId === hostRunId
-        ? overlay.deleteExposed
-        : host.saved?.deleteExposed ?? null;
-      options.push({
-        kind: "remote",
-        hostId: host.id,
-        label: sanitizeBounded(host.label, PEER_LABEL_MAX_CODEPOINTS),
-        hostRunId,
-        connected: host.state === "connected",
-        supported,
-        // An unsupported destination exposes nothing, whatever else it reports.
-        deleteExposed: supported ? exposure : null,
-      });
-    }
-    if (chosen.kind === "remote" && !chosenListed) {
-      options.push({
-        kind: "remote", hostId: chosen.hostId, label: chosen.label, hostRunId: null,
-        connected: false, supported: false, deleteExposed: null,
-      });
-    }
-    return options;
-  }
-
-  /** Stable identity of the Saved Host line's current choice. */
-  private savedHostKey(): string {
-    return newFormHostOptionKey(this.savedHost.kind === "local"
-      ? { kind: "local", hostId: "" }
-      : { kind: "remote", hostId: this.savedHost.hostId });
-  }
-
-  /** The drawn identity of the Saved option list plus its current choice. */
-  private savedHostOptionsKey(): string {
-    return JSON.stringify([
-      this.savedHostOptions().map((option) => [
-        newFormHostOptionKey(option), option.label, option.hostRunId, option.connected,
-        option.supported, option.deleteExposed,
-      ]),
-      this.savedHostKey(),
-    ]);
-  }
-
-  /** The current Saved choice as the fresh option list describes it. */
-  private currentSavedHostOption(): SavedHostOption | undefined {
-    const key = this.savedHostKey();
-    return this.savedHostOptions().find((option) => newFormHostOptionKey(option) === key);
-  }
-
-  /**
-   * The Host line exists only while a peer snapshot is attached AND at least one
-   * connected destination is described as Saved-capable (or a remote choice is
-   * already made); otherwise the picker is exactly the existing Local picker,
-   * row for row, key for key.
-   */
-  private savedHostLineShown(): boolean {
-    if (this.peerUiSnapshot === undefined || this.formKind !== "saved") return false;
-    return this.savedHost.kind === "remote"
-      || this.savedHostOptions().some((option) => option.kind === "remote" && option.supported);
-  }
-
-  /** True only for a connected, Saved-capable destination with an observed owner run. */
-  private remoteSavedHostUsable(
-    option: SavedHostOption | undefined,
-  ): option is SavedHostOption & { readonly kind: "remote"; readonly hostRunId: string } {
-    return option !== undefined && option.kind === "remote" && option.connected && option.supported
-      && typeof option.hostRunId === "string" && option.hostRunId.length > 0;
-  }
-
-  /** Fixed body text for a remote choice that cannot be asked anything. */
-  private remoteSavedUnusableText(option: SavedHostOption | undefined): string | undefined {
-    if (option === undefined || option.kind !== "remote" || !option.connected) return REMOTE_SAVED_DISCONNECTED_NOTICE;
-    if (!option.supported) return REMOTE_SAVED_UNSUPPORTED_NOTICE;
-    if (option.hostRunId === null || option.hostRunId.length === 0) return REMOTE_SAVED_NO_RUN_NOTICE;
-    return undefined;
-  }
-
-  /** A remote Saved picker currently owns the pane (its list or its delete dialog). */
-  private remoteSavedPickerOpen(): boolean {
-    return this.savedPickerId !== undefined && this.savedHost.kind === "remote" && this.remoteSaved !== undefined
-      && (this.formKind === "saved" || this.confirmPurpose === "saved-delete");
-  }
-
-  /** Cycle the one Saved Host selection; never a connect, retry, or retarget. */
-  private cycleSavedHost(direction: 1 | -1): void {
-    if (this.formKind !== "saved") return;
-    const options = this.savedHostOptions();
-    if (options.length < 2) return;
-    const key = this.savedHostKey();
-    const index = options.findIndex((option) => newFormHostOptionKey(option) === key);
-    const next = index < 0
-      ? options[0]
-      : options[((index + direction) % options.length + options.length) % options.length];
-    if (next !== undefined) this.selectSavedHost(next);
-  }
-
-  /**
-   * One ACTUAL Saved Host change. Selecting the same choice is a no-op. A
-   * different choice retires the previous picker identity through its own
-   * existing route (Local: `saved-dismiss` and any pending listing's
-   * `saved-cancel`; remote: `saved-remote-dismiss`), clears the query and every
-   * result, re-mints the picker identity, and lists the new choice: Local through
-   * the unchanged `saved-list`, a remote owner through one `saved-remote-list`
-   * when it can be asked at all. No per-host query history is kept.
-   */
-  private selectSavedHost(option: SavedHostOption): void {
-    const previousPicker = this.savedPickerId;
-    if (this.formKind !== "saved" || this._focus !== "form" || previousPicker === undefined) return;
-    if (newFormHostOptionKey(option) === this.savedHostKey()) return;
-    if (this.savedHost.kind === "local") {
-      this.emit({ type: "saved-dismiss", pickerId: previousPicker });
-      if (this.pendingSavedList !== undefined) {
-        this.emit({ type: "saved-cancel", requestId: this.pendingSavedList.requestId });
-        this.pendingSavedList = undefined;
-      }
-    } else {
-      this.emit({ type: "saved-remote-dismiss", pickerId: previousPicker, hostId: this.savedHost.hostId });
-    }
-    const hostFocused = this.savedHostFocused;
-    this.resetRemoteSavedPicker();
-    this.savedHostFocused = hostFocused;
-    this.savedRows = [];
-    this.savedIssueCount = 0;
-    this.savedError = undefined;
-    this.savedSelectedIndex = 0;
-    this.savedListTop = 0;
-    // A changed Host retires every pending UI ownership of the old choice; the
-    // backend work itself is never cancelled by this.
-    this.pendingSavedOpen = undefined;
-    this.pendingSavedDeleteCheck = undefined;
-    this.savedDeleteTarget = undefined;
-    this.savedDeleteOperation = undefined;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.displayedSavedRows = undefined;
-    this.openSavedQueryInput();
-    const pickerId = this.nextRequestId++;
-    this.savedPickerId = pickerId;
-    this.savedQueryRevision = 0;
-    if (option.kind === "local") {
-      this.pendingSavedList = { requestId: pickerId };
-      this.emit({ type: "saved-list", requestId: pickerId });
-    } else {
-      this.savedHost = { kind: "remote", hostId: option.hostId, label: option.label };
-      this.remoteSaved = {
-        catalog: undefined,
-        result: undefined,
-        windows: [],
-        resultRead: undefined,
-        windowReads: [],
-      };
-      this.requestRemoteSavedResult(true);
-    }
-    this.onInvalidate?.();
-  }
-
-  /**
-   * One key while the Saved picker's Host line is reachable. Shift+Tab focuses
-   * it; while it owns focus, Up/Left and Down/Right cycle the choice, Tab,
-   * Shift+Tab, or one fresh Escape return to the query, and every other key is
-   * consumed so it can never edit the query underneath. Mirrors the New form.
-   */
-  private handleSavedHostKey(data: string): boolean {
-    if (this.formKind !== "saved" || !this.savedHostLineShown()) {
-      this.savedHostFocused = false;
-      return false;
-    }
-    if (!this.savedHostFocused) {
-      if (!matchesShiftTab(data)) return false;
-      if (!isKeyRelease(data) && !isKeyRepeat(data)) {
-        this.savedHostFocused = true;
-        this.onInvalidate?.();
-      }
-      return true;
-    }
-    if (matchesKey(data, "tab") || matchesShiftTab(data)) {
-      if (!isKeyRelease(data) && !isKeyRepeat(data)) {
-        this.savedHostFocused = false;
-        this.onInvalidate?.();
-      }
-      return true;
-    }
-    if (isKeyRelease(data) || isKeyRepeat(data)) return true;
-    if (matchesKey(data, "escape")) {
-      // Leaving the control is the picker's own back gesture: no dismissal, and
-      // the still-held Escape keeps its fence. The Escape was consumed as a key,
-      // so it is not left behind as a possible paste-opener prefix either.
-      this.formEscapeClaimed = true;
-      this.formPasteCarry = "";
-      this.savedHostFocused = false;
-      this.onInvalidate?.();
-      return true;
-    }
-    if (matchesKey(data, "up") || matchesKey(data, "left")) this.cycleSavedHost(-1);
-    else if (matchesKey(data, "down") || matchesKey(data, "right")) this.cycleSavedHost(1);
-    return true;
-  }
-
-  /** Activates only the Saved Host line the captured render actually drew. */
-  private activateSavedHostAtFrom(
-    shown: DisplayedFormHostRow,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    if (!this._visible || this._focus !== "form" || this.formKind !== "saved") return false;
-    if (!validHitGeometry(column, row, cols, rows)) return false;
-    if (shown.cols !== cols || shown.rows !== rows || shown.row !== row) return false;
-    if (this.savedPickerId !== shown.formGeneration) return false;
-    if (!this.savedHostLineShown() || shown.optionKey !== this.savedHostOptionsKey()) return false;
-    if (column >= shown.valueStart && column < shown.valueEnd) {
-      this.cycleSavedHost(1);
-      return true;
-    }
-    this.savedHostFocused = true;
-    this.onInvalidate?.();
-    return true;
-  }
-
-  // --- Remote Saved windows: bounded reads over ONE owner result. ---
-
-  /** One cached owner row at an absolute result index, or undefined (loading). */
-  private remoteSavedRowAt(index: number): RemoteSavedRow | undefined {
-    const state = this.remoteSaved;
-    if (state === undefined) return undefined;
-    for (const window of state.windows) {
-      const relative = index - window.offset;
-      if (relative >= 0 && relative < window.rows.length) return window.rows[relative];
-    }
-    return undefined;
-  }
-
-  /** Window request size: the drawn list height within the lane's existing bounds. */
-  private remoteSavedWindowCount(): number {
-    return Math.min(REMOTE_SAVED_MAX_WINDOW_ROWS, Math.max(REMOTE_SAVED_PAGE_ROWS, this.savedLastListRows));
-  }
-
-  /**
-   * Ask the owner for a new result for the current query: `saved-remote-search`
-   * inside the bound catalog of the same run, otherwise (or when `forceList`) a
-   * fresh `saved-remote-list`. The previous result, its windows, and every
-   * outstanding read are retired first; the newest intent is the first
-   * submission of THAT query, never a retry. Nothing is asked of a destination
-   * that is disconnected, unsupported, or has no observed run.
-   */
-  private requestRemoteSavedResult(forceList: boolean): void {
-    const state = this.remoteSaved;
-    const pickerId = this.savedPickerId;
-    if (state === undefined || pickerId === undefined) return;
-    this.retireSavedViewAuthority();
-    state.result = undefined;
-    state.windows = [];
-    state.windowReads = [];
-    state.resultRead = undefined;
-    this.displayedSavedRows = undefined;
-    const option = this.currentSavedHostOption();
-    if (!this.remoteSavedHostUsable(option)) return;
-    const hostRunId = option.hostRunId;
-    const catalog = !forceList && state.catalog !== undefined && state.catalog.hostRunId === hostRunId
-      ? state.catalog
-      : undefined;
-    if (catalog === undefined) state.catalog = undefined;
-    const requestId = this.nextRequestId++;
-    const count = this.remoteSavedWindowCount();
-    const query = this.savedQuery;
-    const revision = this.savedQueryRevision;
-    state.resultRead = Object.freeze({
-      requestId,
-      kind: catalog === undefined ? "list" as const : "search" as const,
-      revision,
-      hostRunId,
-      catalogId: catalog?.catalogId,
-      resultId: undefined,
-      offset: 0,
-      count,
-    });
-    if (catalog === undefined) {
-      this.emit({
-        type: "saved-remote-list", pickerId, requestId, revision,
-        hostId: option.hostId, hostRunId, query, offset: 0, count,
-      });
-    } else {
-      this.emit({
-        type: "saved-remote-search", pickerId, requestId, revision,
-        hostId: option.hostId, hostRunId, catalogId: catalog.catalogId, query, offset: 0, count,
-      });
-    }
-  }
-
-  /**
-   * Make the selected row (first) and the drawn rows reachable through at most
-   * one new bounded window read. The window is aligned to the request size; if
-   * that aligned start is already cached (an earlier honest prefix was shorter),
-   * the read starts AT the wanted index, so a short prefix can never repeat the
-   * same window forever. Drawn-row reads never evict retained windows and never
-   * stack, so the follow-up chain is bounded; the selection is always reachable.
-   */
-  private requestRemoteSavedCoverage(): void {
-    const state = this.remoteSaved;
-    const pickerId = this.savedPickerId;
-    const result = state?.result;
-    const catalog = state?.catalog;
-    if (state === undefined || pickerId === undefined || result === undefined || catalog === undefined
-      || state.resultRead !== undefined || result.total === 0) return;
-    const option = this.currentSavedHostOption();
-    if (!this.remoteSavedHostUsable(option) || option.hostRunId !== catalog.hostRunId) return;
-    const selected = Math.min(this.savedSelectedIndex, result.total - 1);
-    let target: number | undefined;
-    if (this.remoteSavedRowAt(selected) === undefined) {
-      target = selected;
-    } else if (state.windowReads.length === 0
-      && (state.windows.length < REMOTE_SAVED_MAX_WINDOWS
-        || state.windows.some((window) => !this.remoteSavedWindowDrawn(window)))) {
-      // Drawn-row follow-ups may only displace an OFF-screen window, so the
-      // chain ends once every retained window is on screen: it is bounded.
-      const { first, end } = this.remoteSavedVisibleRange();
-      for (let index = first; index < end; index += 1) {
-        if (this.remoteSavedRowAt(index) === undefined) {
-          target = index;
-          break;
-        }
-      }
-    }
-    if (target === undefined) return;
-    const count = this.remoteSavedWindowCount();
-    const aligned = Math.floor(target / count) * count;
-    const offset = this.remoteSavedRowAt(aligned) === undefined ? aligned : target;
-    if (state.windowReads.some((read) => read.offset === offset)) return;
-    const requestId = this.nextRequestId++;
-    const revision = this.savedQueryRevision;
-    state.windowReads.push(Object.freeze({
-      requestId,
-      kind: "window" as const,
-      revision,
-      hostRunId: catalog.hostRunId,
-      catalogId: catalog.catalogId,
-      resultId: result.resultId,
-      offset,
-      count,
-    }));
-    while (state.windowReads.length > REMOTE_SAVED_MAX_WINDOWS) state.windowReads.shift();
-    this.emit({
-      type: "saved-remote-window", pickerId, requestId, revision,
-      hostId: option.hostId, hostRunId: catalog.hostRunId,
-      catalogId: catalog.catalogId, resultId: result.resultId, offset, count,
-    });
-  }
-
-  /**
-   * The list rows the next render will draw: the last drawn height from the
-   * scroll top `savedScrollWindow` will choose, which always contains the
-   * selection (so a selection that moved since the last render is never treated
-   * as off screen). Pure; it moves nothing.
-   */
-  private remoteSavedVisibleRange(): { readonly first: number; readonly end: number } {
-    const total = this.remoteSaved?.result?.total ?? 0;
-    const listRows = Math.max(1, this.savedLastListRows);
-    const first = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, total);
-    return { first, end: Math.min(total, first + listRows) };
-  }
-
-  /** True when a retained window intersects the rows the next render draws. */
-  private remoteSavedWindowDrawn(window: RemoteSavedWindow): boolean {
-    const { first, end } = this.remoteSavedVisibleRange();
-    return window.offset < end && window.offset + window.rows.length > first;
-  }
-
-  /**
-   * Retain the newest window plus at most two others: windows on screen first,
-   * then those nearest the selection. A window at the same offset, or one the
-   * newest window fully covers, is dropped. No full-catalog allocation is ever
-   * made from the owner's total.
-   */
-  private addRemoteSavedWindow(state: RemoteSavedState, window: RemoteSavedWindow): void {
-    const selected = this.savedSelectedIndex;
-    const windowEnd = window.offset + window.rows.length;
-    const distance = (candidate: RemoteSavedWindow): number => {
-      const last = candidate.offset + candidate.rows.length - 1;
-      if (selected < candidate.offset) return candidate.offset - selected;
-      if (selected > last) return selected - last;
-      return 0;
-    };
-    const rank = (candidate: RemoteSavedWindow): number => (this.remoteSavedWindowDrawn(candidate) ? 0 : 1);
-    const selectedBefore = this.remoteSavedRowAt(selected)?.entryId;
-    const others = state.windows
-      .filter((candidate) => candidate.offset !== window.offset
-        && !(candidate.offset >= window.offset && candidate.offset + candidate.rows.length <= windowEnd))
-      .sort((left, right) => rank(left) - rank(right) || distance(left) - distance(right));
-    state.windows = [window, ...others.slice(0, REMOTE_SAVED_MAX_WINDOWS - 1)];
-    // Merely re-received data is never a grant: losing the selected cached row
-    // retires the view for good, and a drawn frame whose rows were evicted is
-    // dropped instead of becoming current again when they are refetched.
-    if (selectedBefore !== undefined && this.remoteSavedRowAt(selected)?.entryId !== selectedBefore) {
-      this.retireSavedViewAuthority();
-    }
-    const candidate = this.savedPickerCandidate;
-    if (candidate !== undefined && !candidate.presentation.drawn.every((drawn) =>
-      this.remoteSavedRowAt(drawn.index)?.entryId === drawn.entryId)) {
-      this.invalidateSavedPickerPresentation();
-    }
-  }
-
-  /** Forget one answered (or failed) read so it is never re-awaited. */
-  private retireRemoteSavedRead(state: RemoteSavedState, intent: RemoteSavedReadIntent): void {
-    if (state.resultRead === intent) {
-      state.resultRead = undefined;
-      return;
-    }
-    state.windowReads = state.windowReads.filter((candidate) => candidate !== intent);
-  }
-
-  /**
-   * True while a captured remote picker frame still describes the current pane:
-   * it is the newest candidate, the pane is the visible Saved picker, and the
-   * view epoch, picker, query revision, destination, run, live delete exposure,
-   * catalog, result, total, selection, and every drawn row's cached owner entry
-   * are unchanged. Any new Host, query, window replacement, eviction, selection
-   * change (even one later reversed), dismissal, or resize fails it for good.
-   */
-  private remoteSavedCandidateCurrent(candidate: SavedPickerCandidate): boolean {
-    if (candidate !== this.savedPickerCandidate) return false;
-    if (!this._visible || this._focus !== "form" || this.formKind !== "saved") return false;
-    const state = this.remoteSaved;
-    const presentation = candidate.presentation;
-    if (state === undefined || this.savedHost.kind !== "remote"
-      || presentation.viewEpoch !== this.savedViewEpoch
-      || presentation.pickerId !== this.savedPickerId
-      || presentation.revision !== this.savedQueryRevision
-      || presentation.hostId !== this.savedHost.hostId) return false;
-    const option = this.currentSavedHostOption();
-    if (!this.remoteSavedHostUsable(option) || option.hostRunId !== presentation.hostRunId
-      || (option.deleteExposed === true) !== presentation.deleteExposed) return false;
-    if (state.resultRead !== undefined || state.catalog === undefined || state.result === undefined
-      || state.catalog.hostRunId !== presentation.hostRunId
-      || state.catalog.catalogId !== presentation.catalogId
-      || state.result.resultId !== presentation.resultId
-      || state.result.total !== presentation.total) return false;
-    if (presentation.selectedIndex !== this.savedSelectedIndex) return false;
-    return presentation.drawn.every((drawn) => this.remoteSavedRowAt(drawn.index)?.entryId === drawn.entryId);
-  }
-
-  /**
-   * Freeze one remote entry operation from the ACTUAL-WRITTEN current picker
-   * frame: the selected row (keyboard) or another row that frame drew (a press).
-   * A loading placeholder is never actionable (silently, like an undrawn local
-   * row); an unwritten, superseded, or changed frame refuses with a fixed notice
-   * and sends nothing. File path and caption are display only: the operation
-   * names opaque owner handles and the current view epoch exclusively.
-   */
-  private writtenRemoteSavedOperation(index: number): RemoteSavedOperation | undefined {
-    const cached = this.remoteSavedRowAt(index);
-    if (cached === undefined) return undefined;
-    const candidate = this.savedPickerCandidate;
-    if (candidate === undefined || !candidate.written || !this.remoteSavedCandidateCurrent(candidate)) {
-      this.savedError = REMOTE_SAVED_UNWRITTEN_NOTICE;
-      this.onInvalidate?.();
-      return undefined;
-    }
-    const presentation = candidate.presentation;
-    const drawn = presentation.drawn.find((row) => row.index === index);
-    if (drawn === undefined || drawn.entryId !== cached.entryId) return undefined;
-    const option = this.currentSavedHostOption();
-    return Object.freeze({
-      pickerId: presentation.pickerId,
-      requestId: this.nextRequestId++,
-      revision: presentation.revision,
-      hostId: presentation.hostId,
-      hostRunId: presentation.hostRunId,
-      catalogId: presentation.catalogId,
-      resultId: presentation.resultId,
-      entryId: cached.entryId,
-      index,
-      selectedIndex: this.savedSelectedIndex,
-      viewEpoch: this.savedViewEpoch,
-      renderToken: presentation.renderToken,
-      row: cached.row,
-      hostLabel: option?.label ?? "",
-    });
-  }
-
-  /**
-   * True while a frozen remote operation still owns the picker: the same view
-   * epoch (so no selection, query, result, Host, run, or eviction change has
-   * happened since, even one later reversed), picker, query revision,
-   * destination, usable run, catalog, result, selection, and the same cached
-   * owner entry at its index.
-   */
-  private remoteSavedOperationOwned(operation: RemoteSavedOperation): boolean {
-    const state = this.remoteSaved;
-    if (operation.viewEpoch !== this.savedViewEpoch) return false;
-    if (state === undefined || this.savedHost.kind !== "remote"
-      || this.savedHost.hostId !== operation.hostId) return false;
-    if (this.savedPickerId !== operation.pickerId || this.savedQueryRevision !== operation.revision) return false;
-    if (state.catalog === undefined || state.result === undefined
-      || state.catalog.hostRunId !== operation.hostRunId || state.catalog.catalogId !== operation.catalogId
-      || state.result.resultId !== operation.resultId) return false;
-    const option = this.currentSavedHostOption();
-    if (!this.remoteSavedHostUsable(option) || option.hostRunId !== operation.hostRunId) return false;
-    if (this.savedSelectedIndex !== operation.selectedIndex) return false;
-    return this.remoteSavedRowAt(operation.index)?.entryId === operation.entryId;
-  }
-
-  /**
-   * Deliberately resume one remote row (Enter on the written selection, or a
-   * press on a written drawn row). Emits exactly one `saved-remote-resume`
-   * intent; the OWNER performs its native resume. Nothing local is opened.
-   */
-  private activateRemoteSavedRow(index: number): void {
-    const state = this.remoteSaved;
-    if (state === undefined || state.resultRead !== undefined
-      || this.pendingRemoteSavedDeleteCheck !== undefined) return;
-    if (this.pendingRemoteSavedResume !== undefined) {
-      this.savedError = "A saved conversation is already starting";
-      this.onInvalidate?.();
-      return;
-    }
-    const operation = this.writtenRemoteSavedOperation(index);
-    if (operation === undefined) return;
-    this.pendingRemoteSavedResume = operation;
-    this.savedError = undefined;
-    // Same held-key fence as a local open: the confirm key's repeat/release
-    // never reaches a later focused pane.
-    const confirmMatcher = this.savedActionMatcher("tui.select.confirm");
-    this.formSubmitClaim = confirmMatcher;
-    this.claimSavedAction(confirmMatcher);
-    this.emit({
-      type: "saved-remote-resume",
-      pickerId: operation.pickerId,
-      requestId: operation.requestId,
-      revision: operation.revision,
-      hostId: operation.hostId,
-      hostRunId: operation.hostRunId,
-      catalogId: operation.catalogId,
-      resultId: operation.resultId,
-      entryId: operation.entryId,
-      renderToken: operation.renderToken,
-    });
-  }
-
-  /**
-   * Remote delete key: refused with a fixed notice unless the OWNER currently
-   * exposes remote delete; otherwise one owner prepare for the written selected
-   * row. A prepare is never a confirmation.
-   */
-  private beginRemoteSavedDeleteCheck(action: "app.session.delete" | "app.session.deleteNoninvasive"): void {
-    const state = this.remoteSaved;
-    if (state === undefined || state.resultRead !== undefined || this.pendingRemoteSavedResume !== undefined
-      || this.pendingRemoteSavedDeleteCheck !== undefined || this.remoteSavedDeleteTarget !== undefined) return;
-    if (this.currentSavedHostOption()?.deleteExposed !== true) {
-      this.claimSavedAction(this.savedActionMatcher(action));
-      this.savedError = REMOTE_SAVED_DELETE_OFF_NOTICE;
-      this.onInvalidate?.();
-      return;
-    }
-    const operation = this.writtenRemoteSavedOperation(this.savedSelectedIndex);
-    if (operation === undefined) return;
-    this.pendingRemoteSavedDeleteCheck = operation;
-    this.displayedSavedRows = undefined;
-    this.savedError = undefined;
-    this.claimSavedAction(this.savedActionMatcher(action));
-    this.emit({
-      type: "saved-remote-delete-prepare",
-      pickerId: operation.pickerId,
-      requestId: operation.requestId,
-      revision: operation.revision,
-      hostId: operation.hostId,
-      hostRunId: operation.hostRunId,
-      catalogId: operation.catalogId,
-      resultId: operation.resultId,
-      entryId: operation.entryId,
-      renderToken: operation.renderToken,
-    });
-  }
-
-  /**
-   * The written remote delete confirmation: the same keys and the same written
-   * warning fence as the local dialog. Pasted bodies never reach here (routed as
-   * opaque by `handleConfirmInput`). An actual confirmation attempt while the
-   * current owner exposure is Off, or whose run/result changed, closes with a
-   * fixed notice; an emitted delete is never sent twice.
-   */
-  private handleRemoteSavedDeleteConfirmInput(data: string): void {
-    if (this.savedMatches(data, "tui.select.cancel")) {
-      this.claimSavedAction(this.savedActionMatcher("tui.select.cancel"));
-      if (matchesKey(data, "escape")) this.formEscapeClaimed = true;
-      this.cancelSavedDeleteConfirmation();
-      return;
-    }
-    if (!this.savedDeleteConfirmationDisplayed || !this.savedMatches(data, "tui.select.confirm")) return;
-    const target = this.remoteSavedDeleteTarget;
-    if (target === undefined || this.remoteSavedDeleteOperation !== undefined
-      || this.savedPickerId !== target.pickerId) return;
-    const exposed = this.currentSavedHostOption()?.deleteExposed === true;
-    if (!exposed || !this.remoteSavedOperationOwned(target)) {
-      this.cancelSavedDeleteConfirmation();
-      this.savedError = exposed ? REMOTE_SAVED_HOST_CHANGED_NOTICE : REMOTE_SAVED_DELETE_OFF_NOTICE;
-      return;
-    }
-    const renderToken = this.savedDeleteConfirmationRenderToken;
-    if (renderToken === undefined) return;
-    const operation: RemoteSavedOperation = Object.freeze({
-      ...target,
-      requestId: this.nextRequestId++,
-      renderToken,
-    });
-    this.remoteSavedDeleteOperation = operation;
-    this.claimSavedAction(this.savedActionMatcher("tui.select.confirm"));
-    this.emit({
-      type: "saved-remote-delete",
-      pickerId: operation.pickerId,
-      requestId: operation.requestId,
-      revision: operation.revision,
-      hostId: operation.hostId,
-      hostRunId: operation.hostRunId,
-      catalogId: operation.catalogId,
-      resultId: operation.resultId,
-      entryId: operation.entryId,
-      renderToken: operation.renderToken,
-    });
-  }
-
-  /**
-   * Apply a destination change to an open remote picker. A disconnected,
-   * unsupported, or re-run destination retires every fact bound to the old run
-   * (catalog, result, windows, reads, drawn frame, unsubmitted prepare or
-   * confirmation) and says so; nothing is relisted, retried, reconnected, or
-   * retargeted. The OWNER's live delete exposure only controls current hints
-   * and send preflight; a transient policy change retires no semantic target.
-   */
-  private reconcileSavedPickerHost(): void {
-    if (this.savedPickerId === undefined) return;
-    if (this.formKind !== "saved" && this.confirmPurpose !== "saved-delete") return;
-    if (this.savedHostFocused && !this.savedHostLineShown()) this.savedHostFocused = false;
-    const state = this.remoteSaved;
-    if (state === undefined || this.savedHost.kind !== "remote") return;
-    const option = this.currentSavedHostOption();
-    const usable = this.remoteSavedHostUsable(option);
-    const boundRun = state.catalog?.hostRunId ?? state.resultRead?.hostRunId;
-    if (boundRun !== undefined && (!usable || option?.hostRunId !== boundRun)) {
-      // A run returning to an earlier value later can never revive anything.
-      this.retireSavedViewAuthority();
-      state.catalog = undefined;
-      state.result = undefined;
-      state.windows = [];
-      state.resultRead = undefined;
-      state.windowReads = [];
-      this.displayedSavedRows = undefined;
-      this.pendingRemoteSavedDeleteCheck = undefined;
-      if (this.remoteSavedDeleteTarget !== undefined && this.remoteSavedDeleteOperation === undefined) {
-        this.cancelSavedDeleteConfirmation();
-      }
-      this.remoteSavedNotice = REMOTE_SAVED_HOST_CHANGED_NOTICE;
-      return;
-    }
   }
 
   private openNewForm(): void {
@@ -11604,7 +9116,7 @@ export class SidebarController {
     this.focusNewForm("host");
     this.formHostPicker = {
       id: this.formHostPickerSequence++,
-      ...this.createQueryInput(),
+      ...openQueryInput(this.createSavedQueryInput),
       highlighted: this.newFormHostKey(),
       listTop: 0,
       listRows: 1,
@@ -11724,7 +9236,7 @@ export class SidebarController {
     const entry = shown.entries.find((candidate) => candidate.paneRow === row);
     if (entry !== undefined) return this.chooseFormHost(entry.key);
     if (row !== shown.region.top || shown.source === undefined
-      || !this.placeQueryInputCaret(picker.input, shown.source, shown.region, column, row, cols, rows)) return false;
+      || !placeQueryInputCaret(picker.input, shown.source, shown.region, column, row, cols, rows)) return false;
     this.onInvalidate?.();
     return true;
   }
@@ -11747,7 +9259,7 @@ export class SidebarController {
     // The form is not on screen, so none of it stays a pointer or submit target.
     this.forgetDrawnCreateForm();
     this.formHostPickerDisplay = undefined;
-    const query = this.renderSavedQueryLine(cols, 1, picker.input);
+    const query = renderQueryInputLine(picker.input, cols, 1);
     const options = this.formHostPickerOptions(picker);
     const index = options.findIndex((option) => newFormHostOptionKey(option) === picker.highlighted);
     const notices = [
@@ -11755,7 +9267,7 @@ export class SidebarController {
       ...(picker.notice === undefined ? [] : [sanitizeBounded(picker.notice, ERROR_TEXT_MAX_CODEPOINTS)]),
     ];
     const hint = (action: SidebarSavedPickerAction, fallback: string): string =>
-      this.savedKeyHint(action, fallback, picker.input);
+      queryInputKeyHint(picker.input, action, fallback);
     const actions = [
       `${hint("tui.select.confirm", "enter")} choose`,
       `${hint("tui.select.cancel", "esc")} back`,
@@ -12436,6 +9948,7 @@ export class SidebarController {
     this.loggingPane.forgetDisplay();
     this.formTextFieldDisplays = [];
     this.formHostDisplay = undefined;
+    this.savedPicker.forgetHostRow();
     this.formProviderDisplay = undefined;
     this.formModeDisplay = undefined;
     this.formCreateDisplay = undefined;
@@ -13373,12 +10886,12 @@ export class SidebarController {
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
-    this.pendingSavedOpen = undefined;
+    this.savedPicker.releaseOpen();
     this.themePane.forgetDisplay();
     this.themePane.clearPending();
     this.editTarget = undefined;
     this.settingsDisplay = undefined;
-    this.peerDisplay = undefined;
+    this.peer.forgetRows();
     // Change the form first: replacing an already-open resources pane retires
     // the old request before the new view state is installed.
     if (this.formKind === "host-resources") this.retireHostResourcesRequest();
@@ -13432,7 +10945,7 @@ export class SidebarController {
     const rows: SettingsPaneRow[] = [];
     if (this.settingsAvailable) rows.push({ key: "theme", text: "Theme" });
     if (this.peerUiSnapshot !== undefined) {
-      const pending = this.peerPendingConsentCount();
+      const pending = this.peerUiSnapshot.consents.length;
       rows.push({
         key: "network",
         text: `Network${pending > 0 ? ` (${pending} request${pending === 1 ? "" : "s"})` : ""}`,
@@ -13497,7 +11010,7 @@ export class SidebarController {
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
-    this.pendingSavedOpen = undefined;
+    this.savedPicker.releaseOpen();
     this.themePane.forgetDisplay();
     this.themePane.clearPending();
     this.editTarget = undefined;
@@ -13581,7 +11094,7 @@ export class SidebarController {
       if (returnEvent === "press") this.claimReturnToMainChord();
       return;
     }
-    if (this.consumeSavedActionClaim(data)) return;
+    if (this.consumeHeldActionClaim(data)) return;
     if (isKeyRelease(data)) return;
     if (matchesKey(data, "up")) {
       this.moveSettingsSelection(-1);
@@ -15427,7 +12940,7 @@ export class SidebarController {
       this.emit({ type: "visibility", visible: true });
     }
     this.abandonForm();
-    this.pendingSavedOpen = undefined;
+    this.savedPicker.releaseOpen();
     this.settingsPaneReturn = false;
   }
 
@@ -15622,7 +13135,7 @@ export class SidebarController {
       if (returnEvent === "press") this.claimReturnToMainChord();
       return true;
     }
-    return this.consumeSavedActionClaim(data);
+    return this.consumeHeldActionClaim(data);
   }
 
   /** Resolve a field's Cancel and Submit chords for a menu that has no native field open. */
@@ -15711,7 +13224,7 @@ export class SidebarController {
         }
         else if (this.formKind === "shortcuts") this.submitHostShortcutForm();
         else if (this.formKind === "logging") this.loggingPane.submit();
-        else if (this.formKind === "peer-field") this.submitPeerField(submission);
+        else if (this.formKind === "peer-field") this.peer.submitField(submission.value);
         else if (this.formKind === "review-settings") this.settleReviewSettingsText(submission.value);
       },
       onCancel: () => {
@@ -16167,7 +13680,7 @@ export class SidebarController {
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
     this.pendingShortcutSave = undefined;
-    this.peerFieldTarget = undefined;
+    this.peer.abandonField();
     this.formHostFocused = false;
     this.formProviderFocused = false;
     this.formModeFocused = false;
@@ -16188,15 +13701,12 @@ export class SidebarController {
     // frame, remove a destination, or revoke a receiving grant. Only the new
     // network confirmations take this route; existing confirmation semantics
     // are unchanged.
-    if ((this.confirmPurpose === "peer-consent"
-      || this.confirmPurpose === "peer-repair"
-      || this.confirmPurpose === "peer-remove"
-      || this.confirmPurpose === "peer-revoke"
+    if ((this.confirmPurpose === "network"
       || this.confirmPurpose === "remote-close"
       // A REMOTE Saved delete confirmation is equally opaque to pasted bodies:
       // a pasted Enter/y/Escape can never confirm or cancel it. The local
       // Saved-delete dialog keeps its existing input semantics unchanged.
-      || (this.confirmPurpose === "saved-delete" && this.remoteSavedDeleteTarget !== undefined))
+      || (this.confirmPurpose === "saved-delete" && this.savedPicker.remoteDeleteOpen))
       && this.routeBracketedPaste(data)) return;
     // Fence the held Escape that canceled only a host-owned form across focus
     // domains until its release or a fresh Escape press.
@@ -16204,7 +13714,7 @@ export class SidebarController {
     if (this.consumeClaimedReturnChord(data)) return;
     // The reserved toggle takes precedence over the separate return chord.
     if (this.handleReservedToggle(data, () => {
-      if (this.confirmPurpose === "saved-delete") this.dismissSavedPane();
+      if (this.confirmPurpose === "saved-delete") this.savedPicker.dismiss();
     })) {
       return;
     }
@@ -16213,24 +13723,16 @@ export class SidebarController {
       if (returnEvent === "press") this.claimReturnToMainChord();
       return;
     }
-    if (this.consumeSavedActionClaim(data)) return;
+    if (this.consumeHeldActionClaim(data)) return;
     if (isKeyRelease(data)) {
       return;
     }
     if (this.confirmPurpose === "saved-delete") {
-      this.handleSavedDeleteConfirmInput(data);
+      this.savedPicker.handleDeleteInput(data);
       return;
     }
-    if (this.confirmPurpose === "peer-consent") {
-      this.handlePeerConsentInput(data);
-      return;
-    }
-    if (this.confirmPurpose === "peer-repair") {
-      this.peerRepairPane.handleInput(data);
-      return;
-    }
-    if (this.confirmPurpose === "peer-remove" || this.confirmPurpose === "peer-revoke") {
-      this.handlePeerConfirmInput(data);
+    if (this.confirmPurpose === "network") {
+      this.peer.handleDialogInput(data, this.networkScene());
       return;
     }
     if (this.confirmPurpose === "stop-remove") {
@@ -16259,49 +13761,6 @@ export class SidebarController {
     if (printable === "n" || printable === "N") {
       this._focus = "sidebar";
     }
-  }
-
-  private handleSavedDeleteConfirmInput(data: string): void {
-    if (this.consumeSavedActionClaim(data)) return;
-    if (isKeyRepeat(data) || isKeyRelease(data)) return;
-    // Closed discriminator: a remote owner target has its own confirm route and
-    // never reaches the local `saved-delete` emission below (or the reverse).
-    if (this.remoteSavedDeleteTarget !== undefined) {
-      this.handleRemoteSavedDeleteConfirmInput(data);
-      return;
-    }
-    if (this.savedMatches(data, "tui.select.cancel")) {
-      this.claimSavedAction(this.savedActionMatcher("tui.select.cancel"));
-      if (matchesKey(data, "escape")) this.formEscapeClaimed = true;
-      this.cancelSavedDeleteConfirmation();
-      return;
-    }
-    if (!this.savedDeleteConfirmationDisplayed || !this.savedMatches(data, "tui.select.confirm")) return;
-    const target = this.savedDeleteTarget;
-    if (!target || this.savedPickerId !== target.pickerId) return;
-    this.savedDeleteOperation = target;
-    this.claimSavedAction(this.savedActionMatcher("tui.select.confirm"));
-    this.emit({
-      type: "saved-delete",
-      pickerId: target.pickerId,
-      requestId: target.requestId,
-      id: target.id,
-      file: target.file,
-      revision: target.revision,
-    });
-  }
-
-  private cancelSavedDeleteConfirmation(): void {
-    this.savedDeleteTarget = undefined;
-    this.savedDeleteOperation = undefined;
-    // Cancelling releases this dialog's UI ownership only; an already emitted
-    // remote delete is never cancelled on the owner.
-    this.remoteSavedDeleteTarget = undefined;
-    this.remoteSavedDeleteOperation = undefined;
-    this.invalidateSavedDeleteConfirmationDisplay();
-    this.confirmPurpose = "quit";
-    this._focus = "form";
-    this.onInvalidate?.();
   }
 
   /**
@@ -16344,7 +13803,7 @@ export class SidebarController {
    * accepted only while the complete dialog frame is on screen and written.
    */
   private handleRemoteCloseConfirmInput(data: string): void {
-    if (this.consumeSavedActionClaim(data)) return;
+    if (this.consumeHeldActionClaim(data)) return;
     if (isKeyRepeat(data) || isKeyRelease(data)) return;
     if (matchesKey(data, "escape")) {
       this.formEscapeClaimed = true;
@@ -16361,1362 +13820,148 @@ export class SidebarController {
     this.applyRemoteCloseConfirmation(data);
   }
 
-  // --- Network pane, incoming consent, and metadata-only remote rows. ---
+  // --- Network (#482): what its interaction owner borrows, and where it may move focus. ---
 
-  /** Pending requests, oldest first, bounded; ordering never latches a target. */
-  private orderedPeerConsents(): readonly PeerUiConsent[] {
-    const consents = this.peerUiSnapshot?.consents ?? [];
-    return [...consents]
-      .sort((left, right) => left.requestedAt - right.requestedAt || left.id.localeCompare(right.id))
-      .slice(0, PEER_MAX_CONSENTS);
-  }
-
-  private peerPendingConsentCount(): number {
-    return this.peerUiSnapshot?.consents.length ?? 0;
-  }
-
-  /**
-   * The latched request's live state, re-derived from the current snapshot.
-   * A removed request or any changed identity fact ends this latch; expiry is
-   * decided by the injected clock, never assumed.
-   */
-  private peerConsentPendingState(latch: PeerConsentLatch): "current" | "ended" | "expired" {
-    const pending = this.peerUiSnapshot?.consents.find((consent) => consent.id === latch.id);
-    if (pending === undefined) return "ended";
-    if (pending.kind !== latch.kind || pending.label !== latch.label
-      || pending.fingerprint !== latch.fingerprint
-      || pending.endpoint !== latch.endpoint
-      || pending.expiresAt !== latch.expiresAt) return "ended";
-    const now = this.now();
-    if (!Number.isFinite(now) || now >= latch.expiresAt) return "expired";
-    return "current";
-  }
-
-  /**
-   * The exact semantic target identity: latched request facts + decision + pane
-   * geometry + decision-control rows. Unrelated snapshot metadata is
-   * deliberately absent, so an unchanged dialog keeps its token and its written
-   * proof, while a moved control can never keep the old target mapping.
-   */
-  private peerConsentFrameIdentity(
-    latch: PeerConsentLatch,
-    choice: "approve" | "deny",
-    cols: number,
-    rows: number,
-    approveRow: number,
-    denyRow: number,
-  ): string {
-    return JSON.stringify([
-      latch.id, latch.kind, latch.label, latch.fingerprint, latch.endpoint,
-      latch.expiresAt, choice, cols, rows, approveRow, denyRow,
-    ]);
-  }
-
-  /** Full frame bytes are part of the token identity as well. */
-  private peerConsentFrameKey(identity: string, lines: readonly string[]): string {
-    return `${identity}\n${lines.join("\n")}`;
-  }
-
-  private peerConsentWindowText(latch: PeerConsentLatch): string {
-    const remaining = latch.expiresAt - this.now();
-    if (!Number.isFinite(remaining) || remaining <= 0) return "approval window: ended";
-    return `approval window: ${Math.max(1, Math.ceil(remaining / 1000))}s remaining`;
-  }
-
-  /**
-   * Latches ONE request's immutable identity. A later request never replaces
-   * this dialog in place; it can only be opened after this view is closed.
-   */
-  private openPeerConsentReview(consent: PeerUiConsent): void {
-    if (this.peerUiSnapshot === undefined) return;
-    this.forgetDisplayedRoster();
-    this.disposeFormField();
-    this.pendingCreate = undefined;
-    this.pendingRename = undefined;
-    this.pendingShortcutSave = undefined;
-    this.pendingSavedOpen = undefined;
-    this.formKind = undefined;
-    this.peerDisplay = undefined;
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = undefined;
-    this.peerConsentLatch = Object.freeze({
-      id: consent.id,
-      kind: consent.kind,
-      label: consent.label,
-      fingerprint: consent.fingerprint,
-      endpoint: consent.endpoint,
-      requestedAt: consent.requestedAt,
-      expiresAt: consent.expiresAt,
-    });
-    this.peerConsentChoice = "deny";
-    this.peerConsentLocalNotice = undefined;
-    this.invalidatePeerConsentDisplay();
-    this.confirmPurpose = "peer-consent";
-    this._focus = "confirm";
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Closes the view without inventing any decision. The coordinator still owns
-   * the request lifecycle; the persistent alert keeps showing it while pending.
-   */
-  private dismissPeerConsentReview(): void {
-    this.peerConsentLatch = undefined;
-    this.peerConsentLocalNotice = undefined;
-    this.invalidatePeerConsentDisplay();
-    this.confirmPurpose = "quit";
-    this._focus = "sidebar";
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Complete consent dialog: the full identity and both decision controls must
-   * fit. A too-small frame mints no candidate token, so nothing can be approved
-   * or denied from a partial or invisible presentation.
-   */
-  private renderPeerConsentPane(cols: number, rows: number): { lines: string[] } {
-    // A frame that cannot show the complete identity and both controls is a
-    // dropped frame: it revokes the candidate token and any written proof so
-    // neither a smaller render nor a later re-render can inherit authority.
-    const tooSmall = (): { lines: string[] } => {
-      this.invalidatePeerConsentDisplay();
-      return this.renderTooSmall(cols, rows);
-    };
-    const latch = this.peerConsentLatch;
-    if (latch === undefined) return tooSmall();
-    const incoming = latch.kind === "incoming";
-    const header = incoming ? " Approve incoming connection? " : " Trust this server key? ";
-    const identity: ReadonlyArray<readonly [string, string]> = [
-      ["name", latch.label],
-      ["key", latch.fingerprint],
-      ["from", latch.endpoint === null ? "endpoint not provided" : latch.endpoint],
-    ];
-    const identityLines: string[] = [];
-    for (const [label, value] of identity) {
-      // Never ellipsize identity: an unshowable label/key/endpoint is too small.
-      const wrapped = wrapExactField(`${label}: ${sanitizeCellText(value)}`, cols, 4);
-      if (wrapped === undefined) return tooSmall();
-      identityLines.push(...wrapped);
-    }
-    const windowLines = wrapHintLines([this.peerConsentWindowText(latch)], cols);
-    const warningLines = wrapHintLines([
-      incoming
-        ? "Approving allows this peer to connect here until you revoke it."
-        : "Approving trusts this server key until you remove the destination.",
-      "The bounded window is the approval window, not the grant lifetime.",
-    ], cols);
-    const hintLines = wrapHintLines(["up/down choose", "enter apply", "esc close"], cols);
-    if (windowLines === undefined || warningLines === undefined || hintLines === undefined
-      || visibleWidth(header) > cols) {
-      return tooSmall();
-    }
-    const noticeLines = this.peerConsentLocalNotice === undefined
-      ? []
-      : wrapHintLines([`! ${this.peerConsentLocalNotice}`], cols) ?? [];
-    const bodyRows = 1 + identityLines.length + windowLines.length + warningLines.length
-      + noticeLines.length + 2 + hintLines.length;
-    if (bodyRows > rows) return tooSmall();
-
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of identityLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    for (const line of windowLines) lines.push(wrapRow(line, cols));
-    for (const line of warningLines) lines.push(wrapRow(line, cols));
-    for (const line of noticeLines) lines.push(wrapRow(line, cols, this.paint("notice")));
-    const approveRow = lines.length;
-    lines.push(wrapRow(`${this.peerConsentChoice === "approve" ? "> " : "  "}Approve`, cols,
-      this.peerConsentChoice === "approve" ? this.paint("selected") : undefined));
-    const denyRow = lines.length;
-    lines.push(wrapRow(`${this.peerConsentChoice === "deny" ? "> " : "  "}Deny`, cols,
-      this.peerConsentChoice === "deny" ? this.paint("selected") : undefined));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - hintLines.length)));
-    for (const line of hintLines) lines.push(wrapRow(line, cols));
-
-    if (this.peerConsentPendingState(latch) !== "current") {
-      // Ended/expired: the frame names no token and authorizes nothing.
-      this.invalidatePeerConsentDisplay();
-      return { lines };
-    }
-    const frameIdentity = this.peerConsentFrameIdentity(
-      latch, this.peerConsentChoice, cols, rows, approveRow, denyRow,
-    );
-    // The live countdown is display metadata, not identity: it changes every
-    // second and must not revoke a proven frame. Control positions are already
-    // covered by the decision rows, so this placeholder cannot hide a shift.
-    const windowRow = 1 + identityLines.length;
-    const keyLines = lines.map((line, index) =>
-      index >= windowRow && index < windowRow + windowLines.length ? "<approval-window>" : line);
-    const key = this.peerConsentFrameKey(frameIdentity, keyLines);
-    if (this.peerConsentDisplay !== undefined && this.peerConsentDisplay.key === key) {
-      // Identical identity/decision/geometry/bytes: keep the token that was
-      // already written instead of constantly revoking an unchanged frame.
-      this.peerConsentRendered = true;
-      return { lines };
-    }
-    const token = this.peerConsentTokenSequence++;
-    this.peerConsentDisplay = {
-      identity: frameIdentity,
-      key,
-      token,
-      consentId: latch.id,
-      choice: this.peerConsentChoice,
-      cols,
-      rows,
-      approveRow,
-      denyRow,
-    };
-    this.peerConsentWrittenToken = undefined;
-    this.peerConsentRendered = true;
-    return { lines };
-  }
-
-  private handlePeerConsentInput(data: string): void {
-    if (this.consumeSavedActionClaim(data)) return;
-    // Only deliberate initial presses decide; held repeats/releases never do.
-    if (isKeyRelease(data) || isKeyRepeat(data)) return;
-    if (matchesKey(data, "escape")) {
-      this.formEscapeClaimed = true;
-      this.dismissPeerConsentReview();
-      return;
-    }
-    if (matchesKey(data, "up") || matchesKey(data, "down") || matchesKey(data, "tab")) {
-      this.setPeerConsentChoice(this.peerConsentChoice === "approve" ? "deny" : "approve");
-      return;
-    }
-    if (matchesKey(data, "enter")) {
-      this.applyPeerConsentDecision(data);
-      return;
-    }
-    const printable = printableOf(data);
-    if (printable === "y" || printable === "Y") {
-      this.setPeerConsentChoice("approve");
-      return;
-    }
-    if (printable === "n" || printable === "N") this.setPeerConsentChoice("deny");
-  }
-
-  /**
-   * The semantic decision target changed: the previous frame token and any
-   * written proof named the other choice, so Apply stays refused until the new
-   * exact frame has been written.
-   */
-  private setPeerConsentChoice(choice: "approve" | "deny"): void {
-    if (this.peerConsentChoice === choice) return;
-    this.peerConsentChoice = choice;
-    this.invalidatePeerConsentDisplay();
-    this.peerConsentLocalNotice = "Decision changed; apply becomes available once this frame is written";
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Emits one consent decision only for the exact CURRENT frame that Main
-   * already settled with an actual writer receipt. No render, capture, arrival,
-   * or too-small frame can reach this point, and the held key is fenced so a
-   * repeat/release cannot emit a second decision.
-   */
-  private applyPeerConsentDecision(data: string): void {
-    const display = this.peerConsentDisplay;
-    const latch = this.peerConsentLatch;
-    if (display === undefined || latch === undefined || !this.isPeerConsentRenderCurrent(display.token)) {
-      this.peerConsentLocalNotice = "No current dialog frame; no decision was sent";
-      this.onInvalidate?.();
-      return;
-    }
-    if (this.peerConsentWrittenToken !== display.token) {
-      this.peerConsentLocalNotice = "No written receipt for this frame yet; no decision was sent";
-      this.onInvalidate?.();
-      return;
-    }
-    const consentId = latch.id;
-    const decision = this.peerConsentChoice;
-    const renderToken = display.token;
-    this.claimHeldAction(this.peerConsentActionMatcher(data));
-    // Dispatch while this exact frame is still current: Main's independent
-    // synchronous guard rechecks the token during its onAction handling and
-    // must observe a live, current consent presentation.
-    this.emit({ type: "peer-consent", consentId, decision, renderToken });
-    // Close only the same view this decision came from. A callback that
-    // already replaced it (a newer review, dismissal, hide, or snapshot
-    // invalidation) keeps its own state untouched.
-    if (this.peerConsentLatch === latch) this.dismissPeerConsentReview();
-  }
-
-  private peerConsentActionMatcher(data: string): (candidate: string) => boolean {
-    const key = parseKey(data) as KeyId | undefined;
-    if (key !== undefined) return (candidate) => matchesKey(candidate, key);
-    const printable = printableOf(data);
-    return (candidate) => printable !== undefined && printableOf(candidate) === printable;
-  }
-
-  // --- Storage permission repair confirmation (Refs #494). ---
-
-  private createPeerRepairPane(): PeerRepairPane {
-    return new PeerRepairPane({
-      ownsConfirm: () => this._visible && this._focus === "confirm" && this.confirmPurpose === "peer-repair",
-      storage: () => this.peerUiSnapshot?.storage,
-      consumeHeldAction: (data) => this.consumeSavedActionClaim(data),
-      claimHeldAction: (data) => this.claimHeldAction(this.peerConsentActionMatcher(data)),
+  private createPeerInteraction(): PeerInteraction {
+    return new PeerInteraction({
+      now: () => this.now(),
+      emit: (action) => this.emit(action),
+      invalidate: () => this.onInvalidate?.(),
+      transition: (next) => this.followNetwork(next),
+      claimHeldAction: (data) => this.claimHeldAction(this.heldKeyMatcher(data)),
       claimEscape: () => {
         this.formEscapeClaimed = true;
       },
-      returnToNetwork: (notice) => this.leavePeerRepairReview(true, notice),
-      emitRepair: (generation, renderToken) => this.emit({ type: "peer-storage-repair", generation, renderToken }),
-      invalidate: () => this.onInvalidate?.(),
+      toggleLabel: () => this.toggleLabel,
       paint: (role) => this.paint(role),
-      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+      remoteStatus: (row, backendReported) => {
+        const facts = remoteSessionStatusFacts(row, backendReported);
+        return `${cardStatusText(facts)} | ${cardBackgroundText(facts)}`;
+      },
     });
   }
 
-  /** Latches the offered assessment and opens its confirmation; sends nothing. */
-  private openPeerRepairReview(): void {
-    const storage = this.peerUiSnapshot?.storage;
-    if (storage === undefined || storage === null || storage.repair.state !== "offered") {
-      this.peerPaneError = "The permission repair is not offered now; nothing was sent";
-      this.onInvalidate?.();
-      return;
+  /** A Network confirmation is visible and holds confirm focus. */
+  private networkDialogShown(): boolean {
+    return this._visible && this._focus === "confirm" && this.confirmPurpose === "network";
+  }
+
+  /** The canonical snapshot and the Network surface on screen, as one value for one question. */
+  private networkScene(): PeerScene {
+    return {
+      snapshot: this.peerUiSnapshot,
+      surface: this.networkDialogShown() ? "dialog"
+        : this._visible && this._focus === "form" && this.formKind === "peer" ? "pane" : "none",
+    };
+  }
+
+  /** Move pane ownership and focus for Network, which has already settled its own state. */
+  private followNetwork(next: PeerTransition): void {
+    switch (next.to) {
+      case "field":
+        this.disposeFormField();
+        this.pendingCreate = undefined;
+        this.pendingRename = undefined;
+        this.pendingShortcutSave = undefined;
+        this.formKind = "peer-field";
+        this.formError = undefined;
+        this._focus = "form";
+        this.createFormField(next.text);
+        return;
+      case "field-again":
+        // The field keeps its own text under the fixed local data-shape message.
+        this.formError = next.error;
+        this.createFormField(next.text);
+        return;
+      case "field-done":
+        this.closePeerFieldForm();
+        return;
+      case "dialog":
+        this.forgetDisplayedRoster(); // the confirmation replaces the pane
+        this.disposeFormField();
+        this.pendingCreate = undefined;
+        this.pendingRename = undefined;
+        this.pendingShortcutSave = undefined;
+        this.savedPicker.releaseOpen();
+        this.formKind = undefined;
+        this.confirmPurpose = "network";
+        this._focus = "confirm";
+        break;
+      case "pane":
+        this.confirmPurpose = "quit";
+        this.formKind = "peer";
+        this._focus = "form";
+        break;
+      case "roster":
+        this.confirmPurpose = "quit";
+        this._focus = "sidebar";
+        break;
+      case "origin":
+        this.disposeFormField();
+        this.formKind = undefined;
+        if (this.settingsPaneReturn) {
+          // Entered from the grouped Settings menu, so Back returns THROUGH that
+          // menu. A directly opened Network pane (a programmatic seam) keeps its
+          // existing straight-to-roster behavior.
+          this.returnToSettingsMenu();
+          return;
+        }
+        this._focus = "sidebar";
+        break;
+      case "closed":
+        if (this.confirmPurpose === "network") this.confirmPurpose = "quit";
+        this.disposeFormField();
+        this.formKind = undefined;
+        this._focus = "sidebar";
+        break;
     }
-    const repair = storage.repair;
-    this.forgetDisplayedRoster();
-    this.disposeFormField();
-    this.formKind = undefined;
-    this.peerDisplay = undefined;
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = undefined;
-    this.peerRepairPane.open(storage.platform, repair);
-    this.confirmPurpose = "peer-repair";
-    this._focus = "confirm";
     this.onInvalidate?.();
-  }
-
-  /**
-   * Navigates away from a confirmation the pane already cleared; requests
-   * nothing. `returnToPane` keeps the Network pane open (keyboard cancel or a
-   * sent request); otherwise the whole pane closes.
-   */
-  private leavePeerRepairReview(returnToPane: boolean, notice: string | undefined): void {
-    this.confirmPurpose = "quit";
-    if (returnToPane && this.peerUiSnapshot !== undefined) {
-      this.formKind = "peer";
-      this._focus = "form";
-      this.peerPaneError = undefined;
-      this.peerPaneNotice = notice;
-    } else {
-      this.closePeerPane();
-      this._focus = "sidebar";
-    }
-    this.onInvalidate?.();
-  }
-
-  /**
-   * The semantic intent one actionable network row acts on, read at the moment
-   * the row is built. Toggles flip the opposite of the drawn state and Apply rows
-   * send the current local drafts, so availability, the drawn toggle states, and
-   * the exact draft values are all part of what a press was allowed to do.
-   */
-  private peerPaneRowIntent(kind: PeerActionRowKind): PeerPaneRowIntent {
-    const settings = this.peerUiSnapshot?.settings ?? null;
-    const known = settings !== null;
-    const bindHost = this.peerBindHostDraft;
-    const bindPort = this.peerBindPortDraft;
-    const add = this.peerAddDraft;
-    switch (kind) {
-      // Both hosting rows send the drawn listen endpoint together with the
-      // opposite-or-remembered hosting state the row displayed.
-      case "toggle-hosting":
-      case "apply-hosting":
-        return [kind, known, settings?.hostingEnabled ?? null, bindHost, bindPort];
-      case "edit-bind-host":
-        return [kind, known, bindHost];
-      case "edit-bind-port":
-        return [kind, known, bindPort];
-      case "toggle-auto":
-        return [kind, known, settings?.autoReconnect ?? null];
-      case "toggle-bell":
-        return [kind, known, settings?.bellEnabled ?? null];
-      case "toggle-viewer-input":
-        return [kind, known, settings?.viewerNativeInputEnabled ?? null];
-      case "toggle-history-delete":
-        return [kind, known, settings?.remoteHistoryDeleteEnabled ?? null];
-      case "toggle-remote-review-settings":
-        return [kind, known, settings?.remoteReviewSettingsEnabled ?? null];
-      case "toggle-bidirectional-sync":
-        return [kind, known, settings?.bidirectionalSyncEnabled ?? null];
-      case "toggle-relay-hosts":
-        return [kind, known, settings?.relayHostsEnabled ?? null];
-      case "toggle-allow-host-relay":
-        return [kind, known, settings?.allowHostRelay ?? null];
-      case "toggle-inter-session-communication":
-        return [kind, known, settings?.interSessionCommunicationEnabled ?? null];
-      case "repair-storage": {
-        // The row opens a review of exactly the offered assessment it drew.
-        const repair = this.peerUiSnapshot?.storage?.repair;
-        return repair?.state === "offered"
-          ? [kind, repair.generation, JSON.stringify(repair.targets)]
-          : [kind, null, null];
-      }
-      // Opening the menu shows the whole draft, so the whole draft is its intent.
-      case "add-host":
-      case "apply-add":
-        return [kind, add.label, add.host, add.port];
-      case "edit-add-label":
-        return [kind, add.label];
-      case "edit-add-host":
-        return [kind, add.host];
-      case "edit-add-port":
-        return [kind, add.port];
-      // The address-edit rows carry the frozen destination endpoint the form
-      // drew, so a captured frame can only ever emit the edit it displayed.
-      case "edit-host-address":
-        return [kind, this.peerEditHostDraft];
-      case "apply-edit-host": {
-        const target = this.peerEditTarget;
-        return target === undefined
-          ? [kind, null]
-          : [kind, target.hostId, target.host, target.port, this.peerEditHostDraft];
-      }
-    }
-  }
-
-  /** Selectable network-panel rows, built fresh from the attached snapshot. */
-  private buildPeerPaneRows(): readonly PeerPaneRow[] {
-    // The Add-destination menu is its own field menu: the draft's three fields
-    // and one explicit Add action, reachable in any order like the Listen rows.
-    if (this.peerAddMenuOpen) {
-      return (["edit-add-label", "edit-add-host", "edit-add-port", "apply-add"] as const)
-        .map((kind) => ({ key: kind, kind, intent: this.peerPaneRowIntent(kind) }));
-    }
-    // The address edit is its own field menu on one frozen destination: the
-    // address field and the single Save address and reconnect action. The port
-    // is displayed as fixed and is never an editable row.
-    if (this.peerEditMenuOpen) {
-      return (["edit-host-address", "apply-edit-host"] as const)
-        .map((kind) => ({ key: kind, kind, intent: this.peerPaneRowIntent(kind) }));
-    }
-    const rows: PeerPaneRow[] = [];
-    // The storage repair row exists only while the coordinator offers it.
-    if (this.peerUiSnapshot?.storage?.repair.state === "offered") {
-      rows.push({ key: "repair-storage", kind: "repair-storage", intent: this.peerPaneRowIntent("repair-storage") });
-    }
-    rows.push(...([
-      "toggle-hosting",
-      "edit-bind-host",
-      "edit-bind-port",
-      "apply-hosting",
-      "toggle-auto",
-      "toggle-bell",
-      "toggle-viewer-input",
-      "toggle-history-delete",
-      "toggle-remote-review-settings",
-      "toggle-bidirectional-sync",
-      "toggle-relay-hosts",
-      "toggle-allow-host-relay",
-      "toggle-inter-session-communication",
-      "add-host",
-    ] as const).map((kind) => ({ key: kind, kind, intent: this.peerPaneRowIntent(kind) })));
-    const snapshot = this.peerUiSnapshot;
-    if (snapshot === undefined) return rows;
-    // Destination management (#788) draws the saved direct destinations, which
-    // the coordinator reports separately only when they diverge from the logical
-    // hosts. Owner facts (the remote roster rows) always come from `hosts`.
-    const logicalHosts = snapshot.hosts ?? [];
-    const logicalById = new Map(logicalHosts.map((host) => [host.id, host] as const));
-    const managedHosts = peerManagedHosts(snapshot) ?? [];
-    const pushRemoteRows = (host: PeerUiHost): void => {
-      const rosterRows = host.roster.rows;
-      // rows === null is "no complete observation": never fabricate empty rows.
-      if (rosterRows === null) return;
-      const rosterState = host.roster.state === "stale" ? "stale" : "current";
-      for (const row of rosterRows) {
-        rows.push({
-          key: `remote:${host.id}:${row.id}`,
-          kind: "remote",
-          hostId: host.id,
-          hostLabel: host.label,
-          rosterState,
-          row,
-          ...(host.relayLabel === undefined ? {} : { relayLabel: host.relayLabel }),
-          ...(host.roster.backendReported === false ? { backendReported: false } : {}),
-        });
-      }
-    };
-    const shown = new Set<string>();
-    for (const host of managedHosts) {
-      rows.push({ key: `host:${host.id}`, kind: "host", host });
-      // Each destination carries its own drawn Edit address row, so the whole
-      // edit is reachable by Enter and by an ordinary press on that written row.
-      // A route-only entry has no endpoint of its own to edit.
-      if (!peerHostRouteOnly(host)) rows.push({ key: `edit-host:${host.id}`, kind: "edit-host", host });
-      const logical = logicalById.get(host.id);
-      if (logical !== undefined) {
-        shown.add(host.id);
-        pushRemoteRows(logical);
-      }
-    }
-    // Logical hosts with no saved destination (relayed, route-only) contribute
-    // only their informational roster rows: no Connect/Disconnect/Remove/Edit row.
-    for (const host of logicalHosts) {
-      if (!shown.has(host.id)) pushRemoteRows(host);
-    }
-    for (const peer of snapshot.trustedPeers ?? []) {
-      rows.push({ key: `trusted:${peer.id}`, kind: "trusted", peer });
-    }
-    for (const consent of this.orderedPeerConsents()) {
-      rows.push({ key: `consent:${consent.id}`, kind: "consent", consent });
-    }
-    return rows;
-  }
-
-  private peerPaneRowKeys(): string {
-    return this.buildPeerPaneRows().map((row) => row.key).join("|");
-  }
-
-  private normalizePeerSelection(paneRows: readonly PeerPaneRow[]): number {
-    if (paneRows.length === 0) {
-      this.peerSelectedKey = undefined;
-      return -1;
-    }
-    const index = paneRows.findIndex((row) => row.key === this.peerSelectedKey);
-    if (index >= 0) return index;
-    this.peerSelectedKey = paneRows[0]?.key;
-    return 0;
-  }
-
-  private peerScrollWindow(selectedIndex: number, listRows: number, count: number): number {
-    const maxTop = Math.max(0, count - 1);
-    let top = Math.min(Math.max(this.peerPaneTop, 0), maxTop);
-    if (selectedIndex < top) {
-      top = selectedIndex;
-    } else if (selectedIndex >= top + listRows) {
-      top = selectedIndex - listRows + 1;
-    }
-    this.peerPaneTop = top;
-    return top;
-  }
-
-  private movePeerSelection(delta: number): void {
-    const paneRows = this.buildPeerPaneRows();
-    if (paneRows.length === 0) return;
-    const current = paneRows.findIndex((row) => row.key === this.peerSelectedKey);
-    const next = current < 0
-      ? (delta > 0 ? 0 : paneRows.length - 1)
-      : (current + delta + paneRows.length) % paneRows.length;
-    this.peerSelectedKey = paneRows[next]?.key;
-    this.peerPaneError = undefined;
-  }
-
-  private peerStatusSegments(snapshot: PeerUiSnapshot): string[] {
-    const settings = snapshot.settings;
-    const segments = [
-      settings === null
-        ? "hosting: unknown (settings unavailable)"
-        : `hosting: ${settings.hostingEnabled ? "enabled" : "disabled"}`,
-    ];
-    const listener = snapshot.listener;
-    if (listener.state === "listening") {
-      // A bound IPv6 address is bracketed so the endpoint reads `[::]:8088`
-      // rather than the ambiguous `:::8088`. Display-only formatting.
-      const host = listener.host === null ? "" : ` on ${peerBracketHost(listener.host)}`;
-      const port = listener.port === null ? "" : `:${listener.port}`;
-      segments.push(`listener: listening${host}${port}`);
-    } else if (listener.state === "error") {
-      const message = listener.message === null
-        ? ""
-        : ` (${sanitizeBounded(listener.message, ERROR_TEXT_MAX_CODEPOINTS)})`;
-      segments.push(`listener: error${message}`);
-    } else {
-      segments.push(`listener: ${listener.state}`);
-    }
-    segments.push(`auto: ${settings === null ? "unknown" : settings.autoReconnect ? "on" : "off"}`);
-    segments.push(`bell: ${settings === null ? "unknown" : settings.bellEnabled ? "on" : "off"}`);
-    const managedHosts = peerManagedHosts(snapshot);
-    segments.push(managedHosts === null
-      ? "destinations: unavailable"
-      : `destinations: ${managedHosts.length}`);
-    segments.push(snapshot.trustedPeers === null
-      ? "receiving: unavailable"
-      : `receiving: ${snapshot.trustedPeers.length}`);
-    return segments;
-  }
-
-  private peerIdentityText(snapshot: PeerUiSnapshot): string {
-    if (snapshot.identityFingerprint === null) {
-      return snapshot.status === "loading" ? "identity key: loading" : "identity key: unavailable";
-    }
-    return `identity key: ${sanitizeBounded(snapshot.identityFingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`;
-  }
-
-  private relayMarker(): string {
-    return `${this.paint("secondary")}~\x1b[0m`;
-  }
-
-  private peerPaneRowText(row: PeerPaneRow, cols: number, selected = false): string {
-    const settings = this.peerUiSnapshot?.settings ?? null;
-    switch (row.kind) {
-      case "toggle-hosting":
-        return `Hosting: ${settings === null ? "unknown" : settings.hostingEnabled ? "enabled" : "disabled"} (enter to ${settings?.hostingEnabled === true ? "disable" : "enable"})`;
-      case "edit-bind-host":
-        return `Listen address: ${this.peerBindHostDraft.length > 0 ? sanitizeBounded(this.peerBindHostDraft, PEER_ADDRESS_MAX_CODEPOINTS) : "(not set)"} (enter to edit)`;
-      case "edit-bind-port":
-        return `Listen port: ${this.peerBindPortDraft.length > 0 ? sanitizeBounded(this.peerBindPortDraft, 16) : "(not set)"} (enter to edit)`;
-      case "apply-hosting":
-        return `Apply listen address/port${this.peerBindDirty ? " (unsaved changes)" : ""}`;
-      case "toggle-auto":
-        return `Auto reconnect: ${settings === null ? "unknown" : settings.autoReconnect ? "on" : "off"} (enter to toggle)`;
-      case "toggle-bell":
-        return `Incoming bell: ${settings === null ? "unknown" : settings.bellEnabled ? "on" : "off"} (enter to toggle)`;
-      case "toggle-viewer-input":
-        return `Remote input/copy: ${settings === null ? "unknown" : settings.viewerNativeInputEnabled ? "on" : "off"} (enter to toggle)`;
-      case "toggle-history-delete":
-        return `Allow remote history deletion: ${settings === null ? "unknown" : settings.remoteHistoryDeleteEnabled ? "on" : "off"} (enter to toggle)`;
-      case "toggle-remote-review-settings": {
-        // At the narrow pane used by an 80-column terminal the full label would be
-        // clipped before On/Off. Keep the setting identity and its state visible by
-        // drawing a compact row there; if even that is clipped, this row's frame
-        // carries `complete: false` and authorizes nothing.
-        const state = settings === null
-          ? "unknown"
-          : settings.remoteReviewSettingsEnabled === undefined
-            ? "off (unavailable here)"
-            : `${settings.remoteReviewSettingsEnabled ? "on" : "off"} (enter to toggle)`;
-        const full = `Allow remote configuration of review settings: ${state}`;
-        if (visibleWidth(`  ${full}`) <= cols) return full;
-        const compactState = settings === null
-          ? "unknown"
-          : settings.remoteReviewSettingsEnabled === undefined
-            ? "unavailable"
-            : `${settings.remoteReviewSettingsEnabled ? "on" : "off"} (enter)`;
-        return `Remote review settings: ${compactState}`;
-      }
-      case "toggle-bidirectional-sync":
-      case "toggle-relay-hosts":
-      case "toggle-allow-host-relay":
-      case "toggle-inter-session-communication": {
-        // Same compact rule as the remote-review row: the exact label is drawn
-        // whenever it fits; a narrow pane keeps identity and state visible with a
-        // shorter label, and a still-clipped frame carries `complete: false` and
-        // authorizes nothing.
-        const text = PEER_NETWORK_OPT_IN_TEXT[row.kind];
-        const value = settings === null ? null : settings[text.setting];
-        const state = settings === null
-          ? "unknown"
-          : value === undefined
-            ? "off (unavailable here)"
-            : `${value ? "on" : "off"} (enter to toggle)`;
-        const full = `${text.label}: ${state}`;
-        if (visibleWidth(`  ${full}`) <= cols) return full;
-        const compactState = settings === null
-          ? "unknown"
-          : value === undefined
-            ? "unavailable"
-            : `${value ? "on" : "off"} (enter)`;
-        return `${text.compact}: ${compactState}`;
-      }
-      case "repair-storage":
-        return "Repair Network storage permissions... (enter to review)";
-      case "add-host":
-        return "Add destination";
-      case "edit-host":
-        return "Edit address (enter to edit)";
-      case "edit-add-label":
-        return `Name: ${this.peerAddDraft.label.length > 0 ? sanitizeBounded(this.peerAddDraft.label, PEER_LABEL_MAX_CODEPOINTS) : "(not set)"} (enter to edit)`;
-      case "edit-add-host":
-        return `Host: ${this.peerAddDraft.host.length > 0 ? sanitizeBounded(this.peerAddDraft.host, PEER_ADDRESS_MAX_CODEPOINTS) : "(not set)"} (enter to edit)`;
-      case "edit-add-port":
-        return `Port: ${this.peerAddDraft.port.length > 0 ? sanitizeBounded(this.peerAddDraft.port, 16) : "(not set)"} (enter to edit)`;
-      case "apply-add":
-        return "Add destination (enter to add)";
-      case "edit-host-address":
-        return `Address: ${this.peerEditHostDraft.length > 0 ? sanitizeBounded(this.peerEditHostDraft, PEER_ADDRESS_MAX_CODEPOINTS) : "(not set)"} (enter to edit)`;
-      case "apply-edit-host":
-        return "Save address and reconnect (enter to save)";
-      case "host": {
-        const host = row.host;
-        const endpoint = peerHostRouteOnly(host)
-          ? host.relayLabel === undefined
-            ? "(no saved address)"
-            : `via ${sanitizeBounded(host.relayLabel, PEER_LABEL_MAX_CODEPOINTS)}`
-          : `${peerBracketHost(host.host)}:${host.port}`;
-        const fingerprint = host.fingerprint === null
-          ? "key unknown"
-          : `key ${sanitizeBounded(host.fingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`;
-        const roster = host.roster.state === "current"
-          ? `roster current (${host.roster.rows === null ? "unknown" : host.roster.rows.length})`
-          : host.roster.state === "stale"
-            ? `roster stale (${host.roster.rows === null ? "rows unknown" : `${host.roster.rows.length} last seen`})`
-            : "roster never observed";
-        const flags = [
-          host.previouslyConnected ? "" : "never connected",
-          host.reconnectSuppressed ? "auto retry suppressed until Connect" : "",
-          host.message === null ? "" : sanitizeBounded(host.message, ERROR_TEXT_MAX_CODEPOINTS),
-        ].filter((flag) => flag.length > 0);
-        const suffix = flags.length === 0 ? "" : ` — ${flags.join(" | ")}`;
-        return `${sanitizeBounded(host.label, PEER_LABEL_MAX_CODEPOINTS)} ${endpoint} — ${host.state} — ${fingerprint} — ${roster}${suffix}`;
-      }
-      case "trusted":
-        return `${sanitizeBounded(row.peer.label, PEER_LABEL_MAX_CODEPOINTS)} — receiving grant ${row.peer.hasInboundGrant ? "allowed" : "none observed"} — key ${sanitizeBounded(row.peer.fingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS)}`;
-      case "consent": {
-        const endpoint = row.consent.endpoint === null
-          ? "endpoint not provided"
-          : sanitizeBounded(row.consent.endpoint, PEER_ENDPOINT_MAX_CODEPOINTS);
-        return `! ${sanitizeBounded(row.consent.label, PEER_LABEL_MAX_CODEPOINTS)} — from ${endpoint} — ${this.peerConsentWindowText(row.consent)} (enter to review)`;
-      }
-      case "remote": {
-        const facts = remoteSessionStatusFacts(row.row, row.backendReported);
-        const stale = row.rosterState === "stale" ? " [stale]" : "";
-        const error = row.row.error === undefined
-          ? ""
-          : ` | error: ${sanitizeBounded(row.row.error, ERROR_TEXT_MAX_CODEPOINTS)}`;
-        const title = sanitizeBounded(row.row.label, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
-        const workspace = sanitizeBounded(row.row.workspace, SAVED_WORKSPACE_MAX_CODEPOINTS);
-        const hostLabel = sanitizeBounded(row.hostLabel, PEER_LABEL_MAX_CODEPOINTS);
-        const details = ` | ${cardStatusText(facts)} | ${cardBackgroundText(facts)} | ${workspace}${error}`;
-        if (row.relayLabel === undefined) return `- ${hostLabel}: ${title}${stale}${details}`;
-        // Keep the marker at all widths. A highlighted row keeps its selection color.
-        const owner = (selected ? "~" : this.relayMarker()) + hostLabel;
-        const wide = `- ${owner} via ${sanitizeBounded(row.relayLabel, PEER_LABEL_MAX_CODEPOINTS)}: ${title}${stale}`;
-        const summary = visibleWidth(`  ${wide}`) <= cols ? wide : `- ${owner}: ${title}${stale}`;
-        if (stale === "") return `${summary}${details}`;
-        // Keep the stale marker even when the compact summary itself overflows,
-        // and clip only the details (never the summary) when it just fits.
-        const remaining = cols - visibleWidth(`  ${summary}`);
-        if (remaining < 0) return `- [stale] ${owner}: ${title}${details}`;
-        return remaining < 4 ? summary : `${summary}${truncateToWidth(details, remaining, "...")}`;
-      }
-    }
-  }
-
-  private renderPeerPane(
-    cols: number,
-    rows: number,
-  ): { lines: string[]; cursor?: { column: number; row: number } } {
-    this.peerDisplay = undefined;
-    // Every render re-derives the opt-in candidate; an early too-small return
-    // leaves none, so no older written highlight can authorize Enter.
-    const previousOptIn = this.peerOptInDisplay;
-    this.peerOptInDisplay = undefined;
-    const snapshot = this.peerUiSnapshot;
-    if (snapshot === undefined) return this.renderTooSmall(cols, rows);
-    const addMenu = this.peerAddMenuOpen;
-    const editMenu = this.peerEditMenuOpen && !addMenu;
-    const header = addMenu
-      ? " Add destination "
-      : editMenu
-        ? " Edit address "
-        : " Network ";
-    const statusLines = wrapHintLines(this.peerStatusSegments(snapshot), cols);
-    const identityLines = wrapBoundedField(this.peerIdentityText(snapshot), cols, 2);
-    // Sanitized storage why/mitigation lines: fixed text from closed facts only.
-    const storageLines = addMenu || editMenu || snapshot.storage === undefined || snapshot.storage === null
-      ? []
-      : wrapSentenceLines(describePeerUiStorage(snapshot.storage), cols) ?? [];
-    // The edit menu always names the one destination it acts on, with its fixed
-    // port, so the operator can never be unsure which endpoint the edit replaces.
-    const editIdentityLines = editMenu
-      ? wrapHintLines([this.peerEditIdentityText()], cols)
-      : ([] as string[]);
-    const noticeLinesFor = (localNotice: string | undefined): string[] => {
-      const notices = [snapshot.notice, this.peerPaneError, localNotice]
-        .filter((message): message is string => typeof message === "string" && message.trim().length > 0)
-        .map((message) => `! ${sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS)}`);
-      return notices.length === 0 ? [] : wrapHintLines(notices, cols) ?? [];
-    };
-    const footerLines = wrapHintLines(addMenu || editMenu
-      ? [
-        `${this.toggleLabel} toggle`,
-        "up/down select",
-        "enter edit",
-        "esc back",
-      ]
-      : [
-        `${this.toggleLabel} toggle`,
-        "up/down select",
-        "enter open",
-        "c connect",
-        "x disconnect",
-        "r remove",
-        "v revoke",
-        "esc back",
-      ], cols);
-    if (statusLines === undefined || footerLines === undefined || editIdentityLines === undefined) {
-      return this.renderTooSmall(cols, rows);
-    }
-    const fixedRows = 1 + statusLines.length + identityLines.length + storageLines.length
-      + editIdentityLines.length + footerLines.length;
-    let noticeLines = noticeLinesFor(this.peerPaneNotice);
-    // A scoped opt-in's own local request acknowledgement (#1020) must never take
-    // the line its selected control needs for the scope help: omit only that
-    // acknowledgement when doing so restores room for the row and its scope.
-    // Coordinator notices and errors are always kept, and the scope is still
-    // required to be drawn before the control can act.
-    const selectedKind = this.peerSelectedKey;
-    const selectedText = !addMenu && !editMenu && selectedKind !== undefined
-      && isPeerOptInRowKind(selectedKind as PeerPaneRow["kind"])
-      ? PEER_NETWORK_OPT_IN_TEXT[selectedKind as PeerOptInRowKind]
-      : undefined;
-    if (selectedText !== undefined && selectedText.scope !== null && selectedText.requested !== null
-      && this.peerPaneNotice === selectedText.requested && rows - fixedRows - noticeLines.length < 2) {
-      const withoutRequest = noticeLinesFor(undefined);
-      if (rows - fixedRows - withoutRequest.length >= 2) noticeLines = withoutRequest;
-    }
-    const listRows = rows - fixedRows - noticeLines.length;
-    if (listRows < 1) return this.renderTooSmall(cols, rows);
-    const paneRows = this.buildPeerPaneRows();
-    const selectedIndex = this.normalizePeerSelection(paneRows);
-    let top = this.peerScrollWindow(Math.max(0, selectedIndex), listRows, paneRows.length);
-    // A row with scope help (#1020) also needs the help line under it: when that
-    // row falls inside the window, re-derive the window one line shorter so the
-    // help never pushes the highlighted row out of the drawn list.
-    const helpIndex = paneRows.findIndex((row) => peerPaneRowScope(row) !== null);
-    if (listRows > 1 && helpIndex >= top && helpIndex < top + listRows) {
-      top = this.peerScrollWindow(Math.max(0, selectedIndex), listRows - 1, paneRows.length);
-    }
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    // The pane's own status segments (hosting, listener, auto, bell, counts)
-    // are host-owned text: they read as secondary rows, and their WORDS stay
-    // the whole meaning — no state is conveyed by color alone.
-    for (const line of statusLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    for (const line of identityLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    for (const line of storageLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    for (const line of noticeLines) lines.push(wrapRow(line, cols, this.paint("notice")));
-    for (const line of editIdentityLines) lines.push(wrapRow(line, cols, this.paint("secondary")));
-    const drawn: DisplayedPeerRow[] = [];
-    let used = 0;
-    for (let index = top; index < paneRows.length && used < listRows; index += 1) {
-      const row = paneRows[index];
-      const selected = index === selectedIndex;
-      const prefix = selected ? "> " : "  ";
-      const rowText = this.peerPaneRowText(row, cols, selected);
-      // Scope help is drawn on the next line, before the control can act: a row
-      // whose help has no room or no fitting variant is not complete.
-      const scope = peerPaneRowScope(row);
-      const help = scope === null || used + 1 >= listRows
-        ? undefined
-        : scope.find((variant) => visibleWidth(`${PEER_SCOPE_HELP_INDENT}${variant}`) <= cols);
-      const complete = visibleWidth(`${prefix}${rowText}`) <= cols && (scope === null || help !== undefined);
-      // Record the written row position so a pointer target is the geometry the
-      // operator actually saw, never an index a later snapshot could reuse. A
-      // truncated row records that it did not carry its whole text.
-      drawn.push({ paneRow: lines.length, row, complete });
-      lines.push(wrapRow(
-        `${prefix}${rowText}`,
-        cols,
-        selected ? this.paint("selected") : undefined,
-      ));
-      used += 1;
-      if (help !== undefined) {
-        // Informational only: no entry is recorded, so a press here acts on nothing.
-        lines.push(wrapRow(`${PEER_SCOPE_HELP_INDENT}${help}`, cols, this.paint("secondary")));
-        used += 1;
-      }
-    }
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const line of footerLines) lines.push(wrapRow(line, cols));
-    this.peerDisplay = {
-      cols,
-      rows,
-      signature: paneRows.map((row) => row.key).join("|"),
-      selectedKey: paneRows[selectedIndex]?.key,
-      entries: drawn,
-    };
-    this.recordPeerOptInDisplay(cols, rows, paneRows[selectedIndex]?.key, drawn, previousOptIn);
-    return { lines };
-  }
-
-  /**
-   * Keeps the opt-in token for an identical drawn highlight (so an ordinary
-   * repaint keeps its written receipt) and mints a fresh one for any change of
-   * row, intent, text, position, completeness, or geometry.
-   */
-  private recordPeerOptInDisplay(
-    cols: number,
-    rows: number,
-    selectedKey: string | undefined,
-    drawn: readonly DisplayedPeerRow[],
-    previous: DisplayedPeerOptIn | undefined,
-  ): void {
-    const entry = selectedKey === undefined || this.peerAddMenuOpen || this.peerEditMenuOpen
-      ? undefined
-      : drawn.find((candidate) => candidate.row.key === selectedKey);
-    if (entry === undefined || !isPeerOptInRowKind(entry.row.kind) || !entry.complete) {
-      this.peerOptInDisplay = undefined;
-      return;
-    }
-    const identity = this.peerOptInIdentity(entry, cols, rows);
-    this.peerOptInDisplay = previous?.identity === identity
-      ? previous
-      : { token: this.nextPeerOptInToken++, identity };
   }
 
   private handlePeerPaneInput(data: string): void {
     // There is no text target in this pane: pasted bodies are opaque.
     if (this.routeBracketedPaste(data)) return;
-    if (this.consumeFormEscapeClaim(data)) return;
-    if (this.consumeClaimedReturnChord(data)) return;
-    if (this.handleReservedToggle(data, () => this.closePeerPane())) return;
-    const returnEvent = hostKeyEventType(data, this.returnToMainKey);
-    if (returnEvent !== undefined) {
-      if (returnEvent === "press") this.claimReturnToMainChord();
-      return;
-    }
-    if (this.consumeSavedActionClaim(data)) return;
-    if (isKeyRelease(data)) return;
-    if (matchesKey(data, "up")) {
-      this.movePeerSelection(-1);
-      this.onInvalidate?.();
-      return;
-    }
-    if (matchesKey(data, "down")) {
-      this.movePeerSelection(1);
-      this.onInvalidate?.();
-      return;
-    }
-    if (matchesKey(data, "escape")) {
-      this.formEscapeClaimed = true;
-      if (this.peerAddMenuOpen) {
-        // Escape leaves the Add-destination menu for the network pane. The
-        // local draft is kept, nothing is sent, and the held key is claimed so
-        // its repeat/release cannot hide the roster.
-        this.closePeerAddMenu();
-        return;
-      }
-      if (this.peerEditMenuOpen) {
-        // Escape cancels the address edit the same way: the destination keeps
-        // its saved address, no command is emitted, and no reconnect happens.
-        this.closePeerEditMenu();
-        return;
-      }
-      this.closePeerPane();
-      if (this.settingsPaneReturn) {
-        // Entered from the grouped Settings menu, so Back returns THROUGH that
-        // menu. A directly opened Network pane (a programmatic seam) keeps its
-        // existing straight-to-roster behavior.
-        this.returnToSettingsMenu();
-        return;
-      }
-      this._focus = "sidebar";
-      this.onInvalidate?.();
-      return;
-    }
-    if (matchesKey(data, "enter")) {
-      if (isKeyRepeat(data)) return;
-      this.activatePeerPaneRow();
-      return;
-    }
-    if (isKeyRepeat(data)) return;
-    const printable = printableOf(data);
-    // The Add-destination and address-edit menus show no destination or
-    // permission row, so the host-action keys are not offered there and do
-    // nothing; Enter, Up/Down, and Escape are their whole navigation surface.
-    if (this.peerAddMenuOpen || this.peerEditMenuOpen) return;
-    if (printable === "c" || printable === "C") {
-      this.requestPeerConnect();
-      return;
-    }
-    if (printable === "x" || printable === "X") {
-      this.requestPeerDisconnect();
-      return;
-    }
-    if (printable === "r" || printable === "R") {
-      this.requestPeerRemoveConfirmation();
-      return;
-    }
-    if (printable === "v" || printable === "V") {
-      this.requestPeerRevokeConfirmation();
-    }
+    if (this.consumeReservedMenuInput(data, () => {
+      this.disposeFormField();
+      this.formKind = undefined;
+      this.peer.close();
+    })) return;
+    this.peer.handlePaneInput(data, this.networkScene());
   }
 
-  /** Acts only on a row the last complete network-pane render actually drew. */
-  private selectedPeerPaneRow(): PeerPaneRow | undefined {
-    const display = this.peerDisplay;
-    // The keyboard acts on the drawn highlight only: a newer highlight the
-    // current frame never drew is not a target.
-    if (display === undefined || display.selectedKey !== this.peerSelectedKey) return undefined;
-    return this.drawnPeerPaneRow(display.selectedKey ?? "");
-  }
-
-  /** The row the current complete network render actually drew for `key`. */
-  private drawnPeerPaneRow(key: string): PeerPaneRow | undefined {
-    const display = this.peerDisplay;
-    if (display === undefined || this.formKind !== "peer" || this._focus !== "form" || !this._visible) {
-      return undefined;
-    }
-    if (display.signature !== this.peerPaneRowKeys()) return undefined;
-    const entry = display.entries.find((candidate) => candidate.row.key === key);
-    const drawn = entry?.row;
-    if (entry === undefined || drawn === undefined) return undefined;
-    // The remote-review opt-in is the one row whose state can otherwise be
-    // clipped away while the row stays actionable; a truncated frame draws only
-    // an unavailable/unknown-looking line and must never toggle anything.
-    if (drawn.kind === "toggle-remote-review-settings" && !entry.complete) return undefined;
-    // The Network opt-ins (#788) are protected the same way.
-    if (isPeerOptInRowKind(drawn.kind) && !entry.complete) return undefined;
-    // The row the current state would draw must still carry the same immutable
-    // identity and the same semantic intent the operator was shown: a toggle
-    // never flips the opposite of the drawn state, and an Apply never sends a
-    // draft or endpoint the drawn frame never displayed. Stale intents refuse
-    // rather than reinterpret the row.
-    const current = this.buildPeerPaneRows().find((row) => row.key === key);
-    if (current === undefined || !samePeerPaneRow(current, drawn)) return undefined;
-    return drawn;
-  }
-
-  private activatePeerPaneRow(): void {
-    const row = this.selectedPeerPaneRow();
-    if (row === undefined) {
-      this.peerPaneError = "The network pane changed; review it before acting";
-      this.onInvalidate?.();
-      return;
-    }
-    // A Network opt-in (#788) toggles from the keyboard only when the exact
-    // highlight, complete row, and intent were actually written: a newer
-    // candidate held behind the writer never acts on what the operator saw.
-    if (isPeerOptInRowKind(row.kind) && !this.peerOptInWritten()) {
-      this.peerPaneError = "The network pane changed or is not yet displayed; review it before acting";
-      this.onInvalidate?.();
-      return;
-    }
-    this.performPeerPaneAction(row);
-  }
-
-  /**
-   * The network pane's single row-activation routine. The Enter key (on the
-   * drawn highlight) and a pointer press (on a drawn row) both arrive here with
-   * an already-authorized row, so neither path duplicates a menu action.
-   * Consent rows only OPEN their review, host/trusted/remote rows stay
-   * informational, and removal and revoke stay on their own explicitly
-   * confirmed keyboard paths.
-   */
-  private performPeerPaneAction(row: PeerPaneRow): void {
-    const settings = this.peerUiSnapshot?.settings ?? null;
-    switch (row.kind) {
-      case "toggle-hosting":
-        this.requestPeerListener(settings?.hostingEnabled !== true);
-        return;
-      case "edit-bind-host":
-        this.openPeerFieldForm("bind-host");
-        return;
-      case "edit-bind-port":
-        this.openPeerFieldForm("bind-port");
-        return;
-      case "apply-hosting":
-        this.requestPeerListener(settings?.hostingEnabled === true);
-        return;
-      case "toggle-auto":
-        this.emit({ type: "peer-auto-reconnect", enabled: settings?.autoReconnect !== true });
-        this.peerPaneNotice = "Auto reconnect change requested; the coordinator reports the saved setting";
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      case "toggle-bell":
-        this.emit({ type: "peer-bell", enabled: settings?.bellEnabled !== true });
-        this.peerPaneNotice = "Bell change requested; the coordinator reports the saved setting";
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      case "toggle-viewer-input":
-        // Viewer side only: this sidebar's own remote pane. The drawn known state
-        // is required, so an unknown or unavailable settings fact sends nothing.
-        if (settings === null) {
-          this.peerPaneError = "Network settings are unavailable; no remote input/copy change was sent";
-          this.onInvalidate?.();
-          return;
-        }
-        this.emit({ type: "peer-viewer-native-input", enabled: !settings.viewerNativeInputEnabled });
-        this.peerPaneNotice = "Remote input/copy change requested for this viewer only; the coordinator reports the saved setting";
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      case "toggle-history-delete":
-        // Owner side only: what this host exposes to its paired viewers. It never
-        // changes local Saved deletion here.
-        if (settings === null) {
-          this.peerPaneError = "Network settings are unavailable; no history deletion change was sent";
-          this.onInvalidate?.();
-          return;
-        }
-        this.emit({ type: "peer-remote-history-delete", enabled: !settings.remoteHistoryDeleteEnabled });
-        this.peerPaneNotice = "Remote history deletion policy change requested for this host; the coordinator reports the saved setting";
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      case "toggle-remote-review-settings":
-        // Owner side only: this host's opt-in for later remote Review-settings
-        // configuration. An older DTO without the fact is unavailable, never Off
-        // authority to guess.
-        if (settings === null || settings.remoteReviewSettingsEnabled === undefined) {
-          this.peerPaneError = "Remote review configuration settings are unavailable; nothing was sent";
-          this.onInvalidate?.();
-          return;
-        }
-        this.emit({ type: "peer-remote-review-settings", enabled: !settings.remoteReviewSettingsEnabled });
-        this.peerPaneNotice = "Remote review configuration change requested for this host; the coordinator reports the saved setting";
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      case "toggle-bidirectional-sync":
-      case "toggle-relay-hosts":
-      case "toggle-allow-host-relay":
-      case "toggle-inter-session-communication": {
-        // Saved Network opt-ins (#788, #1020). An older DTO without the fact is
-        // unavailable, never Off authority to guess, and sends nothing.
-        const text = PEER_NETWORK_OPT_IN_TEXT[row.kind];
-        const value = settings === null ? undefined : settings[text.setting];
-        if (value === undefined) {
-          this.peerPaneError = `${text.label} is unavailable; nothing was sent`;
-          this.onInvalidate?.();
-          return;
-        }
-        this.emit({ type: text.command, enabled: !value });
-        this.peerPaneNotice = text.requested
-          ?? `${text.label} change requested; the coordinator reports the saved setting`;
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      }
-      case "repair-storage":
-        this.openPeerRepairReview();
-        return;
-      case "add-host":
-        this.openPeerAddMenu();
-        return;
-      case "edit-add-label":
-        this.openPeerFieldForm("add-label");
-        return;
-      case "edit-add-host":
-        this.openPeerFieldForm("add-host");
-        return;
-      case "edit-add-port":
-        this.openPeerFieldForm("add-port");
-        return;
-      case "apply-add":
-        this.requestPeerAdd();
-        return;
-      case "edit-host-address":
-        this.openPeerFieldForm("edit-host");
-        return;
-      case "apply-edit-host":
-        this.requestPeerEditHost();
-        return;
-      case "host": {
-        const label = sanitizeBounded(row.host.label, PEER_LABEL_MAX_CODEPOINTS);
-        this.peerPaneError = undefined;
-        this.peerPaneNotice = `Selected ${label}; c connect, x disconnect, r remove`;
-        this.onInvalidate?.();
-        return;
-      }
-      case "edit-host":
-        // The row carries the destination it was drawn for, so the frozen edit
-        // target is the row the operator activated, never whatever is
-        // highlighted now.
-        this.openPeerEditMenu(row.host);
-        return;
-      case "trusted": {
-        const label = sanitizeBounded(row.peer.label, PEER_LABEL_MAX_CODEPOINTS);
-        const grant = row.peer.hasInboundGrant ? "" : " (no grant observed)";
-        this.peerPaneNotice = `Receiving permission for ${label}${grant}; v revoke`;
-        this.peerPaneError = undefined;
-        this.onInvalidate?.();
-        return;
-      }
-      case "consent":
-        this.openPeerConsentReview(row.consent);
-        return;
-      case "remote":
-        // Metadata-only: no local select/resume/create/stop/remove/rename
-        // action, no focus change, and the native content owner is untouched.
-        this.peerPaneError = undefined;
-        this.peerPaneNotice = `Remote session metadata only (${row.rosterState}): local display is not available in this version`;
-        this.onInvalidate?.();
-        return;
-    }
-  }
-
-  private requestPeerListener(enabled: boolean): void {
-    // Fail closed on availability, not just on text shape: an unknown,
-    // unavailable, or unsafe settings document is never authority for a
-    // listener request, even when a valid local draft (including the prefilled
-    // suggestion) is retained for display.
-    const settings = this.peerUiSnapshot === undefined ? null : this.peerUiSnapshot.settings;
-    if (settings === null || settings === undefined) {
-      this.peerPaneError = "Network settings are unavailable; no hosting change was sent";
-      this.onInvalidate?.();
-      return;
-    }
-    const host = this.peerBindHostDraft.trim();
-    const port = this.peerBindPortDraft.trim();
-    const error = peerHostFieldError(host, "Listen address") ?? peerPortFieldError(port, "Listen port");
-    if (error !== undefined) {
-      this.peerPaneError = error;
-      this.onInvalidate?.();
-      return;
-    }
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = enabled
-      ? "Listen request sent; the coordinator reports the actual binding"
-      : "Hosting disable requested; the remembered settings stay saved";
-    this.emit({ type: "peer-listener", enabled, host, port });
+  /** A field editor only ever opens from the pane, so it always closes back to it. */
+  private closePeerFieldForm(): void {
+    this.abandonForm();
+    this.formKind = "peer";
+    this._focus = "form";
     this.onInvalidate?.();
   }
 
-  private requestPeerConnect(): void {
-    const row = this.selectedPeerPaneRow();
-    if (row?.kind !== "host") {
-      this.peerPaneError = "Select a destination to connect";
-      this.onInvalidate?.();
-      return;
-    }
-    if (row.host.state === "connected") {
-      this.peerPaneError = "This destination is already connected";
-      this.onInvalidate?.();
-      return;
-    }
-    if (row.host.state === "pairing" || row.host.state === "connecting") {
-      this.peerPaneError = "This destination is already connecting";
-      this.onInvalidate?.();
-      return;
-    }
-    this.peerPaneError = undefined;
-    const label = sanitizeBounded(row.host.label, PEER_LABEL_MAX_CODEPOINTS);
-    const action = row.host.reconnectSuppressed || row.host.previouslyConnected ? "Retry" : "Connect";
-    this.peerPaneNotice = `${action} requested for ${label}; the coordinator decides the outcome`;
-    this.emit({ type: "peer-connect", hostId: row.host.id });
-    this.onInvalidate?.();
+  private renderNetworkDialog(cols: number, rows: number): { lines: string[] } {
+    return this.peer.renderDialog(cols, rows, this.peerUiSnapshot) ?? this.renderTooSmall(cols, rows);
   }
 
-  private requestPeerDisconnect(): void {
-    const row = this.selectedPeerPaneRow();
-    if (row?.kind !== "host") {
-      this.peerPaneError = "Select a destination to disconnect";
-      this.onInvalidate?.();
-      return;
-    }
-    const state = row.host.state;
-    if (state !== "connected" && state !== "connecting" && state !== "pairing" && state !== "retrying") {
-      this.peerPaneError = "This destination is not connected";
-      this.onInvalidate?.();
-      return;
-    }
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = `Disconnect requested for ${sanitizeBounded(row.host.label, PEER_LABEL_MAX_CODEPOINTS)}; the association and its suppression are kept`;
-    this.emit({ type: "peer-disconnect", hostId: row.host.id });
-    this.onInvalidate?.();
-  }
-
-  private requestPeerRemoveConfirmation(): void {
-    const row = this.selectedPeerPaneRow();
-    if (row?.kind !== "host") {
-      this.peerPaneError = "Select a destination to remove";
-      this.onInvalidate?.();
-      return;
-    }
-    this.openPeerRemoveConfirmation(row.host);
-  }
-
-  private requestPeerRevokeConfirmation(): void {
-    const row = this.selectedPeerPaneRow();
-    if (row?.kind !== "trusted") {
-      this.peerPaneError = "Select a receiving permission to revoke";
-      this.onInvalidate?.();
-      return;
-    }
-    if (!row.peer.hasInboundGrant) {
-      this.peerPaneError = "No receiving grant is observed for this peer";
-      this.onInvalidate?.();
-      return;
-    }
-    this.openPeerRevokeConfirmation(row.peer);
-  }
-
-  private openPeerRemoveConfirmation(host: PeerUiHost): void {
-    this.forgetDisplayedRoster(); // the confirmation replaces the pane
-    this.disposeFormField();
-    this.formKind = undefined;
-    this.peerDisplay = undefined;
-    this.peerConfirmDisplayed = false;
-    this.peerRevokeTarget = undefined;
-    this.peerRemoveTarget = Object.freeze({
-      hostId: host.id,
-      label: sanitizeBounded(host.label, PEER_LABEL_MAX_CODEPOINTS),
-      endpoint: `${sanitizeBounded(host.host, PEER_ADDRESS_MAX_CODEPOINTS)}:${host.port}`,
-    });
-    this.confirmPurpose = "peer-remove";
-    this._focus = "confirm";
-    this.onInvalidate?.();
-  }
-
-  private openPeerRevokeConfirmation(peer: PeerUiTrustedPeer): void {
-    this.forgetDisplayedRoster();
-    this.disposeFormField();
-    this.formKind = undefined;
-    this.peerDisplay = undefined;
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = Object.freeze({
-      peerId: peer.id,
-      label: sanitizeBounded(peer.label, PEER_LABEL_MAX_CODEPOINTS),
-      fingerprint: sanitizeBounded(peer.fingerprint, PEER_FINGERPRINT_MAX_CODEPOINTS),
-    });
-    this.confirmPurpose = "peer-revoke";
-    this._focus = "confirm";
-    this.onInvalidate?.();
-  }
-
-  private renderPeerRemoveConfirmPane(cols: number, rows: number): { lines: string[] } {
-    this.peerConfirmDisplayed = false;
-    return this.renderPeerConfirmPane(
-      cols,
-      rows,
-      this.peerRemoveTarget,
-      (target) => `destination: ${target.endpoint}`,
-      " Remove destination? ",
-      ["enter/y = remove", "esc/n = cancel"],
-      [
-        "The saved destination and its local remembered key are forgotten.",
-        "The other host's receiving grant and its sessions are not changed.",
-      ],
-    );
-  }
-
-  private renderPeerRevokeConfirmPane(cols: number, rows: number): { lines: string[] } {
-    this.peerConfirmDisplayed = false;
-    return this.renderPeerConfirmPane(
-      cols,
-      rows,
-      this.peerRevokeTarget,
-      (target) => `key: ${target.fingerprint}`,
-      " Revoke receiving permission? ",
-      ["enter/y = revoke", "esc/n = cancel"],
-      [
-        "This host may no longer connect here until it is approved again.",
-        "No session is stopped and the opposite direction is unchanged.",
-      ],
-    );
-  }
-
-  /** Shared remove/revoke layout; only a complete frame enables confirmation. */
-  private renderPeerConfirmPane<T extends { readonly label: string }>(
+  private renderPeerFieldPane(
     cols: number,
     rows: number,
-    target: T | undefined,
-    detail: (target: T) => string,
-    header: string,
-    hintSegments: readonly string[],
-    warningSegments: readonly string[],
-  ): { lines: string[] } {
-    const hints = wrapHintLines(hintSegments, cols);
-    const warnings = wrapHintLines(warningSegments, cols);
-    if (target === undefined || hints === undefined || warnings === undefined || visibleWidth(header) > cols) {
-      return this.renderTooSmall(cols, rows);
-    }
-    const nameLines = wrapExactField(`name: ${target.label}`, cols, 4);
-    const detailLines = wrapExactField(detail(target), cols, 4);
-    if (nameLines === undefined || detailLines === undefined) return this.renderTooSmall(cols, rows);
-    const targetLines = [...nameLines, ...detailLines];
-    if (1 + targetLines.length + warnings.length + hints.length > rows) return this.renderTooSmall(cols, rows);
-    const lines = this.confirmFrameLines(header, [...targetLines, ...warnings], hints, cols, rows);
-    this.peerConfirmDisplayed = true;
-    return { lines };
+  ): { lines: string[]; cursor?: { column: number; row: number } } {
+    const field = this.formField;
+    const pane = field === undefined ? undefined : this.peer.renderField({
+      field,
+      error: this.formError,
+      submitHint: this.formHints.submit,
+      cancelHint: this.formHints.cancel,
+    }, cols, rows);
+    if (field === undefined || pane === undefined) return this.renderTooSmall(cols, rows);
+    const { drawn } = pane;
+    this.captureFormTextFieldDisplay(
+      field, drawn.frame, drawn.prefix, drawn.prefixWidth, drawn.top, drawn.rows, cols, rows,
+    );
+    return { lines: pane.lines, cursor: pane.cursor };
+  }
+
+  private relayMarker(): string {
+    return `${this.paint("secondary")}~\x1b[0m`;
   }
 
   /**
@@ -17737,368 +13982,6 @@ export class SidebarController {
     return lines;
   }
 
-  private handlePeerConfirmInput(data: string): void {
-    if (isKeyRepeat(data) || isKeyRelease(data)) return;
-    if (matchesKey(data, "escape")) {
-      this.cancelPeerConfirmation();
-      return;
-    }
-    const printable = printableOf(data);
-    if (printable === "n" || printable === "N") {
-      this.cancelPeerConfirmation();
-      return;
-    }
-    if (!this.peerConfirmDisplayed) return;
-    if (!matchesKey(data, "enter") && printable !== "y" && printable !== "Y") return;
-    const removeTarget = this.peerRemoveTarget;
-    const revokeTarget = this.peerRevokeTarget;
-    const purpose = this.confirmPurpose;
-    this.cancelPeerConfirmation();
-    if (purpose === "peer-remove" && removeTarget !== undefined) {
-      this.peerPaneNotice = `Remove requested for ${removeTarget.label}; the coordinator forgets the saved destination and local key`;
-      this.emit({ type: "peer-remove", hostId: removeTarget.hostId });
-      return;
-    }
-    if (purpose === "peer-revoke" && revokeTarget !== undefined) {
-      this.peerPaneNotice = `Revoke requested for ${revokeTarget.label}; the coordinator reports the current receiving permission`;
-      this.emit({ type: "peer-revoke", peerId: revokeTarget.peerId });
-    }
-  }
-
-  private cancelPeerConfirmation(): void {
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = undefined;
-    this.confirmPurpose = "quit";
-    this.formKind = this.peerUiSnapshot === undefined ? undefined : "peer";
-    this._focus = this.formKind === "peer" ? "form" : "sidebar";
-    this.onInvalidate?.();
-  }
-
-  private closePeerPane(): void {
-    this.disposeFormField();
-    this.formKind = undefined;
-    this.peerFieldTarget = undefined;
-    this.peerAddMenuOpen = false;
-    this.peerEditMenuOpen = false;
-    this.peerEditTarget = undefined;
-    this.peerEditHostDraft = "";
-    this.peerDisplay = undefined;
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = undefined;
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = undefined;
-  }
-
-  /**
-   * Opens the local Add-destination field menu. Opening it sends nothing: the
-   * draft is edited one field at a time and only the menu's Add action emits a
-   * command. The network rows stay reachable by leaving the menu.
-   */
-  private openPeerAddMenu(): void {
-    this.peerAddMenuOpen = true;
-    this.peerPaneError = undefined;
-    this.peerSelectedKey = "edit-add-label";
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Returns from the Add-destination menu (or one of its field editors) to the
-   * network pane. A draft left half-edited stays local and unsent, so the
-   * operator can revisit any field later; nothing is emitted here.
-   */
-  private closePeerAddMenu(): void {
-    this.peerAddMenuOpen = false;
-    this.peerPaneError = undefined;
-    this.peerSelectedKey = "add-host";
-    this.onInvalidate?.();
-  }
-
-  /** The one line that names the destination an open address edit acts on. */
-  private peerEditIdentityText(): string {
-    const target = this.peerEditTarget;
-    if (target === undefined) return "No destination is selected for an address edit";
-    const label = sanitizeBounded(target.label, PEER_LABEL_MAX_CODEPOINTS);
-    const endpoint = `${peerBracketHost(target.host)}:${target.port}`;
-    return `${label} ${endpoint} — name, port, history, and remembered key stay fixed`;
-  }
-
-  /**
-   * Opens the address edit for one destination row the operator actually
-   * activated. Opening it sends nothing: the destination's saved address
-   * prefills the one editable field, and the change is emitted only by the
-   * menu's single Save address and reconnect action.
-   */
-  private openPeerEditMenu(host: PeerUiHost): void {
-    this.peerEditTarget = Object.freeze({
-      hostId: host.id,
-      label: sanitizeBounded(host.label, PEER_LABEL_MAX_CODEPOINTS),
-      host: host.host,
-      port: host.port,
-    });
-    this.peerEditHostDraft = host.host;
-    this.peerEditMenuOpen = true;
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = undefined;
-    this.peerSelectedKey = "edit-host-address";
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Leaves the address edit. Cancelling and saving both return here: the
-   * destination keeps whatever address the coordinator actually holds, the
-   * local draft is discarded, and this path never emits a command.
-   */
-  private closePeerEditMenu(): void {
-    const hostId = this.peerEditTarget?.hostId;
-    this.peerEditMenuOpen = false;
-    this.peerEditTarget = undefined;
-    this.peerEditHostDraft = "";
-    this.peerPaneError = undefined;
-    this.peerSelectedKey = hostId === undefined ? "add-host" : `edit-host:${hostId}`;
-    this.onInvalidate?.();
-  }
-
-  /**
-   * The one Save address and reconnect action: validate the drawn address with
-   * the existing host field rule, then emit exactly one command carrying the
-   * frozen endpoint the form was drawn with, so a destination that was removed,
-   * replaced, or re-addressed while the form was open cannot be retargeted. An
-   * invalid or missing address is refused locally and sends nothing.
-   */
-  private requestPeerEditHost(): void {
-    const target = this.peerEditTarget;
-    if (target === undefined) {
-      this.peerPaneError = "Select a destination to edit its address";
-      this.onInvalidate?.();
-      return;
-    }
-    const host = this.peerEditHostDraft;
-    const error = peerHostFieldError(host, "Destination address");
-    if (error !== undefined) {
-      this.peerPaneError = error;
-      this.onInvalidate?.();
-      return;
-    }
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = `Address change requested for ${target.label}; the coordinator saves it and reconnects`;
-    this.closePeerEditMenu();
-    this.emit({
-      type: "peer-edit-host",
-      hostId: target.hostId,
-      expectedHost: target.host,
-      expectedPort: target.port,
-      host,
-    });
-  }
-
-  /**
-   * The one Add action: validate the whole local draft with the existing field
-   * rules, then emit exactly one unchanged peer-add. An invalid or incomplete
-   * draft is refused locally with its fixed message and sends nothing, so a
-   * partially edited draft can never be sent.
-   */
-  private requestPeerAdd(): void {
-    const draft = {
-      label: this.peerAddDraft.label,
-      host: this.peerAddDraft.host,
-      port: this.peerAddDraft.port,
-    };
-    const error = peerLabelFieldError(draft.label)
-      ?? peerHostFieldError(draft.host, "Destination host")
-      ?? peerPortFieldError(draft.port, "Port");
-    if (error !== undefined) {
-      this.peerPaneError = error;
-      this.onInvalidate?.();
-      return;
-    }
-    this.peerAddDraft = { label: "", host: "", port: "" };
-    this.peerPaneError = undefined;
-    this.peerPaneNotice = "Destination add requested; the coordinator validates and saves it";
-    this.closePeerAddMenu();
-    this.emit({ type: "peer-add", label: draft.label, host: draft.host, port: draft.port });
-  }
-
-  /** Opens one bounded text editor for an explicit listen value or one Add-destination field. */
-  private openPeerFieldForm(purpose: PeerFieldPurpose): void {
-    this.disposeFormField();
-    this.pendingCreate = undefined;
-    this.pendingRename = undefined;
-    this.pendingShortcutSave = undefined;
-    this.formKind = "peer-field";
-    this.peerFieldTarget = { purpose };
-    this.formError = undefined;
-    this._focus = "form";
-    this.createFormField(this.peerFieldValue(purpose));
-  }
-
-  private peerFieldValue(purpose: PeerFieldPurpose): string {
-    switch (purpose) {
-      case "bind-host":
-        return this.peerBindHostDraft;
-      case "bind-port":
-        return this.peerBindPortDraft;
-      case "add-label":
-        return this.peerAddDraft.label;
-      case "add-host":
-        return this.peerAddDraft.host;
-      case "add-port":
-        return this.peerAddDraft.port;
-      case "edit-host":
-        return this.peerEditHostDraft;
-    }
-  }
-
-  private closePeerFieldForm(): void {
-    this.abandonForm();
-    this.formKind = this.peerUiSnapshot === undefined ? undefined : "peer";
-    this._focus = this.formKind === "peer" ? "form" : "sidebar";
-    this.onInvalidate?.();
-  }
-
-  private submitPeerField(submission: SessionHostFieldSubmission): void {
-    const purpose = this.peerFieldTarget?.purpose;
-    if (purpose === undefined) return;
-    const value = submission.value;
-    if (purpose === "bind-host") {
-      const error = peerHostFieldError(value, "Listen address");
-      if (error !== undefined) {
-        this.formError = error;
-        this.createFormField(value);
-        return;
-      }
-      this.peerBindHostDraft = value;
-      this.peerBindDirty = true;
-      this.peerPaneNotice = "Listen address updated locally; choose Apply to request it";
-      this.peerPaneError = undefined;
-      this.closePeerFieldForm();
-      return;
-    }
-    if (purpose === "bind-port") {
-      const error = peerPortFieldError(value, "Listen port");
-      if (error !== undefined) {
-        this.formError = error;
-        this.createFormField(value);
-        return;
-      }
-      this.peerBindPortDraft = value;
-      this.peerBindDirty = true;
-      this.peerPaneNotice = "Listen port updated locally; choose Apply to request it";
-      this.peerPaneError = undefined;
-      this.closePeerFieldForm();
-      return;
-    }
-    const addField = peerAddFieldOf(purpose);
-    if (addField === undefined) {
-      if (purpose !== "edit-host") return;
-      const addressError = peerHostFieldError(value, "Destination address");
-      if (addressError !== undefined) {
-        // The field keeps its own text and the fixed local data-shape message;
-        // an unusable address is never stored in the draft and nothing is sent.
-        this.formError = addressError;
-        this.createFormField(value);
-        return;
-      }
-      this.peerEditHostDraft = value;
-      this.peerPaneNotice = "Address updated locally; choose Save address and reconnect";
-      this.peerPaneError = undefined;
-      // The edit returns to its menu: the change is sent only by that menu's
-      // single Save action.
-      this.closePeerFieldForm();
-      return;
-    }
-    const error = addField === "label"
-      ? peerLabelFieldError(value)
-      : addField === "host"
-        ? peerHostFieldError(value, "Destination host")
-        : peerPortFieldError(value, "Port");
-    if (error !== undefined) {
-      // The field keeps its own text and the fixed local data-shape message; an
-      // unusable value is never stored in the draft and nothing is sent.
-      this.formError = error;
-      this.createFormField(value);
-      return;
-    }
-    this.peerAddDraft[addField] = value;
-    this.peerPaneNotice = `${peerAddFieldLabel(addField)} updated locally; choose Add destination to request it`;
-    this.peerPaneError = undefined;
-    // A saved field returns to the Add-destination menu with no command: the
-    // destination is sent only by that menu's single Add action.
-    this.closePeerFieldForm();
-  }
-
-  private renderPeerFieldPane(
-    cols: number,
-    rows: number,
-  ): { lines: string[]; cursor?: { column: number; row: number } } {
-    const target = this.peerFieldTarget;
-    const field = this.formField;
-    const purpose = target?.purpose;
-    if (target === undefined || field === undefined || purpose === undefined) return this.renderTooSmall(cols, rows);
-    const addField = peerAddFieldOf(purpose);
-    const editingAddress = purpose === "edit-host";
-    const header = editingAddress
-      ? " Edit address "
-      : addField === undefined
-        ? " Network settings "
-        : " Add destination ";
-    const activeLabel = purpose === "bind-host"
-      ? "Listen address"
-      : purpose === "bind-port"
-        ? "Listen port"
-        : editingAddress
-          ? "Address"
-          : peerAddFieldLabel(addField ?? "label");
-    const contextLines = wrapHintLines([editingAddress
-      ? `${this.peerEditIdentityText()}. Only the address changes; saving it saves the new address and reconnects explicitly, and a changed server key is still refused.`
-      : addField !== undefined
-        ? "The destination is display data; the coordinator validates and saves it."
-        : "Address and port are separate fields. \"*\" asks for one dual-stack listener (IPv4 and IPv6); \"0.0.0.0\" is IPv4 only. New hosts start with Hosting off. Edits stay local until Apply or Enable; no other address or port is substituted.",
-    ], cols);
-    const errorLines = this.formError === undefined ? [] : wrapHintLines([`! ${this.formError}`], cols);
-    // One editor holds and shows only the chosen field: Enter saves that field
-    // to the local draft and goes back; there is no field cycling, no implicit
-    // submit of anything, and no read-only sibling rows beside the input.
-    const hints = [`${this.formHints.submit} save`, `${this.formHints.cancel} cancel`];
-    const footerLines = wrapHintLines(hints, cols);
-    if (contextLines === undefined || errorLines === undefined || footerLines === undefined
-      || visibleWidth(header) > cols) return this.renderTooSmall(cols, rows);
-    const fixedRows = 1 + contextLines.length + 1 + errorLines.length + footerLines.length;
-    const activeRows = rows - fixedRows;
-    if (activeRows < 1) return this.renderTooSmall(cols, rows);
-    const prefix = `> ${activeLabel}: `;
-    const prefixWidth = Math.min(visibleWidth(prefix), cols - 1);
-    const fieldWidth = Math.max(1, cols - prefixWidth);
-    const fieldFrame = field.render(fieldWidth, activeRows);
-    if (!fieldFrame.cursor.visible || fieldFrame.lines.length === 0) return this.renderTooSmall(cols, rows);
-    const labeledRows = labeledFieldRows(
-      fieldFrame,
-      Math.min(activeRows, fieldFrame.lines.length),
-      prefix,
-      prefixWidth,
-      cols,
-    );
-    if (labeledRows === undefined) return this.renderTooSmall(cols, rows);
-
-    const lines = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of contextLines) lines.push(wrapRow(line, cols));
-    const fieldTopRow = lines.length;
-    lines.push(...labeledRows);
-    this.captureFormTextFieldDisplay(field, fieldFrame, prefix, prefixWidth, fieldTopRow, labeledRows.length, cols, rows);
-    lines.push(wrapRow(errorLines[0] ?? "", cols));
-    for (const line of errorLines.slice(1)) lines.push(wrapRow(line, cols));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const line of footerLines) lines.push(wrapRow(line, cols));
-    return {
-      lines,
-      cursor: {
-        column: Math.min(prefixWidth + fieldFrame.cursor.column, cols - 1),
-        row: fieldTopRow + fieldFrame.cursor.row,
-      },
-    };
-  }
-
   // --- Visibility. ---
 
   /**
@@ -18117,25 +14000,10 @@ export class SidebarController {
     this.remoteCloseTarget = undefined;
     this.remoteCloseNotice = undefined;
     this.invalidateRemoteCloseConfirmationDisplay();
-    // A hidden pane also holds no consent dialog, network confirmation, or
-    // drawn peer-row map: none of them may authorize anything off-screen.
-    this.peerConsentLatch = undefined;
-    this.peerConsentLocalNotice = undefined;
-    this.invalidatePeerConsentDisplay();
-    this.peerRepairPane.clear();
-    this.peerConfirmDisplayed = false;
-    this.peerRemoveTarget = undefined;
-    this.peerRevokeTarget = undefined;
-    this.peerDisplay = undefined;
-    this.peerFieldTarget = undefined;
-    // A hidden pane also holds no Add-destination menu: reopening Network shows
-    // the network rows, and an unseen menu can never authorize an Add.
-    this.peerAddMenuOpen = false;
-    // Nor an address edit: a menu the operator can no longer see can never
-    // authorize a save-and-reconnect, and its local draft is discarded.
-    this.peerEditMenuOpen = false;
-    this.peerEditTarget = undefined;
-    this.peerEditHostDraft = "";
+    // A hidden pane also holds no consent dialog, network confirmation, field
+    // menu, address edit, or drawn peer-row map: none of them may authorize
+    // anything off-screen, and reopening Network shows the network rows.
+    this.peer.release();
     // Nor does it hold a Settings submenu, a Theme pane, or the grouping's
     // return routing: none of them may authorize anything off-screen.
     this.settingsDisplay = undefined;
@@ -18160,7 +14028,7 @@ export class SidebarController {
    *   action, so the layout is neither hidden nor resized;
    * - visible with sidebar-owned focus (roster, form, picker, confirm): hide
    *   and return focus to main. Form/picker callers run their own
-   *   cancellation fence (abandonForm/dismissSavedPane) before this.
+   *   cancellation fence (abandonForm, or the Saved picker's dismissal) before this.
    */
   private toggle(): void {
     if (!this._visible) {
@@ -19245,10 +15113,11 @@ export class SidebarController {
       return { cols, rows, row, valueStart: left, valueEnd: left + size, optionKey, formGeneration: this.formGeneration };
     };
     this.formHostDisplay = undefined;
+    this.savedPicker.forgetHostRow();
     if (spacing) lines.push("");
     if (newForm) {
-      this.formHostDisplay = { pane: "new", ...drawChoice("Host", this.currentNewFormHostLabel(),
-        this.formHostFocused, this.newFormHostOptionsKey()) };
+      this.formHostDisplay = drawChoice("Host", this.currentNewFormHostLabel(),
+        this.formHostFocused, this.newFormHostOptionsKey());
       if (provider) {
         this.formProviderDisplay = drawChoice(NEW_FORM_PROVIDER_LABEL, this.currentNewFormProviderLabel(),
           this.formProviderFocused, this.newFormProviderOptionsKey());
@@ -19479,343 +15348,12 @@ export class SidebarController {
     return { lines };
   }
 
-  /**
-   * The deliberate saved-conversation picker: canonical captions only, with
-   * truthful loading/empty/unavailable/partial notices and wrapped keyboard
-   * hints. It occupies the same form-pane slot (right pane on wide layouts,
-   * full-content overlay on narrow ones) as New/Edit.
-   */
-  private renderSavedPane(cols: number, rows: number): { lines: string[]; cursor?: { column: number; row: number } } {
-    // A fresh render starts with no displayed rows; a too-small fallback never
-    // establishes a displayable selection, so the saved-open guard stays closed.
-    this.displayedSavedRows = undefined;
-    this.savedQueryDisplay = undefined;
-    // Only a complete remote render below may re-establish a picker frame.
-    const previousCandidate = this.savedPickerCandidate;
-    this.savedPickerCandidate = undefined;
-    // One Host choice for the whole frame: `renderSavedQueryLine` renders the
-    // native query field, which can reenter and change the live choice, so this
-    // frame's remote state AND its canonical host identity come from this one
-    // captured read and are never re-read from the live property afterwards.
-    const chosenHost = this.savedHost;
-    const remote = chosenHost.kind === "remote" ? this.remoteSaved : undefined;
-    const remoteOption = remote === undefined ? undefined : this.currentSavedHostOption();
-    // The Host line is part of this picker only when a remote choice exists;
-    // otherwise every row below is exactly the existing Local layout.
-    const hostLine = this.savedHostLineShown();
-    if (!hostLine) this.savedHostFocused = false;
-    const queryRow = savedQueryRow(hostLine);
-    const queryLine = this.renderSavedQueryLine(cols, queryRow);
-    // Delete hints follow the Local picker unchanged, and for a remote choice the
-    // OWNER's live delete exposure only (never this viewer's own settings).
-    const deleteHints = remote === undefined || remoteOption?.deleteExposed === true;
-    const footerHintLines = wrapHintLines(
-      [
-        `${this.toggleLabel} toggle / ${this.savedKeyHint("tui.select.up", "up")}/${this.savedKeyHint("tui.select.down", "down")} select`,
-        `${this.savedKeyHint("tui.select.confirm", "enter")} open / ${this.savedKeyHint("tui.select.cancel", "esc")} back`,
-        ...(deleteHints
-          ? [`${this.savedKeyHint("app.session.delete", "ctrl+d")} delete / ${this.savedKeyHint("app.session.deleteNoninvasive", "ctrl+backspace")} empty`]
-          : []),
-        ...(hostLine ? ["shift+tab host"] : []),
-      ],
-      cols,
-    );
-    const notices = [this.savedError, ...(remote === undefined ? [] : [this.remoteSavedNotice]), this.savedQueryNotice];
-    const noticeHintLines = savedNoticeLines(notices, cols);
-    const issueCount = remote === undefined
-      ? (this.pendingSavedList === undefined ? this.savedIssueCount : 0)
-      : remote.result?.issueCount ?? 0;
-    // The fixed details area is reserved between the list and the footer so
-    // notices can never displace it or make an impossible action look done.
-    const layout = savedPaneLayout(
-      cols, rows, hostLine, footerHintLines, noticeHintLines, issueCount,
-    );
-    if (layout === undefined) {
-      return this.renderTooSmall(cols, rows);
-    }
-    const { header, listRows } = layout;
-    this.savedLastListRows = listRows;
-    const paint: SavedViewPaint = (role) => this.paint(role);
-
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    let hostRow: number | undefined;
-    let hostValueEnd = 0;
-    if (hostLine) {
-      // The New form's one Host line, reused: same marker/label style, value
-      // span, clipping, and drawn-geometry pointer target.
-      const hostFocused = this.savedHostFocused;
-      const label = this.savedHost.kind === "local"
-        ? NEW_FORM_LOCAL_HOST_LABEL
-        : remoteOption?.label ?? this.savedHost.label;
-      const hostView = savedHostRow(hostFocused, label, cols);
-      hostRow = lines.length;
-      hostValueEnd = hostView.valueEnd;
-      lines.push(wrapRow(hostView.text, cols));
-      if (this.savedPickerId !== undefined) {
-        this.formHostDisplay = Object.freeze({
-          pane: "saved" as const,
-          cols,
-          rows,
-          row: hostRow,
-          valueStart: hostView.valueStart,
-          valueEnd: hostValueEnd,
-          optionKey: this.savedHostOptionsKey(),
-          formGeneration: this.savedPickerId,
-        });
-      }
-    }
-    lines.push(queryLine.line);
-    const savedInput = this.savedQueryInput;
-    this.savedQueryDisplay = savedInput !== undefined && this.savedPickerId !== undefined
-      && queryLine.mouseSource !== undefined
-      ? Object.freeze({
-        pickerId: this.savedPickerId,
-        input: savedInput,
-        cols,
-        rows,
-        region: Object.freeze({ left: 0, top: lines.length - 1, width: cols, rows: 1, firstRow: 0, height: 1 }),
-        source: queryLine.mouseSource,
-      })
-      : undefined;
-    let y = 0;
-    if (remote !== undefined && chosenHost.kind === "remote") {
-      // `chosenHost` is the captured choice above, so `remote !== undefined`
-      // already implies the `kind` test; it only re-narrows the captured value.
-      y = this.renderRemoteSavedRows(
-        remote, chosenHost.hostId, remoteOption, lines, listRows, cols, rows,
-        previousCandidate, paint,
-      );
-    } else if (this.pendingSavedList !== undefined) {
-      lines.push(savedListLine({ kind: "loading" }, cols, paint));
-      y += 1;
-    } else if (this.savedRows.length === 0) {
-      // A failed listing never establishes an empty catalog; only a
-      // successful issue-free empty one says "No saved conversations".
-      if (this.savedError === undefined) {
-        lines.push(savedListLine({
-          kind: "empty",
-          query: this.savedQuery,
-          issueCount: this.savedIssueCount,
-        }, cols, paint));
-        y += 1;
-      }
-    } else {
-      const top = this.savedScrollWindow(listRows, this.savedRows.length);
-      let index = top;
-      const displayed: DisplayedSavedRow[] = [];
-      while (index < this.savedRows.length && y < listRows) {
-        const row = this.savedRows[index];
-        displayed.push({ paneRow: lines.length, index, entry: row });
-        lines.push(savedListLine({
-          kind: "row", row, selected: index === this.savedSelectedIndex,
-        }, cols, paint));
-        y += 1;
-        index += 1;
-      }
-      // Record exact draw-derived row locations and identity so a click/open
-      // can target only a row the user actually saw; undrawn/hidden rows stay refused.
-      this.displayedSavedRows = { cols, rows, entries: displayed };
-    }
-    // The view pads the list window before assembling the fixed details area.
-    // Fixed details area for the highlighted row, updated in the same frame as
-    // the list highlight. Empty (never a fabricated workspace) while loading,
-    // empty, or failed; late listings are fenced by the pending request.
-    // A remote selection's details stay blank until its actual owner row is
-    // cached; a loading placeholder never fabricates a caption or workspace.
-    const selectedRow = remote !== undefined
-      ? (remote.result !== undefined && remote.resultRead === undefined
-        ? this.remoteSavedRowAt(this.savedSelectedIndex)?.row
-        : undefined)
-      : this.pendingSavedList === undefined && this.savedRows.length > 0
-        ? this.savedRows[this.savedSelectedIndex]
-        : undefined;
-    appendSavedPaneTail(lines, layout, cols, rows, y, selectedRow, paint);
-    return {
-      lines,
-      // While the Host line owns focus the hardware cursor belongs to it.
-      cursor: hostLine && this.savedHostFocused && hostRow !== undefined
-        ? { column: Math.min(hostValueEnd, cols - 1), row: hostRow }
-        : queryLine.cursor,
-    };
-  }
-
-  /**
-   * The remote list body: the honest unusable/loading/empty state, or the drawn
-   * window of the owner result from the absolute scroll top. Each index is the
-   * cached owner row through the SAME row renderer as a local row, or a loading
-   * placeholder that is never a drawn (actionable) row. Empty is claimed only
-   * when the owner's FULL total is zero. A complete remote list with a result
-   * records the frame candidate (kept across identical redraws, so an ordinary
-   * repaint never revokes an earned writer receipt). Returns the rows used.
-   * `hostId` is the picker's canonical Host identity captured with this frame,
-   * never a live re-read of the current choice.
-   */
-  private renderRemoteSavedRows(
-    remote: RemoteSavedState,
-    hostId: string,
-    option: SavedHostOption | undefined,
-    lines: string[],
-    listRows: number,
-    cols: number,
-    rows: number,
-    previousCandidate: SavedPickerCandidate | undefined,
-    paint: SavedViewPaint,
-  ): number {
-    const result = remote.result;
-    const catalog = remote.catalog;
-    if (result === undefined || catalog === undefined) {
-      const unusable = this.remoteSavedUnusableText(option);
-      if (remote.resultRead !== undefined) {
-        lines.push(savedListLine({ kind: "loading" }, cols, paint));
-        return 1;
-      }
-      if (unusable !== undefined) {
-        lines.push(savedListLine({ kind: "remote-unavailable", message: unusable }, cols, paint));
-        return 1;
-      }
-      if (this.savedError === undefined && this.remoteSavedNotice === undefined) {
-        lines.push(savedListLine({ kind: "not-loaded" }, cols, paint));
-        return 1;
-      }
-      return 0;
-    }
-    if (result.total === 0) {
-      lines.push(savedListLine({
-        kind: "empty", query: this.savedQuery, issueCount: result.issueCount,
-      }, cols, paint));
-      return 1;
-    }
-    if (this.savedSelectedIndex >= result.total) {
-      this.savedSelectedIndex = result.total - 1;
-      this.retireSavedViewAuthority();
-    }
-    const selected = this.savedSelectedIndex;
-    const top = this.savedScrollWindow(listRows, result.total);
-    const displayed: DisplayedSavedRow[] = [];
-    const drawn: { readonly paneRow: number; readonly index: number; readonly entryId: string }[] = [];
-    let y = 0;
-    for (let index = top; index < result.total && y < listRows; index += 1) {
-      const cached = this.remoteSavedRowAt(index);
-      if (cached === undefined) {
-        // A placeholder is not a row: no hit target, no details, no authority.
-        lines.push(savedListLine({
-          kind: "placeholder", selected: index === selected,
-        }, cols, paint));
-      } else {
-        const identity: RemoteSavedRowIdentity = Object.freeze({
-          hostId,
-          hostRunId: catalog.hostRunId,
-          catalogId: catalog.catalogId,
-          resultId: result.resultId,
-          entryId: cached.entryId,
-        });
-        displayed.push({ paneRow: lines.length, index, entry: cached.row, remote: identity });
-        drawn.push(Object.freeze({ paneRow: lines.length, index, entryId: cached.entryId }));
-        lines.push(savedListLine({
-          kind: "row", row: cached.row, selected: index === selected,
-        }, cols, paint));
-      }
-      y += 1;
-    }
-    let candidate: SavedPickerCandidate | undefined;
-    if (this.remoteSavedHostUsable(option) && option.hostRunId === catalog.hostRunId
-      && remote.resultRead === undefined && this.savedPickerId !== undefined) {
-      const deleteExposed = option.deleteExposed === true;
-      const selectedEntryId = this.remoteSavedRowAt(selected)?.entryId;
-      const identity = JSON.stringify([
-        this.savedViewEpoch, this.savedPickerId, this.savedQueryRevision, hostId, catalog.hostRunId,
-        catalog.catalogId, result.resultId, result.total, selected, selectedEntryId ?? null,
-        deleteExposed, cols, rows, drawn.map((row) => [row.paneRow, row.index, row.entryId]),
-      ]);
-      if (previousCandidate !== undefined && previousCandidate.identity === identity) {
-        candidate = previousCandidate;
-      } else {
-        const token = this.savedPickerTokenSequence++;
-        candidate = {
-          token,
-          identity,
-          presentation: Object.freeze({
-            renderToken: token,
-            viewEpoch: this.savedViewEpoch,
-            pickerId: this.savedPickerId,
-            revision: this.savedQueryRevision,
-            hostId,
-            hostRunId: catalog.hostRunId,
-            catalogId: catalog.catalogId,
-            resultId: result.resultId,
-            total: result.total,
-            selectedIndex: selected,
-            selectedEntryId,
-            deleteExposed,
-            cols,
-            rows,
-            drawn: Object.freeze(drawn),
-          }),
-          written: false,
-        };
-      }
-    }
-    this.savedPickerCandidate = candidate;
-    // Exact draw-derived remote rows, bound to the frame token that drew them.
-    this.displayedSavedRows = candidate === undefined
-      ? { cols, rows, entries: [] }
-      : { cols, rows, entries: displayed, renderToken: candidate.token };
-    return y;
-  }
-
-  private renderSavedQueryLine(
-    cols: number,
-    row = 1,
-    input = this.savedQueryInput,
-  ): {
-    readonly line: string;
-    readonly cursor: { column: number; row: number };
-    /** The native Input row exactly as rendered, when its columns survived display sanitizing unchanged. */
-    readonly mouseSource?: string;
-  } {
-    let rendered: string[];
-    try { rendered = input?.render(cols) ?? []; } catch { rendered = []; }
-    return projectSavedQueryLine(rendered, cols, row);
-  }
-
-  private savedKeyHint(action: SidebarSavedPickerAction, fallback: string, input = this.savedQueryInput): string {
-    try {
-      const keys = input?.keys?.(action);
-      if (keys !== undefined && keys.length > 0) {
-        return formatSavedKeyHint(keys);
-      }
-    } catch { /* render a truthful native default if the manager is unavailable */ }
-    return fallback;
-  }
-
-  /**
-   * Keeps the keyboard-highlighted saved row visible inside the list window.
-   * `count` is the local row count or the remote owner's FULL result total; the
-   * top is absolute either way.
-   */
-  private savedScrollWindow(listRows: number, count: number): number {
-    const top = savedVisibleTop(this.savedListTop, this.savedSelectedIndex, listRows, count);
-    this.savedListTop = top;
-    return top;
-  }
-
   private renderConfirmPane(cols: number, rows: number): { lines: string[] } {
-    this.peerConsentRendered = false;
-    this.peerRepairPane.beginFrame();
-    if (this.confirmPurpose === "peer-consent") {
-      return this.renderPeerConsentPane(cols, rows);
-    }
-    if (this.confirmPurpose === "peer-repair") {
-      return this.peerRepairPane.render(cols, rows);
-    }
-    if (this.confirmPurpose === "peer-remove") {
-      return this.renderPeerRemoveConfirmPane(cols, rows);
-    }
-    if (this.confirmPurpose === "peer-revoke") {
-      return this.renderPeerRevokeConfirmPane(cols, rows);
+    if (this.confirmPurpose === "network") {
+      return this.renderNetworkDialog(cols, rows);
     }
     if (this.confirmPurpose === "saved-delete") {
-      return this.renderSavedDeleteConfirmPane(cols, rows);
+      return this.savedPicker.renderDelete(cols, rows);
     }
     if (this.confirmPurpose === "stop-remove") {
       return this.renderStopRemoveConfirmPane(cols, rows);
@@ -19837,61 +15375,6 @@ export class SidebarController {
       return this.renderTooSmall(cols, rows);
     }
     return { lines: this.confirmFrameLines(header, countLines, hintLines, cols, rows) };
-  }
-
-  /** Confirmation is enabled only after the entire exact target and warning fit. */
-  private renderSavedDeleteConfirmPane(cols: number, rows: number): { lines: string[] } {
-    this.invalidateSavedDeleteConfirmationDisplay();
-    // One dialog for both targets: the local row, or the frozen REMOTE owner row
-    // with the same text, warnings, full-file-path fit, and safety guard, plus one
-    // annotation naming the owner host. Exactly one target exists at a time.
-    const remoteTarget = this.remoteSavedDeleteTarget;
-    const context = this.savedDeleteTarget ?? remoteTarget;
-    const header = " Delete saved conversation? ";
-    const hints = wrapHintLines([
-      `${this.savedKeyHint("tui.select.confirm", "enter")} confirm`,
-      `${this.savedKeyHint("tui.select.cancel", "esc")} cancel`,
-    ], cols);
-    const warnings = wrapHintLines([
-      "Only this saved file is removed; the host will not stop any child.",
-      "If trash fails, this file is permanently unlinked.",
-    ], cols);
-    if (!context || hints === undefined || warnings === undefined || visibleWidth(header) > cols) {
-      return this.renderTooSmall(cols, rows);
-    }
-
-    const file = sanitizeBounded(context.row.file, SAVED_WORKSPACE_MAX_CODEPOINTS);
-    const caption = sanitizeBounded(context.row.caption, SAVED_CAPTION_MAX_CODEPOINTS);
-    // The exact file path is the deletion identity and must remain complete;
-    // the caption is only a short visual aid. Private session ids are omitted.
-    if (file !== context.row.file) return this.renderTooSmall(cols, rows);
-    const captionPrefix = "Conversation: ";
-    const captionWidth = cols - visibleWidth(captionPrefix);
-    if (captionWidth < 1) return this.renderTooSmall(cols, rows);
-    const visibleCaption = truncateToWidth(caption, captionWidth, "...", true);
-    const hostPrefix = "Host: ";
-    const hostLabelWidth = cols - visibleWidth(hostPrefix);
-    if (remoteTarget !== undefined && hostLabelWidth < 1) return this.renderTooSmall(cols, rows);
-    const targetText = [
-      `${captionPrefix}${visibleCaption}`,
-      ...(remoteTarget === undefined
-        ? []
-        : [`${hostPrefix}${truncateToWidth(sanitizeBounded(remoteTarget.hostLabel, PEER_LABEL_MAX_CODEPOINTS), hostLabelWidth, "...", true)}`]),
-      `Saved file: ${file}`,
-    ];
-    const targetLines: string[] = [];
-    const availableTargetRows = rows - 1 - warnings.length - hints.length;
-    if (availableTargetRows < targetText.length) return this.renderTooSmall(cols, rows);
-    for (const text of targetText) {
-      const wrapped = wrapExactField(text, cols, availableTargetRows - targetLines.length);
-      if (wrapped === undefined) return this.renderTooSmall(cols, rows);
-      targetLines.push(...wrapped);
-    }
-    if (1 + targetLines.length + warnings.length + hints.length > rows) return this.renderTooSmall(cols, rows);
-
-    const lines = this.confirmFrameLines(header, [...targetLines, ...warnings], hints, cols, rows);
-    this.savedDeleteConfirmationRenderToken = this.nextSavedDeleteConfirmationRenderToken++;
-    return { lines };
   }
 
   /**
@@ -20191,16 +15674,4 @@ function renameFailureNotice(status: string): string {
     case "invalid-request": return "Session rename request was rejected";
     default: return "Session name could not be changed";
   }
-}
-
-/**
- * Bracketed display form of one endpoint host, so a bound IPv6 address reads
- * `[::]:8088` instead of the ambiguous `:::8088`. Purely presentational: it
- * sanitizes for the terminal and changes no stored, requested, or advertised
- * address, and it adds no new address or discovery data.
- */
-function peerBracketHost(host: string): string {
-  const safe = sanitizeBounded(host, PEER_ADDRESS_MAX_CODEPOINTS);
-  if (safe.length === 0 || !safe.includes(":") || safe.startsWith("[")) return safe;
-  return `[${safe}]`;
 }

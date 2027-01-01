@@ -8,7 +8,7 @@
  */
 import { CURSOR_MARKER, truncateToWidth, visibleWidth } from "pi-session-host-tui";
 
-import type { SidebarSavedRow } from "./sidebar";
+import type { SidebarSavedRow } from "./sidebar-saved-types";
 import { blankLines, wrapBoundedField, wrapHintLines, wrapRow } from "./sidebar-pane-support";
 import { sanitizeBounded } from "./sidebar-text";
 
@@ -141,8 +141,7 @@ export function savedHostRow(
 
 /**
  * Pure visible-window top shared by local rendering and remote retention.
- * Callers retain their existing listRows normalization; the controller alone
- * writes the returned top to savedListTop.
+ * Callers normalize listRows; SavedPicker owns the resulting scroll position.
  */
 export function savedVisibleTop(
   listTop: number,

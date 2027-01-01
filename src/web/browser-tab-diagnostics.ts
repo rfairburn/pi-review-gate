@@ -22,6 +22,7 @@ import {
   diagnosticResourceKind,
 } from "./browser-diagnostics.js";
 import { safely } from "./browser-primitives.js";
+import type { SessionLife } from "./browser-session-lifecycle.js";
 
 export interface BrowserConsoleEvent {
   sequence: number;
@@ -61,8 +62,8 @@ export interface BrowserNetworkEvent {
 /** Timing view of the owning session used to attribute diagnostic events. */
 export interface TabDiagnosticsSessionView {
   createdAt: number;
-  /** Present once teardown began; recording stops so late events do not resurrect. */
-  teardown?: PromiseLike<unknown> | undefined;
+  /** Recording stops once teardown began so late events do not resurrect. */
+  readonly life: Pick<SessionLife, "teardown">;
 }
 
 /** The delegated diagnostic substate of one tab (the same rings the manager consults). */
@@ -111,7 +112,7 @@ export interface TabDiagnosticRecorder {
 export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): TabDiagnosticRecorder {
   return {
     consoleMessage(session, tab, message): void {
-      if (!tab.diagnosticsActive || session.teardown) return;
+      if (!tab.diagnosticsActive || session.life.teardown) return;
       let rawText = "[console message unavailable]";
       let rawType = "other";
       let location: { url?: string; lineNumber?: number; columnNumber?: number } = {};
@@ -133,7 +134,7 @@ export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): Ta
       });
     },
     pageError(session, tab, error): void {
-      if (!tab.diagnosticsActive || session.teardown) return;
+      if (!tab.diagnosticsActive || session.life.teardown) return;
       const text = boundedUntrustedText(deps.text(error?.message || "Uncaught page error"), deps.limits().maxConsoleTextChars);
       const errorName = boundedUntrustedText(deps.text(error?.name || "Error"), 64);
       tab.consoleDiagnostics.push({
@@ -147,7 +148,7 @@ export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): Ta
       });
     },
     networkRequest(session, tab, request): void {
-      if (!tab.diagnosticsActive || session.teardown) return;
+      if (!tab.diagnosticsActive || session.life.teardown) return;
       const elapsedMs = diagnosticElapsed(deps.now(), session.createdAt);
       tab.networkStartedAt.set(request, elapsedMs);
       tab.networkDiagnostics.push({
@@ -160,7 +161,7 @@ export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): Ta
       });
     },
     networkResponse(session, tab, response): void {
-      if (!tab.diagnosticsActive || session.teardown) return;
+      if (!tab.diagnosticsActive || session.life.teardown) return;
       const request = response.request();
       const elapsedMs = diagnosticElapsed(deps.now(), session.createdAt);
       const started = tab.networkStartedAt.get(request);
@@ -176,7 +177,7 @@ export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): Ta
       });
     },
     networkFailure(session, tab, request): void {
-      if (!tab.diagnosticsActive || session.teardown) return;
+      if (!tab.diagnosticsActive || session.life.teardown) return;
       const elapsedMs = diagnosticElapsed(deps.now(), session.createdAt);
       const started = tab.networkStartedAt.get(request);
       const policy = tab.networkPolicy.get(request);
@@ -195,7 +196,7 @@ export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): Ta
     },
     policyBlocked(session, tabFor, request, reason): void {
       const tab = safely(() => tabFor(request.frame().page()), undefined);
-      if (!tab || !tab.diagnosticsActive || session.teardown) return;
+      if (!tab || !tab.diagnosticsActive || session.life.teardown) return;
       tab.networkPolicy.set(request, reason);
       const elapsedMs = diagnosticElapsed(deps.now(), session.createdAt);
       tab.networkDiagnostics.push({
@@ -209,7 +210,7 @@ export function createTabDiagnosticRecorder(deps: TabDiagnosticRecorderDeps): Ta
       });
     },
     websocket(session, tab, event): void {
-      if (!tab.diagnosticsActive || session.teardown) return;
+      if (!tab.diagnosticsActive || session.life.teardown) return;
       tab.networkDiagnostics.push({
         elapsedMs: diagnosticElapsed(deps.now(), session.createdAt),
         ...event,

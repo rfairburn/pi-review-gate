@@ -4,8 +4,8 @@
  * fail-closed route/WebSocket policy installation used at launch, the
  * bounded browser/context/tab/broker cleanup with its quiescence
  * postcondition list, and the partial-teardown used for late open failures.
- * The manager keeps when teardown happens; this module owns how it is
- * carried out and proven.
+ * browser-session-lifecycle.ts decides when teardown happens; this module owns
+ * how it is carried out and proven.
  */
 import type {
   Browser,
@@ -82,8 +82,8 @@ export interface SessionCleanupView {
 export async function cleanupSession(session: SessionCleanupView, deadlineMs: number): Promise<EgressSummary> {
   // Native page WebSockets die with the context close below; the broker
   // drains its own sockets on client disconnect. Diagnostics were already
-  // cleared by beginTeardown. Pending WebSocket admissions were aborted by
-  // beginTeardown and settle here so no validator continuation outlives
+  // cleared when teardown began. Pending WebSocket admissions were aborted
+  // then and settle here so no validator continuation outlives
   // teardown.
   // Start every shutdown path immediately and bound them concurrently. Hung
   // tab closes must not delay the broker kill or parent-resource close.

@@ -14,6 +14,7 @@ import type { BrowserContext } from "playwright";
 import type { EffectiveBrowserPolicy } from "./browser-capabilities.js";
 import { BrowserCapabilityDeniedError } from "./browser-errors.js";
 import { bounded, asError } from "./browser-primitives.js";
+import type { SessionLife } from "./browser-session-lifecycle.js";
 
 export type BrowserPermissionGroup = "clipboard_read" | "clipboard_write" | "camera" | "microphone" | "geolocation";
 
@@ -110,10 +111,7 @@ export interface BrowserPermissionSessionView {
   permissionGrantTail: Promise<void>;
   /** Bounded disclosure channel (the session's broker ledger). */
   broker: { note(message: string): void };
-  /** Present once teardown began. */
-  teardown?: PromiseLike<unknown> | undefined;
-  /** Present when a fatal error is recorded; the session must not continue. */
-  fatalError?: Error | undefined;
+  readonly life: SessionLife;
 }
 
 /** Serialize one per-origin permission mutation behind this session's tail.
@@ -172,7 +170,7 @@ export async function grantDevicePermissionsForPage(
   pageUrl: () => string,
   failSession: (error: Error) => void,
 ): Promise<void> {
-  if (session.teardown || session.fatalError) return;
+  if (session.life.teardown || session.life.fatalError) return;
   const groups = enabledDeviceGroups(policy());
   if (groups.length === 0) return;
   let origin: string;
@@ -184,7 +182,7 @@ export async function grantDevicePermissionsForPage(
       return; // No stable origin yet (about:blank mid-navigation); the next commit re-evaluates.
     }
     for (const group of groups) {
-      if (session.teardown || session.fatalError) return;
+      if (session.life.teardown || session.life.fatalError) return;
       // Re-check the LIVE policy before each group: a revocation that landed
       // between two groups of this chain must never be re-granted by it.
       if (!permissionGroupEnabled(group, policy())) return;
@@ -228,7 +226,7 @@ export async function reapplyCarriedPermissionGrants(
   failSession: (error: Error) => void,
 ): Promise<void> {
     for (const [origin, carried] of restore.permissionGrants) {
-      if (session.teardown || session.fatalError) break;
+      if (session.life.teardown || session.life.fatalError) break;
       let failedAt: BrowserPermissionGroup | undefined;
       let failure: string | undefined;
       for (const group of carried) {
@@ -321,7 +319,7 @@ export async function revokePermissionGrants(
       // contained exactly like an unconfirmed clear: a revoked capability
       // must never leave its grants live without containment or reporting.
       const reason = bounded(asError(error).message, 200);
-      if (!session.teardown && !session.fatalError) {
+      if (!session.life.teardown && !session.life.fatalError) {
         failSession(new Error(`Browser permission revocation failed (${reason}); the browser session was closed to contain any retained grants.`));
       }
       return { status: "unconfirmed", reason };
@@ -345,8 +343,8 @@ async function revokePermissionGrantBody(
     // A concurrent teardown (visibility replacement, idle expiry, explicit
     // close, or an earlier failure) already contains this context: its close
     // kills the engine grants, so no new containment is started or claimed.
-    if (session.teardown || session.fatalError) {
-      return { status: "superseded", reason: bounded((session.fatalError ?? new Error("teardown in progress")).message, 200) };
+    if (session.life.teardown || session.life.fatalError) {
+      return { status: "superseded", reason: bounded((session.life.fatalError ?? new Error("teardown in progress")).message, 200) };
     }
 
     try {
@@ -356,8 +354,8 @@ async function revokePermissionGrantBody(
       // deliberately untouched so the unresolved records survive until the
       // context close is confirmed; contain by failing the owned session, and
       // report the unconfirmed state instead of claiming the clear.
-      if (session.teardown || session.fatalError) {
-        return { status: "superseded", reason: bounded((session.fatalError ?? new Error("teardown in progress")).message, 200) };
+      if (session.life.teardown || session.life.fatalError) {
+        return { status: "superseded", reason: bounded((session.life.fatalError ?? new Error("teardown in progress")).message, 200) };
       }
       const reason = bounded(asError(error).message, 200);
       failSession(new Error(`Browser permission revocation could not be confirmed (${reason}); the browser session was closed to contain the retained grants.`));

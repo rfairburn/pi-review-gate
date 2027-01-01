@@ -16,6 +16,7 @@ import { boundedWsCloseCode, boundedWsCloseReason, diagnosticElapsed, diagnostic
 import type { DiagnosticRing } from "./browser-diagnostics.js";
 import { validatePublicUrl, type HostResolver } from "./network.js";
 import type { TabDiagnosticRecorder, BrowserConsoleEvent, BrowserNetworkEvent } from "./browser-tab-diagnostics.js";
+import type { SessionLife } from "./browser-session-lifecycle.js";
 
 /** Manager-side admission bounds for page-created ws/wss routes, checked
  * before Chromium's native stack is allowed to connect through the session
@@ -40,8 +41,8 @@ export interface WebSocketAdmissionDeps {
 /** Delegated admission substate of the owning session (the same objects the manager drains). */
 export interface WebSocketAdmissionSessionView {
   createdAt: number;
-  /** Present once teardown began; no admission may connect after it. */
-  teardown?: PromiseLike<unknown> | undefined;
+  /** No admission may connect once teardown began. */
+  readonly life: Pick<SessionLife, "teardown">;
   /** In-flight page-initiated WebSocket admissions; settled on teardown. */
   pendingWebSocketAdmissions: Set<Promise<void>>;
   /** Aborted when teardown begins so pending admissions stop waiting at once. */
@@ -128,7 +129,7 @@ export async function handleLiveWebSocket(
     admission = (async () => {
       const verdict = await validateWebSocketDestination(deps, decision.url, session.admissionAbort.signal);
       // Teardown or tab closure during validation: contain without connecting.
-      if (session.teardown || tab.closing) return;
+      if (session.life.teardown || tab.closing) return;
       if (verdict === "refused") {
         await refuseLiveWebSocket(session, tab, route, origin, createdAtMs, "websocket destination failed public validation", true, deps);
         return;
@@ -141,12 +142,12 @@ export async function handleLiveWebSocket(
       try {
         // Rechecked immediately before the native connect: a session that
         // began tearing down during validation never reaches this point.
-        if (session.teardown || tab.closing) return;
+        if (session.life.teardown || tab.closing) return;
         // Native browser networking from here on: the in-page socket connects
         // through the context proxy (authenticated) to the broker-pinned origin.
         server = route.connectToServer();
       } catch {
-        if (!session.teardown && !tab.closing) {
+        if (!session.life.teardown && !tab.closing) {
           await refuseLiveWebSocket(session, tab, route, origin, createdAtMs, "browser websocket connect failed", false, deps);
         }
         return;

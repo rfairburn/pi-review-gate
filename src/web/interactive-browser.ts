@@ -1,7 +1,7 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { BROWSER_HUMAN_INPUT_WORLD, createHumanInputInitScript, HumanInputVerifier } from "./browser-human-input.js";
-import { BrowserIdleLease, validateIdleExpiryMinutes } from "./browser-idle-lifecycle.js";
+import { validateIdleExpiryMinutes } from "./browser-idle-lifecycle.js";
 import { BrowserOwnershipError, prepareOwnedBrowser } from "./browser-owned-process";
 import {
   chromium,
@@ -31,7 +31,6 @@ import {
   type BrokerDial,
   type EgressBrokerObserver,
   type EgressBudgets,
-  type EgressSummary,
 } from "./egress-broker";
 import type { HostResolver } from "./network";
 import { classifyPublicUrlError, defaultHostResolver, PublicUrlValidationError } from "./network";
@@ -47,40 +46,28 @@ import {
   type BrowserTargetStructure,
 } from "./browser-interaction-policy";
 import {
-  BROWSER_CLOSE_CANCEL_REASON,
-  SESSION_SHUTDOWN_CANCEL_REASON,
-  VISIBILITY_CANCEL_REASON,
   BrowserCapabilityDeniedError,
   BrowserCaptureInvalidatedError,
   BrowserClipboardOutcomeError,
   BrowserFailureError,
-  BrowserIdleExpiredError,
   BrowserRecoveryError,
-  BrowserSessionClosedError,
   BrowserValidationError,
   BrowserWaitFailureError,
   DEADLINE_ERROR_PATTERN,
   browserFailure,
   cancellationKind,
-  classifyFatalSessionError,
   classifyNavigationError,
   classifySetupFailure,
-  duplicateOpenError,
   invalidRefError,
-  invalidSessionHandleError,
   invalidTabHandleError,
   normalizedInteractionFailure,
-  operationCancellationError,
-  operationTeardownUncertainError,
   openCancellationError,
   unconfirmedOpenCleanupError,
-  waitCancellationError,
-  type BrowserClosureReason,
   type BrowserFailureCategory,
   type BrowserFailurePhase,
 } from "./browser-errors.js";
 import { BrowserDiagnosticQuota, DiagnosticRing } from "./browser-diagnostics.js";
-import { OperationDeadline, boundedCleanup, operationWork } from "./browser-operations.js";
+import { OperationDeadline, boundedCleanup } from "./browser-operations.js";
 import {
   interactionIdentityUrl,
   publicPageUrl,
@@ -90,9 +77,10 @@ import {
   validateNavigationUrl,
 } from "./browser-url-policy.js";
 // Issue #46 browser responsibility decomposition: cohesive browser modules now
-// hold the authoritative definitions; the manager keeps session/tab lifecycle,
-// operation serialization, and per-operation approval orchestration behind the
-// same public facade.
+// hold the authoritative definitions; the manager keeps tab ownership, launch,
+// navigation, and per-operation approval orchestration behind the same public
+// facade. Session lifetime and operation serialization belong to
+// browser-session-lifecycle.ts.
 import {
   assertBoundedInteractionCapability,
   assertCoordinateClickInput,
@@ -201,6 +189,12 @@ import {
   type BrowserClipboardScope,
   type BrowserClipboardResult,
 } from "./browser-clipboard.js";
+import {
+  BrowserSessionLifecycle,
+  type BrowserCloseResult,
+  type BrowserOperationPolicy,
+  type SessionLife,
+} from "./browser-session-lifecycle.js";
 import { cleanupSession, cleanupPartial, installRoutePolicy, interactiveChromiumArgs } from "./browser-session-cleanup.js"
 import {
   captureVisibilityPlan,
@@ -292,6 +286,7 @@ export type {
   BrowserClipboardResult,
 } from "./browser-clipboard.js";
 export { interactiveChromiumArgs } from "./browser-session-cleanup.js";
+export type { BrowserCloseResult } from "./browser-session-lifecycle.js";
 export type {
   BrowserVisibilityTabOutcome,
   BrowserVisibilityResult,
@@ -451,16 +446,6 @@ export interface BrowserTabsResult {
 }
 
 
-export interface BrowserCloseResult {
-  session: string;
-  closed: true;
-  alreadyClosed: boolean;
-  quiescent: true;
-  broker: (Pick<EgressSummary, "budgetAborts" | "refusals"> & { connections: number; ledgerDropped: number; capacityRefusals: number }) | null;
-  diagnosticsRetained: boolean;
-  closure?: BrowserClosureReason;
-}
-
 interface InteractiveBrowserDependencies {
   resolveHostname?: HostResolver;
   brokerDial?: BrokerDial;
@@ -478,25 +463,10 @@ interface InteractiveBrowserDependencies {
   workspaceRoot?: string;
 }
 
-interface OpeningOperation {
-  controller: AbortController;
-  settled: Promise<void>;
-  settle(): void;
-  teardownFailure?: Error;
-}
-
 /** Internal launch plan: a plain BrowserOpen or a settings-driven visibility replacement. */
 type SessionLaunchPlan =
   | { kind: "open"; url: string; headless: boolean }
   | { kind: "visibility"; headless: boolean; restore: VisibilityRestorePlan };
-
-
-interface ActiveBrowserOperation {
-  session: Session;
-  controller: AbortController;
-  settled: Promise<void>;
-  settle(): void;
-}
 
 
 interface BrowserTab {
@@ -532,7 +502,9 @@ interface BrowserTab {
 
 
 interface Session {
-  handle: string;
+  readonly handle: string;
+  /** Live lifetime view; every transition belongs to BrowserSessionLifecycle. */
+  readonly life: SessionLife;
   activeTab: string;
   tabs: Map<string, BrowserTab>;
   pendingPageClosures: Map<Page, Promise<void>>;
@@ -556,12 +528,8 @@ interface Session {
   capacityRefusals: number;
   createdAt: number;
   navigations: number;
-  actions: number;
   mainDocumentRequests: number;
-  operationActive: boolean;
   interactionCapture?: InteractionCapture;
-  fatalError?: Error;
-  teardown?: Promise<BrowserCloseResult>;
   /** Window mode this session was launched with; drives visibility idempotence. */
   visible: boolean;
   /** Service-worker policy pinned at context creation (issue #27); changing
@@ -583,8 +551,6 @@ interface Session {
   permissionGrantTail: Promise<void>;
 }
 
-const MAX_TOMBSTONES = 32;
-
 /**
  * Process-local owner for isolated interactive browser sessions. Nothing is
  * persisted: opaque handles and all authenticated broker credentials die with
@@ -593,31 +559,6 @@ const MAX_TOMBSTONES = 32;
 export class InteractiveBrowserManager {
   private readonly consoleQuota = new BrowserDiagnosticQuota();
   private readonly networkQuota = new BrowserDiagnosticQuota();
-  private idleExpiryMinutes = 15;
-  private readonly idleLeases = new Map<Session, BrowserIdleLease>();
-
-  private renewIdleLease(session: Session): void {
-    if (session.teardown || session.fatalError) return;
-    this.idleLeases.get(session)?.renew();
-  }
-
-  private noteToolActivity(sessionHandle: string): void {
-    const session = this.sessions.get(sessionHandle);
-    if (session) this.renewIdleLease(session);
-  }
-
-  private startIdleLease(session: Session): void {
-    this.idleLeases.set(session, new BrowserIdleLease(
-      this.idleExpiryMinutes,
-      () => session.operationActive || this.openings.size > 0,
-      () => {
-        if (session.teardown || session.fatalError) return;
-        session.fatalError = new BrowserIdleExpiredError();
-        void this.beginTeardown(session).catch(() => undefined);
-      },
-      this.now,
-    ));
-  }
   // One manager belongs to one Pi session. Retain across browser close/reopen
   // because later tabs can redisplay previously entered content.
   private readonly outputPrivacy = new BrowserOutputPrivacy();
@@ -648,17 +589,7 @@ export class InteractiveBrowserManager {
     }) : undefined;
   }
 
-  private readonly sessions = new Map<string, Session>();
-  private readonly closedTombstones = new Map<string, BrowserCloseResult>();
-  private readonly failedTombstones = new Map<string, Error>();
-  private readonly openings = new Set<OpeningOperation>();
-  private readonly activeOperations = new Set<ActiveBrowserOperation>();
-  private readonly handleAuthenticationKey = randomBytes(32);
-  private opening = 0;
-  private shuttingDown = false;
-  private quiescing = false;
-  private quiescence?: Promise<void>;
-  private shutdownFailure?: Error;
+  private readonly lifecycle: BrowserSessionLifecycle<Session>;
   private readonly resolveHostname: HostResolver;
   private readonly launch: BrowserType["launch"];
   private readonly now: () => number;
@@ -712,6 +643,37 @@ export class InteractiveBrowserManager {
       maxInspectNameChars: clampedTestLimit(requestedLimits.maxInspectNameChars, INTERACTIVE_BROWSER_LIMITS.maxInspectNameChars),
       maxInspectDescriptionChars: clampedTestLimit(requestedLimits.maxInspectDescriptionChars, INTERACTIVE_BROWSER_LIMITS.maxInspectDescriptionChars),
     });
+    this.lifecycle = new BrowserSessionLifecycle<Session>(this.limits, {
+      retire: (session) => {
+        for (const tab of session.tabs.values()) this.tabDiagnostics.clear(tab);
+        // Pending WebSocket admissions stop waiting immediately on teardown and
+        // can never reach connectToServer after this point.
+        session.admissionAbort.abort();
+        // Issue #27: release every retained pending download so staged artifacts
+        // never outlive their owning session (Playwright's own temporary storage
+        // cleanup at context close is the backstop).
+        revokePendingDownloads(session);
+      },
+      cleanup: (session) => cleanupSession(session, this.limits.cleanupMs),
+      receipt: (session, summary) => {
+        // Audit against the admission this broker actually used at any point:
+        // entries validly dialed while local networks were permitted stay
+        // truthful after a later revocation; public-only entries pass either way.
+        auditEgressLedger(summary.ledger, { allowLocalNetworks: session.broker.localNetworksEverAllowed });
+        return {
+          connections: summary.ledger.length + (summary.ledgerDropped ?? 0),
+          ledgerDropped: summary.ledgerDropped ?? 0,
+          capacityRefusals: session.capacityRefusals,
+          budgetAborts: summary.budgetAborts,
+          refusals: summary.refusals,
+        };
+      },
+      connected: (session) => session.browser.isConnected(),
+      protect: (value) => this.protectOutput(value),
+      onShutdown: () => this.confirmationPermits.clear(),
+      now: this.now,
+      sessionNonce: () => this.randomHandle("session"),
+    });
   }
 
   /**
@@ -745,16 +707,16 @@ export class InteractiveBrowserManager {
     // destinations (the broker does that); public connections, ledger history,
     // and the browser process itself are untouched — no restart, no reset.
     const allowLocal = this.effectivePolicy.localNetworks;
-    for (const session of this.sessions.values()) {
-      if (!session.teardown) session.broker.setLocalNetworksAllowed(allowLocal);
+    for (const session of this.lifecycle.owned()) {
+      if (!session.life.teardown) session.broker.setLocalNetworksAllowed(allowLocal);
     }
     // Issue #27 live file-transfer policy: revoking model download saving
     // cancels and drops every retained pending download immediately (fail
     // closed). The upload gate is checked at each operation, so no retention
     // exists to revoke there.
     if (!this.effectivePolicy.modelDownloadSaving) {
-      for (const session of this.sessions.values()) {
-        if (!session.teardown) revokePendingDownloads(session);
+      for (const session of this.lifecycle.owned()) {
+        if (!session.life.teardown) revokePendingDownloads(session);
       }
     }
     // Issue #27 live permission policy: revoking model clipboard read/write or
@@ -767,10 +729,9 @@ export class InteractiveBrowserManager {
       ...(this.effectivePolicy.modelClipboard ? [] : [...CLIPBOARD_PERMISSION_GROUPS]),
       ...DEVICE_PERMISSION_GROUPS.filter((entry) => !entry.enabled(this.effectivePolicy)).map((entry) => entry.group),
     ];
-    this.idleExpiryMinutes = idleExpiryMinutes;
-    for (const lease of this.idleLeases.values()) lease.update(idleExpiryMinutes);
+    this.lifecycle.setIdleExpiry(idleExpiryMinutes);
     if (revokedGroups.length === 0) return Promise.resolve({ entries: [] });
-    const affected = [...this.sessions.values()];
+    const affected = [...this.lifecycle.owned()];
     return Promise.all(affected.map(async (session): Promise<BrowserPermissionRevocationEntry> => {
       // The mutation tail has no driver-visible timeout of its own (Playwright's
       // permission calls expose none), so bound the wait with the cleanup
@@ -779,7 +740,7 @@ export class InteractiveBrowserManager {
       let outcome: BrowserPermissionRevocationOutcome;
       try {
         outcome = await boundedCleanup(
-          revokePermissionGrants(session, (error) => this.failSession(session, error), revokedGroups),
+          revokePermissionGrants(session, (error) => this.lifecycle.fail(session, error), revokedGroups),
           this.limits.cleanupMs,
           "permission revocation",
         );
@@ -793,8 +754,8 @@ export class InteractiveBrowserManager {
         // bounded closure await below confirms or reports the containment
         // truthfully.
         const reason = bounded(asError(error).message, 200);
-        if (!session.teardown && !session.fatalError) {
-          this.failSession(session, new Error(`Browser permission revocation did not settle within its deadline (${reason}); the browser session was closed to contain any retained grants.`));
+        if (!session.life.teardown && !session.life.fatalError) {
+          this.lifecycle.fail(session, new Error(`Browser permission revocation did not settle within its deadline (${reason}); the browser session was closed to contain any retained grants.`));
         }
         outcome = { status: "in_flight", reason };
       }
@@ -803,7 +764,7 @@ export class InteractiveBrowserManager {
       // that bounded confirmation so the save reports the closure status
       // truthfully instead of standing silent over a possibly-unconfirmed
       // cleanup.
-      const teardown = session.teardown;
+      const teardown = session.life.teardown;
       if (!teardown) return { session: session.handle, outcome };
       let closure: "confirmed" | "unconfirmed";
       try { await teardown; closure = "confirmed"; }
@@ -862,30 +823,8 @@ export class InteractiveBrowserManager {
   }
 
   async launchSession(plan: SessionLaunchPlan, signal?: AbortSignal): Promise<BrowserOpenResult | BrowserVisibilityResult> {
-    this.assertAcceptingOperations();
-    const existing = this.sessions.values().next().value as Session | undefined;
-    if (existing) {
-      this.renewIdleLease(existing);
-      throw duplicateOpenError(existing);
-    }
-    if (this.opening > 0) {
-      throw new Error("BrowserOpen is already in progress for this Pi session. Wait for its result and use its session/tab handles; no second browser was opened.");
-    }
-    // Reserve enough bounded failure-state capacity for every open session to
-    // end in an unconfirmed teardown without evicting safety information.
-    if (this.failedTombstones.size + this.sessions.size + this.opening >= MAX_TOMBSTONES) {
-      throw new Error("Browser session creation is disabled because the bounded unconfirmed-teardown registry is full.");
-    }
-    this.opening += 1;
-    const controller = new AbortController();
-    let settleOpening!: () => void;
-    const opening: OpeningOperation = {
-      controller,
-      settled: new Promise<void>((resolve) => { settleOpening = resolve; }),
-      settle: () => settleOpening(),
-    };
-    this.openings.add(opening);
-    const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const opening = this.lifecycle.reserve(signal);
+    const operationSignal = opening.signal;
     const operation = new OperationDeadline(plan.kind === "open" ? "BrowserOpen" : "BrowserVisibility", this.limits.navigationMs, operationSignal);
     let browser: Browser | undefined;
     let context: BrowserContext | undefined;
@@ -1002,11 +941,11 @@ export class InteractiveBrowserManager {
 
       const page = await operation.run(context.newPage(), "browser tab creation");
       const primaryTab: BrowserTab = {
-        handle: this.uniqueHandle("tab"),
-        generation: this.uniqueHandle("generation"),
+        handle: this.randomHandle("tab"),
+        generation: this.randomHandle("generation"),
         page,
         semanticRefs: new Map(),
-        history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.uniqueHandle("generation")),
+        history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.randomHandle("generation")),
         documentRequestPending: false,
         closing: false,
         diagnosticsActive: true,
@@ -1015,8 +954,11 @@ export class InteractiveBrowserManager {
         networkStartedAt: new WeakMap(),
         networkPolicy: new WeakMap(),
       };
-      const session: Session = {
-        handle: this.uniqueHandle("session"),
+      const resources = { browser, context, broker };
+      // The opening holds the session's busy lock until ready() or abandon().
+      const session = opening.bind(({ handle, life }): Session => ({
+        handle,
+        life,
         activeTab: primaryTab.handle,
         tabs: new Map([[primaryTab.handle, primaryTab]]),
         pendingPageClosures: new Map(),
@@ -1025,29 +967,25 @@ export class InteractiveBrowserManager {
         deferredRestorePages: [],
         pendingWebSocketAdmissions: new Set(),
         admissionAbort: new AbortController(),
-        browser,
-        context,
-        broker,
+        ...resources,
         capacityRefusals: pendingCapacityRefusals,
         createdAt: this.now(),
         navigations: 0,
-        actions: 0,
         mainDocumentRequests: 0,
-        operationActive: true,
         visible: !plan.headless,
         serviceWorkers: pinnedServiceWorkers,
         humanInputVerifier,
         pendingDownloads: new Map(),
         permissionGrants: new Map(),
         permissionGrantTail: Promise.resolve(),
-      };
+      }));
       pendingSession = session;
-      pendingFatal = (error) => this.failSession(session, error);
+      pendingFatal = (error) => this.lifecycle.fail(session, error);
       // Await tab-scoped WebSocket route activation before any page work so
       // the first navigation's sockets can never hit the context backstop.
       await operation.run(this.installPageGuards(session, primaryTab), "websocket route installation");
       browser.on("disconnected", () => {
-        if (!session.teardown) this.failSession(session, new Error("Browser process disconnected unexpectedly; teardown started."));
+        if (!session.life.teardown) this.lifecycle.fail(session, new Error("Browser process disconnected unexpectedly; teardown started."));
       });
       context.on("page", (candidate) => {
         if (this.tabForPage(session, candidate)) return;
@@ -1064,20 +1002,17 @@ export class InteractiveBrowserManager {
         }
         this.evaluateUnownedPage(session, candidate);
       });
-      this.sessions.set(session.handle, session);
       // A settings save can land while Chromium is starting (before this
       // session was visible to updateConfig): re-apply the current effective
       // policy so this broker can never run a stale local-network opt-in.
-      broker.setLocalNetworksAllowed(this.effectivePolicy.localNetworks);
-      this.startIdleLease(session);
+      opening.register(session, ({ broker }) => broker.setLocalNetworksAllowed(this.effectivePolicy.localNetworks));
       resourcesTransferredToSession = true;
       try {
         if (plan.kind === "open") {
           const navigation = await this.navigateSession(session, primaryTab, requested!.href, operation, true, () => {
             navigationDispatched = true;
           });
-          session.operationActive = false;
-          this.renewIdleLease(session);
+          opening.ready(session);
           return this.protectOutput({ ...navigation, limits: this.limits });
         }
         const restoreResult = await restoreVisibilityTabs(session, primaryTab, plan.restore, {
@@ -1093,7 +1028,7 @@ export class InteractiveBrowserManager {
             restoreSession as Session,
             () => this.effectivePolicy,
             restore,
-            (error) => this.failSession(restoreSession as Session, error),
+            (error) => this.lifecycle.fail(restoreSession as Session, error),
           ),
           foregroundRestoredTab: (_restoreSession, handle) => boundedCleanup(
             session.tabs.get(handle)!.page.bringToFront(),
@@ -1103,15 +1038,13 @@ export class InteractiveBrowserManager {
         }, operationSignal, () => {
           navigationDispatched = true;
         });
-        session.operationActive = false;
-        this.renewIdleLease(session);
+        opening.ready(session);
         return this.protectOutput(restoreResult);
       } catch (error) {
-        session.operationActive = false;
         try {
-          await this.failAndWait(session, asError(error));
+          await opening.abandon(session, asError(error));
         } catch (cleanupError) {
-          this.recordOpeningTeardownFailure(opening, asError(cleanupError));
+          opening.recordTeardownFailure(asError(cleanupError));
           throw unconfirmedOpenCleanupError();
         }
         const cancellation = cancellationKind(operationSignal);
@@ -1145,12 +1078,12 @@ export class InteractiveBrowserManager {
             [error, cleanupError],
             "BrowserOpen failed and teardown could not be confirmed.",
           );
-          this.recordOpeningTeardownFailure(opening, failure);
+          opening.recordTeardownFailure(failure);
           throw unconfirmedOpenCleanupError();
         }
       }
       if (error instanceof BrowserOwnershipError) {
-        this.recordOpeningTeardownFailure(opening, error);
+        opening.recordTeardownFailure(error);
         throw unconfirmedOpenCleanupError();
       }
       if (cancellation) throw openCancellationError(cancellation, navigationDispatched);
@@ -1161,27 +1094,25 @@ export class InteractiveBrowserManager {
       throw classifySetupFailure(asError(error), stage);
     } finally {
       operation.dispose();
-      this.opening -= 1;
-      this.openings.delete(opening);
       opening.settle();
     }
   }
 
   async navigate(sessionHandle: string, tabHandle: string, url: string, signal?: AbortSignal): Promise<BrowserNavigateResult> {
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserNavigate", this.limits.navigationMs, operationSignal);
       try {
         return await this.navigateSession(session, tab, url, operation, false);
       } finally {
         operation.dispose();
       }
-    }, true);
+    }, this.fatalUnlessSettled);
   }
 
   async snapshot(sessionHandle: string, tabHandle: string, maxChars: number, signal?: AbortSignal): Promise<BrowserSnapshotResult> {
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserSnapshot", this.limits.actionMs, operationSignal);
       try {
         const capturedGeneration = tab.generation;
@@ -1196,7 +1127,7 @@ export class InteractiveBrowserManager {
         const { text: semantic, refs: capturedRefs } = convertAriaSnapshotRefs(
           raw,
           limit,
-          () => `${capturedGeneration}_${this.uniqueHandle("ref")}`,
+          () => `${capturedGeneration}_${this.randomHandle("ref")}`,
         );
         const snapshot = this.outputPrivacy.output({ snapshot: semantic }).snapshot.slice(0, limit);
         const snapshotUrl = publicPageUrl(tab.page.url());
@@ -1229,7 +1160,7 @@ export class InteractiveBrowserManager {
       } finally {
         operation.dispose();
       }
-    }, true);
+    }, this.fatalUnlessSettled);
   }
 
   async console(
@@ -1258,12 +1189,12 @@ export class InteractiveBrowserManager {
     ref: string,
     signal?: AbortSignal,
   ): Promise<BrowserInspectResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
     assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
     assertBoundedInteractionCapability(ref, BROWSER_INTERACTION_REF_MAX_CHARS);
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserInspect", this.limits.actionMs, operationSignal);
       const generation = tab.generation;
       try {
@@ -1288,7 +1219,7 @@ export class InteractiveBrowserManager {
           untrusted: true,
         };
       } catch (error) {
-        if (operation.signal.aborted) await this.failAndWait(session, asError(error));
+        if (operation.signal.aborted) await this.lifecycle.contain(session, asError(error));
         throw error;
       } finally {
         operation.dispose();
@@ -1305,12 +1236,12 @@ export class InteractiveBrowserManager {
     signal: AbortSignal | undefined,
     kind: K,
   ): Promise<BrowserDiagnosticResult<K extends "consoleDiagnostics" ? BrowserConsoleEvent : BrowserNetworkEvent>> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     if (!Number.isSafeInteger(maxEvents) || maxEvents < 1 || maxEvents > this.limits.maxDiagnosticReadEvents) {
       throw new Error(`${name} maxEvents must be an integer from 1-${this.limits.maxDiagnosticReadEvents}.`);
     }
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       throwIfAborted(operationSignal);
       const ring = tab[kind] as DiagnosticRing<BrowserConsoleEvent> | DiagnosticRing<BrowserNetworkEvent>;
       const read = ring.read(cursor, maxEvents);
@@ -1348,7 +1279,7 @@ export class InteractiveBrowserManager {
     signal?: AbortSignal,
     options?: { viewport?: { width: number; height: number } },
   ): Promise<BrowserScreenshotResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     if (mode !== "viewport" && mode !== "element") {
       throw new Error("BrowserScreenshot mode must be viewport or element.");
     }
@@ -1356,7 +1287,7 @@ export class InteractiveBrowserManager {
       throw new BrowserValidationError("BrowserScreenshot viewport dimensions apply only to viewport mode.");
     }
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserScreenshot", this.limits.actionMs, operationSignal);
       let resized = false;
       let restored = false;
@@ -1498,7 +1429,7 @@ export class InteractiveBrowserManager {
         }
         operation.dispose();
       }
-    }, true);
+    }, this.fatalUnlessSettled);
   }
 
   async scroll(
@@ -1510,7 +1441,7 @@ export class InteractiveBrowserManager {
     ref: string | undefined,
     signal?: AbortSignal,
   ): Promise<BrowserScrollResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     if (target !== "page" && target !== "ref_container" && target !== "ref") {
       throw new Error("BrowserScroll target must be page, ref_container, or ref.");
     }
@@ -1528,7 +1459,7 @@ export class InteractiveBrowserManager {
     if (target === "ref_container" && !ref) throw new Error("BrowserScroll ref_container target requires a current ref.");
 
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserScroll", this.limits.actionMs, operationSignal);
       try {
         const generation = tab.generation;
@@ -1574,7 +1505,7 @@ export class InteractiveBrowserManager {
       } finally {
         operation.dispose();
       }
-    }, true);
+    }, this.fatalUnlessSettled);
   }
 
   async hover(
@@ -1599,7 +1530,7 @@ export class InteractiveBrowserManager {
     options?: { button?: BrowserClickButton; x?: number; y?: number },
   ): Promise<BrowserInteractionResult> {
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       const button = normalizeBrowserClickButton(options?.button);
       if (options?.x !== undefined || options?.y !== undefined) {
         if (ref !== undefined) {
@@ -1631,7 +1562,7 @@ export class InteractiveBrowserManager {
     signal?: AbortSignal,
   ): Promise<BrowserInteractionResult> {
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertExactText(value, BROWSER_FILL_MAX_CHARS, true);
       return await this.formInteract(sessionHandle, tabHandle, ref, { operation: "fill", values: [value] }, confirmation, signal);
     } catch (error) {
@@ -1649,7 +1580,7 @@ export class InteractiveBrowserManager {
     signal?: AbortSignal,
   ): Promise<BrowserInteractionResult> {
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertExactText(text, BROWSER_TYPE_MAX_CHARS, false);
       if (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > BROWSER_TYPE_MAX_DELAY_MS) throw new Error("invalid bounded delay");
       return await this.formInteract(sessionHandle, tabHandle, ref, { operation: "type", values: [text], delayMs }, confirmation, signal);
@@ -1667,7 +1598,7 @@ export class InteractiveBrowserManager {
     signal?: AbortSignal,
   ): Promise<BrowserInteractionResult> {
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertSelectValues(options);
       return await this.formInteract(sessionHandle, tabHandle, ref, { operation: "select", values: [...options] }, confirmation, signal);
     } catch (error) {
@@ -1684,7 +1615,7 @@ export class InteractiveBrowserManager {
     signal?: AbortSignal,
   ): Promise<BrowserInteractionResult> {
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       const normalizedKey = normalizeBrowserPressKey(key);
       return await this.formInteract(sessionHandle, tabHandle, ref, { operation: "press", values: [], key: normalizedKey }, confirmation, signal);
     } catch (error) {
@@ -1711,12 +1642,12 @@ export class InteractiveBrowserManager {
     const name = "BrowserUpload";
     confirmation = this.privateConfirmation(confirmation);
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
       assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
       assertBoundedInteractionCapability(ref, BROWSER_INTERACTION_REF_MAX_CHARS);
       const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-      return await this.operate(session, signal, async (operationSignal) => {
+      return await this.lifecycle.run(session, signal, async (operationSignal) => {
         const operation = new OperationDeadline(name, this.limits.confirmationMs, operationSignal);
         const capturedGeneration = tab.generation;
         const capturedOrigin = interactionIdentityUrl(tab.page.url());
@@ -1755,7 +1686,7 @@ export class InteractiveBrowserManager {
           let approval: BrowserInteractionResult["approval"];
           try {
             throwIfAborted(operation.signal);
-            if (session.teardown || session.fatalError || tab.page.isClosed()) {
+            if (session.life.teardown || session.life.fatalError || tab.page.isClosed()) {
               throw new Error(`${name} not_started: the browser session changed or closed after approval.`);
             }
             if (tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin) {
@@ -1790,7 +1721,7 @@ export class InteractiveBrowserManager {
           started = true;
           await operation.run(locator.setInputFiles(sources.realPaths, { timeout: operation.remainingMs() }), "bounded upload dispatch");
           const accounting = await accountInteractionEffects(capture, operation);
-          if (session.fatalError) throw session.fatalError;
+          if (session.life.fatalError) throw session.life.fatalError;
           const navigated = tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin;
           this.invalidateInteractionRefs(tab, capturedGeneration);
           return {
@@ -1804,11 +1735,7 @@ export class InteractiveBrowserManager {
         } catch (error) {
           if (!started) throw error;
           this.invalidateInteractionRefs(tab, capturedGeneration);
-          const failure = new Error(`${name} failed after dispatch; effect status is unknown and no rollback is claimed.`);
-          let containment = "confirmed";
-          try { await this.failAndWait(session, failure); }
-          catch { containment = "unconfirmed"; }
-          throw new Error(`${failure.message} Session teardown is ${containment}.`);
+          throw await this.lifecycle.containUnknownEffect(session, name);
         } finally {
           if (session.interactionCapture === capture) session.interactionCapture = undefined;
           operation.dispose();
@@ -1843,12 +1770,12 @@ export class InteractiveBrowserManager {
     const name = "BrowserClipboard";
     confirmation = this.privateConfirmation(confirmation);
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
       assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
       if (operation === "clipboard_write") assertExactText(text, BROWSER_CLIPBOARD_WRITE_MAX_CHARS, false);
       const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-      return await this.operate(session, signal, async (operationSignal) => {
+      return await this.lifecycle.run(session, signal, async (operationSignal) => {
         const op = new OperationDeadline(name, this.limits.confirmationMs, operationSignal);
         const capturedGeneration = tab.generation;
         let capturedUrl: string;
@@ -1892,7 +1819,7 @@ export class InteractiveBrowserManager {
           let approval: "human" | "automatic";
           try {
             throwIfAborted(op.signal);
-            if (session.teardown || session.fatalError || tab.page.isClosed()) {
+            if (session.life.teardown || session.life.fatalError || tab.page.isClosed()) {
               throw new Error(`${name} not_started: the browser session changed or closed after approval.`);
             }
             if (tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedUrl) {
@@ -1927,18 +1854,18 @@ export class InteractiveBrowserManager {
           try {
             enforceClipboardCapability(this.effectivePolicy);
           } catch (error) {
-            const outcome = await revokePermissionGrants(session, (error) => this.failSession(session, error), CLIPBOARD_PERMISSION_GROUPS);
+            const outcome = await revokePermissionGrants(session, (error) => this.lifecycle.fail(session, error), CLIPBOARD_PERMISSION_GROUPS);
             // A failed engine clear fails the session to contain the retained
             // grants; whether this call's revocation or a queued one hit it,
             // the denial must carry the containment status instead of looking
             // like an ordinary capability denial on a live session.
-            if (outcome.status === "unconfirmed" || session.fatalError) {
+            if (outcome.status === "unconfirmed" || session.life.fatalError) {
               let containment = "confirmed";
-              try { await this.failAndWait(session, session.fatalError!); }
+              try { await this.lifecycle.contain(session, session.life.fatalError!); }
               catch { containment = "unconfirmed"; }
               const detail = outcome.status === "unconfirmed"
                 ? `Browser permission revocation could not be confirmed on the live context (${outcome.reason}), so the session was closed to contain the retained grants.`
-                : `The browser session failed while its permission revocation was being applied (${bounded(asError(session.fatalError!).message, 300)}).`;
+                : `The browser session failed while its permission revocation was being applied (${bounded(asError(session.life.fatalError!).message, 300)}).`;
               throw new Error(`${name} not_started: ${asError(error).message} ${detail} Session teardown is ${containment}.`);
             }
             throw error;
@@ -1957,7 +1884,7 @@ export class InteractiveBrowserManager {
           };
           if (operation === "clipboard_read") {
             const outcome = await op.run(tab.page.evaluate(CLIPBOARD_READ_SCRIPT), "bounded clipboard read");
-            if (session.fatalError) throw session.fatalError;
+            if (session.life.fatalError) throw session.life.fatalError;
             if (!outcome.ok) throw new BrowserClipboardOutcomeError(clipboardUnavailableError("read", outcome.reason));
             // The page is untrusted: a shadowed navigator.clipboard can
             // resolve with anything. A non-string result is an effect-free
@@ -1969,7 +1896,7 @@ export class InteractiveBrowserManager {
             return { ...base, text: truncated ? raw.slice(0, BROWSER_CLIPBOARD_READ_MAX_CHARS) : raw, truncated, originalChars: raw.length };
           }
           const outcome = await op.run(tab.page.evaluate(CLIPBOARD_WRITE_SCRIPT, text!), "bounded clipboard write dispatch");
-          if (session.fatalError) throw session.fatalError;
+          if (session.life.fatalError) throw session.life.fatalError;
           if (!outcome.ok) throw new BrowserClipboardOutcomeError(clipboardUnavailableError("write", outcome.reason));
           return { ...base, writtenChars: text!.length };
         } catch (error) {
@@ -1977,11 +1904,7 @@ export class InteractiveBrowserManager {
           // and is rethrown precisely; only a dispatch that never reported
           // back is uncertain and contained.
           if (!started || error instanceof BrowserClipboardOutcomeError) throw error;
-          const failure = new Error(`${name} failed after dispatch; effect status is unknown and no rollback is claimed.`);
-          let containment = "confirmed";
-          try { await this.failAndWait(session, failure); }
-          catch { containment = "unconfirmed"; }
-          throw new Error(`${failure.message} Session teardown is ${containment}.`);
+          throw await this.lifecycle.containUnknownEffect(session, name);
         } finally {
           op.dispose();
         }
@@ -2000,7 +1923,7 @@ export class InteractiveBrowserManager {
   async listDownloads(sessionHandle: string, tabHandle: string): Promise<BrowserDownloadListResult> {
     const name = "BrowserDownloadSave";
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
       assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
       const { session, tab } = this.requireTab(sessionHandle, tabHandle);
@@ -2046,7 +1969,7 @@ export class InteractiveBrowserManager {
     const name = "BrowserDownloadSave";
     confirmation = this.privateConfirmation(confirmation);
     try {
-      this.noteToolActivity(sessionHandle);
+      this.lifecycle.touch(sessionHandle);
       assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
       assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
       assertBoundedInteractionCapability(downloadHandle, BROWSER_INTERACTION_REF_MAX_CHARS);
@@ -2056,7 +1979,7 @@ export class InteractiveBrowserManager {
       const record = session.pendingDownloads.get(downloadHandle);
       if (!record || record.tab !== tab.handle) throw invalidDownloadHandleError();
       const destinationFacts = await resolveSaveDestination(destination, this.workspaceRoot);
-      return await this.operate(session, signal, async (operationSignal) => {
+      return await this.lifecycle.run(session, signal, async (operationSignal) => {
         const operation = new OperationDeadline(name, this.limits.confirmationMs, operationSignal);
         let started = false;
         try {
@@ -2089,7 +2012,7 @@ export class InteractiveBrowserManager {
           let approval: BrowserInteractionResult["approval"];
           try {
             throwIfAborted(operation.signal);
-            if (session.teardown || session.fatalError || tab.page.isClosed()) {
+            if (session.life.teardown || session.life.fatalError || tab.page.isClosed()) {
               throw new Error(`${name} not_started: the browser session changed or closed after approval.`);
             }
             // Re-check the capability against the current effective policy.
@@ -2128,7 +2051,7 @@ export class InteractiveBrowserManager {
           // private staged copy so no duplicate bytes remain.
           session.pendingDownloads.delete(record.handle);
           await operation.run(Promise.resolve().then(() => releasePendingDownload(record)), "staged artifact release");
-          if (session.fatalError) throw session.fatalError;
+          if (session.life.fatalError) throw session.life.fatalError;
           // No page dispatch occurred for the local copy, so there are no
           // pending page effects to observe; the bounded-stable accounting is
           // truthful without an observation window.
@@ -2139,11 +2062,7 @@ export class InteractiveBrowserManager {
           return { ...result, savedDestination: destinationFacts.real, savedBytes };
         } catch (error) {
           if (!started) throw error;
-          const failure = new Error(`${name} failed after dispatch; effect status is unknown and no rollback is claimed.`);
-          let containment = "confirmed";
-          try { await this.failAndWait(session, failure); }
-          catch { containment = "unconfirmed"; }
-          throw new Error(`${failure.message} Session teardown is ${containment}.`);
+          throw await this.lifecycle.containUnknownEffect(session, name);
         } finally {
           operation.dispose();
         }
@@ -2169,7 +2088,7 @@ export class InteractiveBrowserManager {
       assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
       assertBoundedInteractionCapability(ref, BROWSER_INTERACTION_REF_MAX_CHARS);
       const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-      return await this.operate(session, signal, async (operationSignal) => {
+      return await this.lifecycle.run(session, signal, async (operationSignal) => {
         const operation = new OperationDeadline(name, this.limits.confirmationMs, operationSignal);
         const capturedGeneration = tab.generation;
         const capturedOrigin = interactionIdentityUrl(tab.page.url());
@@ -2218,7 +2137,7 @@ export class InteractiveBrowserManager {
             }
             try {
               throwIfAborted(operation.signal);
-              if (session.teardown || session.fatalError || tab.page.isClosed()) {
+              if (session.life.teardown || session.life.fatalError || tab.page.isClosed()) {
                 throw new Error(`${name} not_started: the browser session changed or closed after approval.`);
               }
               if (tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin) {
@@ -2298,7 +2217,7 @@ export class InteractiveBrowserManager {
             await operation.run(locator.press(action.key!, { timeout: operation.remainingMs() }), "bounded key dispatch");
           }
           const accounting = await accountInteractionEffects(capture, operation);
-          if (session.fatalError) throw session.fatalError;
+          if (session.life.fatalError) throw session.life.fatalError;
           const navigated = tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin;
           this.invalidateInteractionRefs(tab, capturedGeneration);
           return interactionResult(
@@ -2308,11 +2227,7 @@ export class InteractiveBrowserManager {
         } catch (error) {
           if (!started) throw error;
           this.invalidateInteractionRefs(tab, capturedGeneration);
-          const failure = new Error(`${name} failed after dispatch; effect status is unknown and no rollback is claimed.`);
-          let containment = "confirmed";
-          try { await this.failAndWait(session, failure); }
-          catch { containment = "unconfirmed"; }
-          throw new Error(`${failure.message} Session teardown is ${containment}.`);
+          throw await this.lifecycle.containUnknownEffect(session, name);
         } finally {
           if (session.interactionCapture === capture) session.interactionCapture = undefined;
           operation.dispose();
@@ -2332,12 +2247,12 @@ export class InteractiveBrowserManager {
     signal: AbortSignal | undefined,
     button: BrowserClickButton = "left",
   ): Promise<BrowserInteractionResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
     assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
     assertBoundedInteractionCapability(ref, BROWSER_INTERACTION_REF_MAX_CHARS);
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const name = operationName === "click" ? "BrowserClick" : "BrowserHover";
       const operation = new OperationDeadline(
         name,
@@ -2383,7 +2298,7 @@ export class InteractiveBrowserManager {
 
           try {
             throwIfAborted(operation.signal);
-            if (session.teardown || session.fatalError || tab.page.isClosed()) {
+            if (session.life.teardown || session.life.fatalError || tab.page.isClosed()) {
               throw new Error("BrowserClick not_started: the browser session changed or closed after approval.");
             }
             if (tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin) {
@@ -2458,7 +2373,7 @@ export class InteractiveBrowserManager {
           await operation.run(locator.click({ timeout: operation.remainingMs() }), "approved semantic click dispatch");
         }
         const accounting = await accountInteractionEffects(capture, operation);
-        if (session.fatalError) throw session.fatalError;
+        if (session.life.fatalError) throw session.life.fatalError;
 
         const navigated = tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin;
         this.invalidateInteractionRefs(tab, capturedGeneration);
@@ -2478,11 +2393,7 @@ export class InteractiveBrowserManager {
       } catch (error) {
         if (!started) throw error;
         this.invalidateInteractionRefs(tab, capturedGeneration);
-        const failure = new Error(`${name} failed after dispatch; effect status is unknown and no rollback is claimed.`);
-        let containment = "confirmed";
-        try { await this.failAndWait(session, failure); }
-        catch { containment = "unconfirmed"; }
-        throw new Error(`${failure.message} Session teardown is ${containment}.`);
+        throw await this.lifecycle.containUnknownEffect(session, name);
       } finally {
         if (session.interactionCapture === capture) session.interactionCapture = undefined;
         operation.dispose();
@@ -2514,12 +2425,12 @@ export class InteractiveBrowserManager {
     button: BrowserClickButton = "left",
   ): Promise<BrowserInteractionResult> {
     const name = "BrowserClick";
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     assertBoundedInteractionCapability(sessionHandle, BROWSER_INTERACTION_SESSION_MAX_CHARS);
     assertBoundedInteractionCapability(tabHandle, BROWSER_INTERACTION_TAB_MAX_CHARS);
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
     const reference = this.requireCoordinateReference(tab, x, y);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline(name, this.limits.confirmationMs, operationSignal);
       const capturedGeneration = tab.generation;
       const capturedOrigin = interactionIdentityUrl(tab.page.url());
@@ -2572,7 +2483,7 @@ export class InteractiveBrowserManager {
         let approval: BrowserInteractionResult["approval"];
         try {
           throwIfAborted(operation.signal);
-          if (session.teardown || session.fatalError || tab.page.isClosed()) {
+          if (session.life.teardown || session.life.fatalError || tab.page.isClosed()) {
             throw new Error(`${name} not_started: the browser session changed or closed after approval.`);
           }
           if (tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin) {
@@ -2606,7 +2517,7 @@ export class InteractiveBrowserManager {
         started = true;
         await operation.run(tab.page.mouse.click(x, y, { button }), "approved coordinate click dispatch");
         const accounting = await accountInteractionEffects(capture, operation);
-        if (session.fatalError) throw session.fatalError;
+        if (session.life.fatalError) throw session.life.fatalError;
         if (resized) {
           try {
             await operation.run(tab.page.setViewportSize({ width: prior.width, height: prior.height }), "viewport restore after coordinate click");
@@ -2634,11 +2545,7 @@ export class InteractiveBrowserManager {
       } catch (error) {
         if (!started) throw error;
         this.invalidateInteractionRefs(tab, capturedGeneration);
-        const failure = new Error(`${name} failed after dispatch; effect status is unknown and no rollback is claimed.`);
-        let containment = "confirmed";
-        try { await this.failAndWait(session, failure); }
-        catch { containment = "unconfirmed"; }
-        throw new Error(`${failure.message} Session teardown is ${containment}.`);
+        throw await this.lifecycle.containUnknownEffect(session, name);
       } finally {
         if (session.interactionCapture === capture) session.interactionCapture = undefined;
         if (resized && !restored) {
@@ -2669,12 +2576,12 @@ export class InteractiveBrowserManager {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<BrowserWaitResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > this.limits.maxWaitMs) {
       throw new Error(`BrowserWait timeoutMs must be an integer from 1-${this.limits.maxWaitMs}.`);
     }
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserWait", timeoutMs, operationSignal);
       const started = this.now();
       const generation = tab.generation;
@@ -2696,18 +2603,18 @@ export class InteractiveBrowserManager {
         return operation.run(promise, phase);
       };
       // Only manager-inspected authoritative state may claim a retained session.
-      const sessionRetained = () => !operationSignal.aborted && !session.fatalError && !session.teardown
-        && this.sessions.get(session.handle) === session && session.browser.isConnected() && !tab.page.isClosed();
+      const sessionRetained = () => !operationSignal.aborted && !session.life.fatalError && !session.life.teardown
+        && this.lifecycle.owns(session) && session.browser.isConnected() && !tab.page.isClosed();
       // Directly inspectable authoritative loss evidence. It is the only state
       // that may report an unavailable session, and it never claims retention.
-      const sessionUnavailable = () => session.fatalError !== undefined || session.teardown !== undefined
+      const sessionUnavailable = () => session.life.fatalError !== undefined || session.life.teardown !== undefined
         || !session.browser.isConnected() || tab.page.isClosed();
       // Issue #632: one loss report per state, never a choice of two recoveries.
       // Whole-browser/session loss is recovered only by BrowserOpen (or a Pi
       // session restart when containment cannot confirm teardown, below); one
       // closed observed tab inside a still-live session is recovered only by
       // BrowserTabs operation=list on that live session.
-      const wholeSessionLoss = () => session.fatalError !== undefined || session.teardown !== undefined
+      const wholeSessionLoss = () => session.life.fatalError !== undefined || session.life.teardown !== undefined
         || !session.browser.isConnected();
       const lossFailure = (cause?: Error) => wholeSessionLoss()
         ? new BrowserWaitFailureError("session_unavailable", "BrowserWait ended because its browser session became unavailable.", { cause })
@@ -2780,7 +2687,7 @@ export class InteractiveBrowserManager {
         // manager still inspects a live session and tab. The check runs on every
         // success path, independently of any document epoch change: a closed
         // observed tab or a gone browser is never returned as a satisfied wait
-        // carrying a dead handle, and never reaches operate() as a generic fatal
+        // carrying a dead handle, and never reaches the lifecycle as a generic fatal
         // error with page-effect uncertainty wording. External cancellation keeps
         // its existing containment policy and stays ahead of the loss report.
         if (operationSignal.aborted) throw asError(operation.signal.reason);
@@ -2827,7 +2734,7 @@ export class InteractiveBrowserManager {
             observationSettled = true;
           } catch {
             // Still unsettled after the bounded drain: leave the work tracked so
-            // operate() contains the session fail-closed.
+            // the lifecycle contains the session fail-closed.
             throw new BrowserWaitFailureError("unsettled", `BrowserWait exceeded its ${timeoutMs}ms total deadline.`, { cause: failure });
           }
           if (sessionUnavailable()) {
@@ -2850,7 +2757,7 @@ export class InteractiveBrowserManager {
       } finally {
         operation.dispose();
       }
-    }, false, { readOnlyObservation: true });
+    }, { readOnly: true });
   }
 
   async history(
@@ -2860,13 +2767,13 @@ export class InteractiveBrowserManager {
     maxEntries: number,
     signal?: AbortSignal,
   ): Promise<BrowserHistoryResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     if (!["list", "back", "forward", "reload"].includes(operationName)) throw new Error("BrowserHistory operation is not allowlisted.");
     if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > this.limits.maxHistoryEntries) {
       throw new Error(`BrowserHistory maxEntries must be an integer from 1-${this.limits.maxHistoryEntries}.`);
     }
     const { session, tab } = this.requireTab(sessionHandle, tabHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const deadlineMs = operationName === "list" ? this.limits.actionMs : this.limits.navigationMs;
       const operation = new OperationDeadline("BrowserHistory", deadlineMs, operationSignal);
       let started = false;
@@ -2891,7 +2798,7 @@ export class InteractiveBrowserManager {
             timeout: Math.min(2_000, operation.remainingMs()),
           }).catch(() => undefined), "history rendering settle");
           await operation.run(tab.history.refresh(session, tab), "settled browser history read");
-          if (session.fatalError) throw session.fatalError;
+          if (session.life.fatalError) throw session.life.fatalError;
         }
         const generation = tab.generation;
         const url = tab.page.url();
@@ -2903,7 +2810,7 @@ export class InteractiveBrowserManager {
         }
         return this.historyResult(session, tab, operationName, maxEntries, title);
       } catch (error) {
-        if (started) await this.failAndWait(session, asError(error));
+        if (started) await this.lifecycle.contain(session, asError(error));
         throw error;
       } finally {
         operation.dispose();
@@ -2918,10 +2825,10 @@ export class InteractiveBrowserManager {
     url?: string,
     signal?: AbortSignal,
   ): Promise<BrowserTabsResult> {
-    this.noteToolActivity(sessionHandle);
+    this.lifecycle.touch(sessionHandle);
     if (!["list", "open", "switch", "close"].includes(operationName)) throw new Error("BrowserTabs operation is not allowlisted.");
-    const session = this.requireOwnedSession(sessionHandle);
-    return this.operate(session, signal, async (operationSignal) => {
+    const session = this.lifecycle.require(sessionHandle);
+    return this.lifecycle.run(session, signal, async (operationSignal) => {
       const operation = new OperationDeadline("BrowserTabs", operationName === "open" ? this.limits.navigationMs : this.limits.actionMs, operationSignal);
       let openedTab: string | undefined;
       let closedTab: string | undefined;
@@ -3010,7 +2917,7 @@ export class InteractiveBrowserManager {
             // release them so they cannot evict live tabs' pending downloads.
             releaseTabDownloads(session, tab.handle);
             if (session.tabs.size === 0) {
-              await this.beginTeardown(session);
+              await this.lifecycle.retire(session);
               return {
                 session: session.handle,
                 operation: operationName,
@@ -3042,39 +2949,8 @@ export class InteractiveBrowserManager {
     });
   }
 
-  async close(sessionHandle: string): Promise<BrowserCloseResult> {
-    const failed = this.failedTombstones.get(sessionHandle);
-    if (failed) throw failed;
-    const closed = this.closedTombstones.get(sessionHandle);
-    if (closed) return { ...closed, alreadyClosed: true };
-    const session = this.sessions.get(sessionHandle);
-    if (session) {
-      const operations = [...this.activeOperations].filter((operation) => operation.session === session);
-      // Publish explicit closure before abort observers can classify it as a
-      // fatal action failure. Also retire pending permission/action deadlines.
-      const teardown = this.beginTeardown(session);
-      for (const operation of operations) operation.controller.abort(new Error(BROWSER_CLOSE_CANCEL_REASON));
-      const result = await teardown;
-      await Promise.all(operations.map((operation) => operation.settled));
-      return result;
-    }
-    // A valid self-authenticating handle was issued by this manager. If it is
-    // no longer active and has no retained failure, its teardown was confirmed
-    // even if bounded successful diagnostics have since been evicted.
-    if (this.authenticatesSessionHandle(sessionHandle)) {
-      return {
-        session: sessionHandle,
-        closed: true,
-        alreadyClosed: true,
-        quiescent: true,
-        broker: null,
-        diagnosticsRetained: false,
-      };
-    }
-    throw new BrowserRecoveryError(
-      "Invalid or stale browser session handle for BrowserClose: it was not issued by this manager, or a different owner holds it; nothing was closed. Use BrowserOpen to start a browser for this Pi session, then close the session handle that result returns.",
-      { kind: "session_unknown" },
-    );
+  close(sessionHandle: string): Promise<BrowserCloseResult> {
+    return this.lifecycle.close(sessionHandle);
   }
 
   /**
@@ -3091,21 +2967,8 @@ export class InteractiveBrowserManager {
    * settings already match (idempotent, no restart).
    */
   async applyVisibility(visible: boolean): Promise<BrowserVisibilityResult | null> {
-    this.assertAcceptingOperations();
-    if (this.opening > 0 || this.openings.size > 0) {
-      // Serialize behind an in-flight BrowserOpen instead of replacing it;
-      // a bounded wait that does not settle is reported, never silently queued.
-      try {
-        await boundedCleanup(
-          Promise.all([...this.openings].map((opening) => opening.settled)),
-          this.limits.navigationMs + this.limits.cleanupMs,
-          "browser visibility change waiting for in-flight BrowserOpen",
-        );
-      } catch (error) {
-        throw new Error(`Browser visibility change not applied: BrowserOpen is still in flight (${bounded(asError(error).message, 200)}); retry after it completes.`);
-      }
-    }
-    const existing = this.sessions.values().next().value as Session | undefined;
+    const target = this.lifecycle.replacementTarget();
+    const existing = target instanceof Promise ? await target : target;
     if (!existing) return null; // No live browser: the preference applies at the next open.
     // Issue #27: the service-worker policy is pinned at context creation, so
     // a saved modelServiceWorkers/YOLO transition is immutable in place too.
@@ -3116,36 +2979,13 @@ export class InteractiveBrowserManager {
     const desiredServiceWorkers: "allow" | "block" = this.effectivePolicy.modelServiceWorkers ? "allow" : "block";
     if (existing.visible === visible && existing.serviceWorkers === desiredServiceWorkers) return null; // Idempotent, no restart.
 
-    // Serialize behind in-flight browser operations: wait for them to settle
-    // (bounded) instead of tearing the session down underneath them. Only if
-    // they overrun the bound are they cancelled, and a cancellation that
-    // closed the browser is reported truthfully instead of replaced blindly.
-    const operations = [...this.activeOperations].filter((operation) => operation.session === existing);
-    if (operations.length > 0) {
-      try {
-        await boundedCleanup(
-          Promise.all(operations.map((operation) => operation.settled)),
-          this.limits.navigationMs + this.limits.actionMs + this.limits.cleanupMs,
-          "browser visibility change waiting for in-flight browser operations",
-        );
-      } catch (waitError) {
-        for (const operation of operations) operation.controller.abort(new Error(VISIBILITY_CANCEL_REASON));
-        await Promise.allSettled(operations.map((operation) => operation.settled));
-        this.assertAcceptingOperations();
-        if (!this.sessions.has(existing.handle) || existing.teardown || existing.fatalError) {
-          throw new Error("Browser visibility change not applied: in-flight browser operations could not settle in bounded time and their cancellation closed the browser; the saved preference applies at the next BrowserOpen.");
-        }
-        throw new Error(`Browser visibility change not applied: in-flight browser operations did not settle in bounded time (${bounded(asError(waitError).message, 200)}).`);
-      }
-    }
-    this.assertAcceptingOperations();
-    this.assertUsable(existing);
-
-    // The delegated capture/validation window of the controlled replacement
-    // (browser-visibility-replacement.ts): the manager holds the session busy
-    // lock across it so in-flight browser operations are still rejected up
-    // front, and beginTeardown below publishes teardown either way.
-    existing.operationActive = true;
+    // The lifecycle waits (bounded) for in-flight browser operations instead of
+    // tearing the session down underneath them, then holds the session busy lock
+    // across the delegated capture/validation window of the controlled
+    // replacement (browser-visibility-replacement.ts), so new browser operations
+    // are still rejected up front. retire() below publishes teardown either way.
+    const hold = this.lifecycle.holdForReplacement(existing);
+    const release = hold instanceof Promise ? await hold : hold;
     let plan: VisibilityCapturePlan;
     try {
       plan = await captureVisibilityPlan(existing, {
@@ -3156,15 +2996,15 @@ export class InteractiveBrowserManager {
         tabs: existing.tabs.values(),
       });
     } finally {
-      existing.operationActive = false;
+      release();
     }
     // Disclose a session that ended during the capture/validation window instead
     // of reporting a clean in-place replacement: its teardown was started under
     // its own reason (fatal error, explicit close, idle expiry), and the
-    // beginTeardown below returns that in-flight teardown, ignoring the
+    // retire() below returns that in-flight teardown, ignoring the
     // visibility closure override.
-    if (existing.fatalError || existing.teardown) {
-      plan.notes.push(`The previous browser session had already ended during the visibility change (${bounded((existing.fatalError ?? new Error("teardown in progress")).message, 200)}); its handles are stale and its closure was not caused by this change.`);
+    if (existing.life.fatalError || existing.life.teardown) {
+      plan.notes.push(`The previous browser session had already ended during the visibility change (${bounded((existing.life.fatalError ?? new Error("teardown in progress")).message, 200)}); its handles are stale and its closure was not caused by this change.`);
     }
 
     if (plan.restoreOrder.length === 0) {
@@ -3204,7 +3044,7 @@ export class InteractiveBrowserManager {
     if (serviceWorkersChanged) {
       plan.notes.push(`Service-worker policy changed from ${existing.serviceWorkers} to ${desiredServiceWorkers}; the replacement context enforces the new policy and the previous session's registered service workers are gone with its context.`);
     }
-    await this.beginTeardown(existing, undefined, {
+    await this.lifecycle.retire(existing, {
       kind: "visibility_reconfigure",
       message: closureMessage,
     });
@@ -3225,79 +3065,24 @@ export class InteractiveBrowserManager {
     return await this.launchSession({ kind: "visibility", headless: !visible, restore }) as BrowserVisibilityResult;
   }
 
-  /**
-   * Abort and drain every operation which could still acquire browser-owned
-   * resources, then tear down and independently verify every known session.
-   * Terminal cleanup only: never called at turn or review boundaries. Any
-   * uncertain cleanup permanently closes this manager.
-   */
-  private drainForShutdown(): Promise<void> {
-    if (this.quiescence) return this.quiescence;
-    if (
-      this.shutdownFailure
-      && this.openings.size === 0
-      && this.activeOperations.size === 0
-      && this.sessions.size === 0
-    ) return Promise.reject(this.shutdownFailure);
-    this.quiescing = true;
-    const barrier = (async () => {
-      this.confirmationPermits.clear();
-      const openings = [...this.openings];
-      const operations = [...this.activeOperations];
-      const reason = new Error(SESSION_SHUTDOWN_CANCEL_REASON);
-      for (const opening of openings) opening.controller.abort(reason);
-      for (const operation of operations) operation.controller.abort(reason);
-
-      await Promise.all([
-        ...openings.map((opening) => opening.settled),
-        ...operations.map((operation) => operation.settled),
-      ]);
-
-      // An opening may have transferred ownership to a Session immediately
-      // before observing cancellation. Snapshot only after all acquisitions
-      // have drained, while quiescing still rejects new operations.
-      const outcomes = await Promise.allSettled([...this.sessions.values()].map((session) =>
-        this.beginTeardown(session, reason)
-      ));
-      const failures = new Set<Error>();
-      if (this.shutdownFailure) failures.add(this.shutdownFailure);
-      for (const failure of this.failedTombstones.values()) failures.add(failure);
-      for (const opening of openings) if (opening.teardownFailure) failures.add(opening.teardownFailure);
-      for (const outcome of outcomes) {
-        if (outcome.status === "rejected") failures.add(asError(outcome.reason));
-      }
-      if (this.opening !== 0 || this.openings.size !== 0) failures.add(new Error("browser opening ownership remains"));
-      if (this.activeOperations.size !== 0) failures.add(new Error("in-flight browser action ownership remains"));
-      if (this.sessions.size !== 0) failures.add(new Error("browser session ownership remains"));
-      if (failures.size > 0) {
-        throw new AggregateError([...failures], "Interactive browser shutdown could not confirm quiescence.");
-      }
-    })().catch((error) => {
-      const failure = asError(error);
-      this.shutdownFailure ??= failure;
-      this.shuttingDown = true;
-      throw failure;
-    }).finally(() => {
-      if (!this.shutdownFailure) this.quiescing = false;
-      if (this.quiescence === barrier) this.quiescence = undefined;
-    });
-    this.quiescence = barrier;
-    return barrier;
-  }
-
-  async shutdown(): Promise<void> {
-    const completion = this.drainForShutdown();
-    this.shuttingDown = true;
-    await completion;
+  /** Terminal cleanup only: never called at turn or review boundaries. */
+  shutdown(): Promise<void> {
+    return this.lifecycle.shutdown();
   }
 
   activeSessionCount(): number {
-    return this.sessions.size;
+    return this.lifecycle.ownedCount;
   }
 
   // Only settled goto connection failures qualify; never infer causality from
   // a session-wide capacity counter (another request may have been refused).
   private readonly settledNavigationFailures = new WeakSet<Error>();
+
+  /** Page-level operations end the session on any failure except a rejected
+   * input or a navigation failure proven settled above. */
+  private readonly fatalUnlessSettled: BrowserOperationPolicy = {
+    fatal: (failure) => !(failure instanceof BrowserValidationError) && !this.settledNavigationFailures.has(failure),
+  };
 
   private async navigateSession(session: Session, tab: BrowserTab, rawUrl: string, operation: OperationDeadline, initial: boolean, onDispatch?: () => void): Promise<BrowserNavigateResult> {
     if (!initial) this.consumeNavigation(session);
@@ -3330,7 +3115,7 @@ export class InteractiveBrowserManager {
     } catch (error) {
       // A session-fatal broker refusal or process failure takes precedence:
       // it is the root cause and is already structured where manager-owned.
-      if (session.fatalError) throw session.fatalError;
+      if (session.life.fatalError) throw session.life.fatalError;
       const failure = browserFailure(asError(error), "navigation", classifyNavigationError(asError(error)));
       if (!initial && /\bnet::ERR_(?:PROXY_CONNECTION_FAILED|CONNECTION_CLOSED|CONNECTION_RESET|CONNECTION_REFUSED|CONNECTION_ABORTED|SOCKET_NOT_CONNECTED|EMPTY_RESPONSE|TOO_MANY_RETRIES)\b/u.test(asError(error).message)) {
         // Include transport abort/disconnected-socket and Chromium's exhausted
@@ -3340,7 +3125,7 @@ export class InteractiveBrowserManager {
         // A rejected, settled connection command is not in-flight uncertainty.
         // It also does not prove no effects or that the old document survived.
         // Revoke all old capabilities even when Chromium emits no commit event.
-        tab.generation = this.uniqueHandle("generation");
+        tab.generation = this.randomHandle("generation");
         tab.semanticRefs.clear();
         tab.documentStatus = undefined;
         failure.message += " Navigation failed after dispatch; page effects are not rolled back. Previous refs were invalidated; retry navigation or take a fresh snapshot.";
@@ -3355,7 +3140,7 @@ export class InteractiveBrowserManager {
         tab.page.waitForLoadState("networkidle", { timeout: Math.min(2_000, operation.remainingMs()) }).catch(() => undefined),
         "browser rendering settle",
       );
-      if (session.fatalError) throw session.fatalError;
+      if (session.life.fatalError) throw session.life.fatalError;
       await operation.run(tab.history.refresh(session, tab), "browser history read");
       const generation = tab.generation;
       const finalUrl = publicPageUrl(tab.page.url());
@@ -3390,15 +3175,15 @@ export class InteractiveBrowserManager {
     // Watch for the tab ending before anything below waits. The tab is already
     // registered, so a close missed here would leave it registered for good and
     // no later teardown could confirm cleanup.
-    tab.page.on("crash", () => this.failSession(session, new Error("Browser tab crashed; teardown started.")));
+    tab.page.on("crash", () => this.lifecycle.fail(session, new Error("Browser tab crashed; teardown started.")));
     tab.page.on("close", () => {
       this.tabDiagnostics.clear(tab);
       session.tabs.delete(tab.handle);
       // Release this tab's retained downloads with the tab (see above).
       releaseTabDownloads(session, tab.handle);
-      if (session.teardown || tab.closing) return;
+      if (session.life.teardown || tab.closing) return;
       if (session.tabs.size === 0) {
-        this.failSession(session, new Error("Last browser tab closed unexpectedly; teardown started."));
+        this.lifecycle.fail(session, new Error("Last browser tab closed unexpectedly; teardown started."));
         return;
       }
       if (session.activeTab === tab.handle) session.activeTab = session.tabs.keys().next().value!;
@@ -3423,7 +3208,7 @@ export class InteractiveBrowserManager {
       }
       if (!request.isNavigationRequest() || request.frame() !== tab.page.mainFrame()) return;
       session.mainDocumentRequests += 1;
-      tab.generation = this.uniqueHandle("generation");
+      tab.generation = this.randomHandle("generation");
       tab.semanticRefs.clear();
       tab.documentRequestPending = true;
       let redirectHops = 0;
@@ -3433,10 +3218,10 @@ export class InteractiveBrowserManager {
         redirected = redirected.redirectedFrom();
       }
       if (redirectHops > MAX_MAIN_DOCUMENT_REDIRECTS) {
-        this.failSession(session, new Error(`Browser navigation exceeded ${MAX_MAIN_DOCUMENT_REDIRECTS} redirect hops.`));
+        this.lifecycle.fail(session, new Error(`Browser navigation exceeded ${MAX_MAIN_DOCUMENT_REDIRECTS} redirect hops.`));
       }
       if (this.limits.maxMainDocumentRequests !== null && session.mainDocumentRequests > this.limits.maxMainDocumentRequests) {
-        this.failSession(session, new Error(`Browser main-document request limit (${this.limits.maxMainDocumentRequests}) exhausted.`));
+        this.lifecycle.fail(session, new Error(`Browser main-document request limit (${this.limits.maxMainDocumentRequests}) exhausted.`));
       }
     });
     tab.page.on("response", (response: Response) => {
@@ -3452,7 +3237,7 @@ export class InteractiveBrowserManager {
     tab.page.on("framenavigated", (frame) => {
       if (frame !== tab.page.mainFrame()) {
         // Snapshot refs can belong to child documents too.
-        tab.generation = this.uniqueHandle("generation");
+        tab.generation = this.randomHandle("generation");
         tab.semanticRefs.clear();
         return;
       }
@@ -3460,7 +3245,7 @@ export class InteractiveBrowserManager {
       if (!tab.documentRequestPending) {
         // A generation is a capability epoch, not a guess at history identity.
         // Conservatively stale refs on SPA commits, including identical URLs.
-        tab.generation = this.uniqueHandle("generation");
+        tab.generation = this.randomHandle("generation");
         tab.semanticRefs.clear();
       }
       tab.documentRequestPending = false;
@@ -3471,7 +3256,7 @@ export class InteractiveBrowserManager {
       // re-evaluates the CURRENT effective policy for this origin. Grants are
       // per-origin and composable with clipboard grants; a live revocation
       // clears them through updateConfig before any further effect.
-      void grantDevicePermissionsForPage(session, () => this.effectivePolicy, () => tab.page.url(), (error) => this.failSession(session, error)).catch(() => undefined);
+      void grantDevicePermissionsForPage(session, () => this.effectivePolicy, () => tab.page.url(), (error) => this.lifecycle.fail(session, error)).catch(() => undefined);
     });
     // Live ws/wss admission: every WebSocket this tab creates is validated
     // against the public-URL policy before Chromium's native stack connects
@@ -3502,10 +3287,10 @@ export class InteractiveBrowserManager {
       source: createHumanInputInitScript(verifier.secret),
     });
     cdp.on("Runtime.consoleAPICalled", (payload: { type?: string; args?: Array<{ value?: unknown }> }) => {
-      if (session.teardown || session.fatalError) return;
+      if (session.life.teardown || session.life.fatalError) return;
       if (payload?.type !== "debug" || payload.args?.length !== 1) return;
       if (!verifier.accept(payload.args[0]?.value)) return;
-      this.renewIdleLease(session);
+      this.lifecycle.renew(session);
     });
   }
 
@@ -3513,256 +3298,14 @@ export class InteractiveBrowserManager {
     session.broker.note(`human input renewal bridge unavailable: ${bounded(asError(error).message, 200)}`);
   }
 
-
-  private async operate<T>(
-    session: Session,
-    signal: AbortSignal | undefined,
-    body: (operationSignal: AbortSignal) => Promise<T>,
-    fatalOnError = false,
-    /** Issue #632: the body is a read-only observation (`BrowserWait`). Containment,
-     * the cancellation guard, and every structured recovery field are unchanged; only
-     * the cancellation sentence differs, because a read-only observation cannot have
-     * page or network effects. */
-    observation: { readOnlyObservation?: boolean } = {},
-  ): Promise<T> {
-    this.assertAcceptingOperations();
-    this.assertUsable(session);
-    this.renewIdleLease(session);
-    if (session.operationActive) throw new Error("Browser session is busy with another bounded operation.");
-    if (this.limits.maxActions !== null && session.actions >= this.limits.maxActions) {
-      const error = new Error(`Browser action limit (${this.limits.maxActions}) exhausted.`);
-      await this.failAndWait(session, error);
-      throw error;
-    }
-    session.actions += 1;
-    session.operationActive = true;
-    const controller = new AbortController();
-    let settleOperation!: () => void;
-    const active: ActiveBrowserOperation = {
-      session,
-      controller,
-      settled: new Promise<void>((resolve) => { settleOperation = resolve; }),
-      settle: () => settleOperation(),
-    };
-    this.activeOperations.add(active);
-    const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-    let bodyStarted = false;
-    const pending = new Set<Promise<unknown>>();
-    try {
-      throwIfAborted(operationSignal);
-      const result = await operationWork.run(pending, () => {
-        bodyStarted = true;
-        return body(operationSignal);
-      });
-      if (pending.size > 0) throw new Error("Browser operation left work in flight.");
-      if (session.fatalError) throw session.fatalError;
-      return this.protectOutput(result);
-    } catch (error) {
-      const failure = asError(error);
-      if (pending.size > 0) {
-        // A deadline race is not cancellation. Keep serialization held until
-        // browser/broker containment and pending command settlement complete.
-        const deadline = failure.message.match(/\bBrowser[A-Za-z]+ exceeded its \d{1,8}ms total deadline\./)?.[0];
-        // Issue #632: a wedged BrowserWait observation is the one in-flight case
-        // that cannot have changed the page. Containment is still the answer, but
-        // the report names the observation and the recovery that works in that
-        // state instead of page-effect or rollback uncertainty.
-        const readOnlyObservation = failure instanceof BrowserWaitFailureError;
-        const uncertain = new Error(readOnlyObservation
-          ? `${deadline ? `${deadline} ` : ""}BrowserWait's read-only observation did not settle, so the session was contained.`
-          : `${deadline ? `${deadline} ` : ""}Browser operation left work in flight; effect status is unknown and no rollback is claimed.`);
-        let teardownConfirmed = false;
-        try {
-          await this.failAndWait(session, uncertain);
-          await boundedCleanup(Promise.allSettled([...pending]), this.limits.cleanupMs, "pending browser operation drain");
-          teardownConfirmed = true;
-        } catch {
-          // Teardown or the bounded in-flight drain could not be confirmed.
-        }
-        if (!teardownConfirmed) {
-          if (observation.readOnlyObservation) {
-            // A cancelled read-only observation keeps the unconfirmed teardown and
-            // its restart recovery, but never page-effect or rollback uncertainty.
-            const cancelled = cancellationKind(operationSignal);
-            throw cancelled
-              ? waitCancellationError(cancelled, bodyStarted ? "unknown" : "not_started", "unconfirmed")
-              : new BrowserWaitFailureError("unsettled_unconfirmed", `${uncertain.message} Session teardown is unconfirmed.`);
-          }
-          throw new Error(`${uncertain.message} Session teardown is unconfirmed.`);
-        }
-        const cancellation = cancellationKind(operationSignal);
-        // In-flight work at abort time proves the command dispatched: report
-        // structured post-dispatch cancellation, never parsed exception text.
-        // A read-only observation keeps that metadata and only the sentence.
-        if (cancellation) throw observation.readOnlyObservation
-          ? waitCancellationError(cancellation, "dispatched", "confirmed")
-          : operationCancellationError(cancellation, "dispatched");
-        throw readOnlyObservation
-          ? new BrowserWaitFailureError("unsettled_contained", `${uncertain.message} Session teardown is confirmed.`)
-          : new Error(`${uncertain.message} Session teardown is confirmed.`);
-      }
-      if ((fatalOnError && !(failure instanceof BrowserValidationError) && !this.settledNavigationFailures.has(failure)) || operationSignal.aborted || session.fatalError) {
-        try {
-          await this.failAndWait(session, session.fatalError ?? failure);
-        } catch {
-          // Issue #632: a settled read-only observation never becomes page-effect
-          // or rollback uncertainty, even when fatal containment cannot confirm
-          // quiescence. Only manager-inspected loss state may say so, and the
-          // outcome stays typed so the tool boundary keeps observation wording
-          // with the restart recovery that applies.
-          const cancellation = cancellationKind(operationSignal);
-          if (observation.readOnlyObservation && cancellation) {
-            // The unconfirmed teardown and its restart recovery stay stated; only
-            // the page-effect uncertainty claim is dropped for a read-only wait.
-            throw waitCancellationError(cancellation, bodyStarted ? "unknown" : "not_started", "unconfirmed");
-          }
-          if (failure instanceof BrowserWaitFailureError
-            && (session.fatalError !== undefined || !session.browser.isConnected())) {
-            throw new BrowserWaitFailureError(
-              "session_unavailable_unconfirmed",
-              "BrowserWait's read-only observation ended because the observed page or its browser session became unavailable; session teardown could not be confirmed.",
-              { cause: failure },
-            );
-          }
-          throw operationTeardownUncertainError();
-        }
-        const cancellation = cancellationKind(operationSignal);
-        if (cancellation) throw observation.readOnlyObservation
-          ? waitCancellationError(cancellation, bodyStarted ? "unknown" : "not_started", "confirmed")
-          : operationCancellationError(cancellation, bodyStarted ? "unknown" : "not_started");
-      }
-      throw failure;
-    } finally {
-      session.operationActive = false;
-      this.renewIdleLease(session);
-      this.activeOperations.delete(active);
-      active.settle();
-    }
-  }
-
-  private assertAcceptingOperations(): void {
-    if (this.shutdownFailure) throw this.shutdownFailure;
-    if (this.shuttingDown) throw new Error("Interactive browser manager is shut down.");
-    if (this.quiescing) throw new Error("Interactive browser manager is closing for Pi session shutdown.");
-  }
-
-  private assertUsable(session: Session): void {
-    if (session.fatalError) throw session.fatalError;
-    if (session.teardown) throw new Error("Browser session teardown is in progress.");
-  }
-
-  private failSession(session: Session, error: Error): void {
-    // Structured where manager-owned; the fatal outcome and teardown are
-    // exactly as before. The original message text is preserved.
-    session.fatalError ??= classifyFatalSessionError(error);
-    void this.beginTeardown(session, session.fatalError).catch(() => undefined);
-  }
-
-  private async failAndWait(session: Session, error: Error): Promise<void> {
-    session.fatalError ??= error;
-    try {
-      await this.beginTeardown(session, session.fatalError);
-    } catch (cleanupError) {
-      throw new AggregateError([error, cleanupError], `${error.message} Browser teardown could not be confirmed.`);
-    }
-  }
-
-  private beginTeardown(session: Session, cause?: Error, closureOverride?: BrowserClosureReason): Promise<BrowserCloseResult> {
-    if (session.teardown) return session.teardown;
-    this.idleLeases.get(session)?.stop();
-    this.idleLeases.delete(session);
-    const closure: BrowserClosureReason = closureOverride
-      ? closureOverride
-      : session.fatalError
-        ? {
-          kind: session.fatalError instanceof BrowserIdleExpiredError ? "idle_expiry" : "fatal_error",
-          message: bounded(session.fatalError.message, 500),
-          // Issue #632: the safe manager-computed cause travels with the closure so a
-          // later call on the same handle can name it beside the kind. Only the fixed
-          // enum value is carried; the free-text message stays internal because it can
-          // carry Chromium or page text, and no OS process death is ever claimed.
-          ...(session.fatalError instanceof BrowserFailureError
-            ? { category: session.fatalError.category }
-            : {}),
-        }
-        : cause
-          ? { kind: "session_shutdown", message: "Pi session shutdown, replacement, or reload." }
-          : { kind: "explicit_close", message: "BrowserClose was called." };
-    for (const tab of session.tabs.values()) this.tabDiagnostics.clear(tab);
-    // Publish the in-progress promise before invoking any Playwright close.
-    // Browser/page close events may fire synchronously and must observe this
-    // marker rather than recursively starting another teardown.
-    let resolveTeardown!: (result: BrowserCloseResult) => void;
-    let rejectTeardown!: (error: Error) => void;
-    const teardown = new Promise<BrowserCloseResult>((resolve, reject) => {
-      resolveTeardown = resolve;
-      rejectTeardown = reject;
-    });
-    session.teardown = teardown;
-    // Pending WebSocket admissions stop waiting immediately on teardown and
-    // can never reach connectToServer after this point.
-    session.admissionAbort.abort();
-    // Issue #27: release every retained pending download so staged artifacts
-    // never outlive their owning session (Playwright's own temporary storage
-    // cleanup at context close is the backstop).
-    revokePendingDownloads(session);
-    void (async () => {
-      try {
-        const summary = await cleanupSession(session, this.limits.cleanupMs);
-        // Audit against the admission this broker actually used at any point:
-        // entries validly dialed while local networks were permitted stay
-        // truthful after a later revocation; public-only entries pass either way.
-        auditEgressLedger(summary.ledger, { allowLocalNetworks: session.broker.localNetworksEverAllowed });
-        const result: BrowserCloseResult = {
-          session: session.handle,
-          closed: true,
-          alreadyClosed: false,
-          quiescent: true,
-          broker: {
-            connections: summary.ledger.length + (summary.ledgerDropped ?? 0),
-            ledgerDropped: summary.ledgerDropped ?? 0,
-            capacityRefusals: session.capacityRefusals,
-            budgetAborts: summary.budgetAborts,
-            refusals: summary.refusals,
-          },
-          diagnosticsRetained: true,
-          closure,
-        };
-        this.rememberClosed(session.handle, result);
-        resolveTeardown(result);
-      } catch (error) {
-        const failure = new Error(`Browser closure is unconfirmed: ${asError(error).message} Closure reason: ${closure.message}`, { cause: error });
-        this.rememberFailed(session.handle, failure);
-        rejectTeardown(failure);
-      } finally {
-        this.sessions.delete(session.handle);
-      }
-    })();
-    return teardown;
-  }
-
   private async failUncertainTabClosure(session: Session, message: string, cause: Error): Promise<never> {
     const failure = new Error(`${message}; session teardown started.`, { cause });
-    await this.failAndWait(session, failure);
+    await this.lifecycle.contain(session, failure);
     throw failure;
   }
 
-  private requireOwnedSession(sessionHandle: string): Session {
-    const session = this.sessions.get(sessionHandle);
-    if (session) {
-      this.renewIdleLease(session);
-      return session;
-    }
-    const failed = this.failedTombstones.get(sessionHandle);
-    if (failed) throw failed;
-    if (this.authenticatesSessionHandle(sessionHandle)) {
-      throw new BrowserSessionClosedError(this.closedTombstones.get(sessionHandle)?.closure);
-    }
-    throw invalidSessionHandleError();
-  }
-
   private requireTab(sessionHandle: string, tabHandle: string): { session: Session; tab: BrowserTab } {
-    const session = this.requireOwnedSession(sessionHandle);
+    const session = this.lifecycle.require(sessionHandle);
     const tab = session.tabs.get(tabHandle);
     // Forged/cross-session tab handles stay indistinguishable. Authenticated
     // closed session handles above can safely receive actionable diagnostics.
@@ -3804,7 +3347,7 @@ export class InteractiveBrowserManager {
 
   private invalidateInteractionRefs(tab: BrowserTab, capturedGeneration: string): void {
     tab.semanticRefs.clear();
-    if (tab.generation === capturedGeneration) tab.generation = this.uniqueHandle("generation");
+    if (tab.generation === capturedGeneration) tab.generation = this.randomHandle("generation");
   }
 
   private dismissDialog(session: Session, dialog: Dialog): void {
@@ -3815,7 +3358,7 @@ export class InteractiveBrowserManager {
     }
     const settlement = dialog.dismiss().then(() => undefined, () => {
       const failure = new Error("Browser dialog could not be default-dismissed; teardown started.");
-      this.failSession(session, failure);
+      this.lifecycle.fail(session, failure);
       throw failure;
     });
     settlement.catch(() => undefined);
@@ -3828,7 +3371,7 @@ export class InteractiveBrowserManager {
     const capture = session.interactionCapture;
     const settlement = download.cancel().then(() => undefined, () => {
       const failure = new Error("Unexpected browser download could not be canceled; teardown started.");
-      this.failSession(session, failure);
+      this.lifecycle.fail(session, failure);
       throw failure;
     });
     settlement.catch(() => undefined);
@@ -3849,11 +3392,11 @@ export class InteractiveBrowserManager {
       capture.downloads += 1;
       capture.events += 1;
     }
-    if (!this.effectivePolicy.modelDownloadSaving || session.teardown) {
+    if (!this.effectivePolicy.modelDownloadSaving || session.life.teardown) {
       this.cancelDownload(session, download);
       return;
     }
-    const record = retainPendingDownload(session, tab.handle, download, { cap: this.downloadRetention, newHandle: () => this.uniqueHandle("download") });
+    const record = retainPendingDownload(session, tab.handle, download, { cap: this.downloadRetention, newHandle: () => this.randomHandle("download") });
     if (record && capture) capture.retainedDownloads.push(record.handle);
   }
 
@@ -3922,18 +3465,18 @@ export class InteractiveBrowserManager {
     // already-adopted popup tabs remain ordinary owned tabs (no silent
     // destruction).
     const overLimit = session.tabs.size >= this.limits.maxTabsPerSession;
-    if (session.teardown || (overLimit && !(popup && this.effectivePolicy.modelPopupRestrictionOverride) && !restoringOwnedTab)) {
+    if (session.life.teardown || (overLimit && !(popup && this.effectivePolicy.modelPopupRestrictionOverride) && !restoringOwnedTab)) {
       const label = `${popup ? "popup" : "additional tab"} refused at the ${this.limits.maxTabsPerSession}-tab session limit`;
       session.broker.note(`${label}.`);
       void this.containRefusedPage(session, page, label).catch(() => undefined);
       return undefined;
     }
     const tab: BrowserTab = {
-      handle: this.uniqueHandle("tab"),
-      generation: this.uniqueHandle("generation"),
+      handle: this.randomHandle("tab"),
+      generation: this.randomHandle("generation"),
       page,
       semanticRefs: new Map(),
-      history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.uniqueHandle("generation")),
+      history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.randomHandle("generation")),
       documentRequestPending: false,
       closing: false,
       diagnosticsActive: true,
@@ -3948,7 +3491,7 @@ export class InteractiveBrowserManager {
     // already committed while the listeners were not yet attached (idempotent;
     // a no-op while the page is still on about:blank).
     void this.installPageGuards(session, tab)
-      .then(() => grantDevicePermissionsForPage(session, () => this.effectivePolicy, () => tab.page.url(), (error) => this.failSession(session, error)))
+      .then(() => grantDevicePermissionsForPage(session, () => this.effectivePolicy, () => tab.page.url(), (error) => this.lifecycle.fail(session, error)))
       .catch(() => undefined);
     return tab;
   }
@@ -4000,7 +3543,7 @@ export class InteractiveBrowserManager {
       }
       if (!page.isClosed()) {
         const failure = new Error(`${label} could not be closed; session teardown started.`, { cause: closeFailure });
-        this.failSession(session, failure);
+        this.lifecycle.fail(session, failure);
         throw failure;
       }
       session.pendingPageClosures.delete(page);
@@ -4028,60 +3571,6 @@ export class InteractiveBrowserManager {
       url: safePublicPageUrl(tab.page.url()),
       active: tab.handle === session.activeTab,
     }));
-  }
-
-  private uniqueHandle(kind: "session" | "tab" | "generation" | "ref" | "download"): string {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      if (kind === "session") {
-        const payload = Buffer.from(this.randomHandle(kind), "utf8").toString("base64url");
-        const signature = this.signSessionPayload(payload);
-        const value = `browser_session_${payload}.${signature}`;
-        if (!this.sessions.has(value) && !this.closedTombstones.has(value) && !this.failedTombstones.has(value)) return value;
-        continue;
-      }
-      return this.randomHandle(kind);
-    }
-    throw new Error("Unable to allocate an opaque browser handle.");
-  }
-
-  private signSessionPayload(payload: string): string {
-    return createHmac("sha256", this.handleAuthenticationKey).update(payload, "utf8").digest("base64url");
-  }
-
-  private authenticatesSessionHandle(handle: string): boolean {
-    const match = /^browser_session_([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(handle);
-    if (!match) return false;
-    const expected = Buffer.from(this.signSessionPayload(match[1]!), "utf8");
-    const actual = Buffer.from(match[2]!, "utf8");
-    return expected.length === actual.length && timingSafeEqual(expected, actual);
-  }
-
-  private recordOpeningTeardownFailure(opening: OpeningOperation, failure: Error): void {
-    opening.teardownFailure ??= failure;
-    this.shutdownFailure ??= new Error(
-      `Interactive browser shutdown could not confirm quiescence: ${failure.message}`,
-      { cause: failure },
-    );
-  }
-
-  private rememberClosed(handle: string, result: BrowserCloseResult): void {
-    this.failedTombstones.delete(handle);
-    this.closedTombstones.delete(handle);
-    this.closedTombstones.set(handle, result);
-    while (this.closedTombstones.size > MAX_TOMBSTONES) {
-      this.closedTombstones.delete(this.closedTombstones.keys().next().value!);
-    }
-  }
-
-  private rememberFailed(handle: string, failure: Error): void {
-    this.closedTombstones.delete(handle);
-    // Capacity is reserved before open, so this set never needs unsafe
-    // eviction and can retain every unconfirmed teardown fail-closed.
-    this.failedTombstones.set(handle, failure);
-    // Ownership is now uncertain. Reject new work immediately, but leave
-    // shutdownFailure unset so shutdown can still drain every other owner
-    // before publishing the permanent aggregate failure.
-    this.shuttingDown = true;
   }
 
   private brokerBudgets(): EgressBudgets {

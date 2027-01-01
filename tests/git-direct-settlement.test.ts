@@ -290,21 +290,28 @@ test("#1363 a stuck merge-file changes nothing in the source and keeps its files
  * Reach the time limit of the first Git command matching `words` at once. Its
  * child is killed and closes. Node starts that timer where a mock cannot see
  * it, so it is found as it is created. A command without the limit is not stopped.
+ *
+ * With `exited`, the limit is reached only once the child has exited by itself,
+ * before its output is read: Node drops that output and still reports success.
  */
-function limitGit(t: TestContext, words: RegExp, limitMs: number): () => boolean {
-  let matched = false, reached = false;
+function limitGit(t: TestContext, words: RegExp, limitMs: number, exited = false): () => boolean {
+  let matched: ChildProcess | undefined, found = false, reached = false;
   const prototype = ChildProcess.prototype as unknown as { spawn(options: { args?: string[] }): unknown };
   const spawn = prototype.spawn;
   t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
     const result = spawn.call(this, options);
-    matched ||= words.test((options.args ?? []).join(" "));
+    if (matched === undefined && words.test((options.args ?? []).join(" "))) {
+      matched = this;
+      if (exited) this.stdout!.pause();
+    }
     return result;
   });
   const hook = createHook({ init(_id, type, _trigger, resource) {
     const timer = resource as NodeJS.Timeout & { _idleTimeout?: number; _onTimeout(): void };
-    if (type !== "Timeout" || !matched || reached || timer._idleTimeout !== limitMs) return;
-    reached = true;
-    queueMicrotask(() => { const run = timer._onTimeout; clearTimeout(timer); run.call(timer); });
+    if (type !== "Timeout" || !matched || found || timer._idleTimeout !== limitMs) return;
+    const reach = () => { reached = true; const run = timer._onTimeout; clearTimeout(timer); run.call(timer); };
+    found = true;
+    if (exited) matched.once("exit", reach); else queueMicrotask(reach);
   } }).enable();
   t.after(() => hook.disable());
   return () => reached;
@@ -323,9 +330,22 @@ for (const { name, words } of [
   assert.deepEqual(await readdir(scratch), []);
 });
 
-test("#1363 a salvage that cannot check commits against the source in time attributes none of them", async (t) => {
+test("#1685 a salvage whose read of a file's entry exits just before its time limit does not take the file as deleted", async (t) => {
   const { capture, worktreeRoot } = await worktree(t, true);
-  const reached = limitGit(t, / cat-file --batch-check/, 600_000);
+  const scratch = await privateTemp(t, capture.waveRoot);
+  const reached = limitGit(t, / ls-tree \w+ -- /, 600_000, true);
+  const error = await failure(salvageWorktreeCandidate(capture, "task-0", "title", worktreeRoot));
+  assert.ok(reached());
+  assert.equal(String(error), "Error: git ls-tree timed out after 600 seconds");
+  assert.deepEqual(await readdir(scratch), []);
+});
+
+for (const [name, exited] of [
+  ["#1363 a salvage that cannot check commits against the source in time attributes none of them", false],
+  ["#1685 a source check that exits just before timeout cannot attribute pre-existing commits to the worker", true],
+] as const) test(name, async (t) => {
+  const { capture, worktreeRoot } = await worktree(t, true);
+  const reached = limitGit(t, / cat-file --batch-check/, 600_000, exited);
   const candidate = await salvageWorktreeCandidate(capture, "task-0", "title", worktreeRoot);
   assert.ok(reached());
   assert.deepEqual(candidate.attributedPaths, ["file.txt"], "only the edit in the worktree is proven");

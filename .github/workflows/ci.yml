@@ -2279,6 +2279,8 @@ jobs:
           dist-test/tests/windows-pty-late-exit-code.test.js
           dist-test/tests/test-pty.test.js
           dist-test/tests/short-folder-names.test.js
+      - name: Managed operation receipts (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-receipts.test.js
       - name: Interactive browser session lifetime and shutdown (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-browser.test.js
       - name: Live browser TLS fixtures with native Web Crypto certificates (Node 24)

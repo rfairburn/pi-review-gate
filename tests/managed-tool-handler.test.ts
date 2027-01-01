@@ -22,6 +22,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { ManagedCall } from "../src/execution/managed-operation";
 import type { ManagedToolAdmission } from "../src/execution/tool";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import {
@@ -39,19 +40,18 @@ const startParams = (title: string) => ({ tasks: [queuedTask(title)] });
 const call = (toolCallId: string) => ({ toolCallId });
 const toolNameOf = (action: "start" | "inspect") => action === "start" ? "SubtasksStart" : "SubtasksInspect";
 
-type SpyBinding = { toolCallId: string; host?: { ctx: unknown } };
-type Handler = (action: string, toolName: string, params: unknown, binding: SpyBinding) => Promise<Record<string, unknown>>;
+type Handler = (call: ManagedCall) => Promise<Record<string, unknown>>;
 
-/** Records every call that reaches the private canonical handler. */
-function spyHandler(manager: unknown): { calls: Array<{ action: string; toolName: string; params: unknown; binding: SpyBinding }>; restore(): void } {
-  const instance = manager as { executeAction: Handler };
-  const original = instance.executeAction.bind(manager);
-  const calls: Array<{ action: string; toolName: string; params: unknown; binding: SpyBinding }> = [];
-  instance.executeAction = async (action, toolName, params, binding) => {
-    calls.push({ action, toolName, params, binding });
-    return original(action, toolName, params, binding);
+/** Records every call that reaches the one managed-call entry point. */
+function spyHandler(manager: unknown): { calls: ManagedCall[]; restore(): void } {
+  const instance = manager as { runManagedCall: Handler };
+  const original = instance.runManagedCall.bind(manager);
+  const calls: ManagedCall[] = [];
+  instance.runManagedCall = async (managed) => {
+    calls.push(managed);
+    return original(managed);
   };
-  return { calls, restore: () => { instance.executeAction = original; } };
+  return { calls, restore: () => { instance.runManagedCall = original; } };
 }
 
 /** Admits `params` for one call id and runs it through the shared definition. */
@@ -100,20 +100,26 @@ test("Pi execute and the shared definition route through the same canonical hand
   try {
     const ctx = { marker: "pi-ctx" };
     const params = { executionId: "exec-missing", taskId: "task-missing" };
-    await fixture.piExecute("SubtasksInspect")("pi-inspect", params, undefined, undefined, ctx);
-    await sharedCall(fixture, "inspect", "owner-inspect", params);
-    await fixture.piExecute("SubtasksStart")("pi-start", { unsupported: true }, undefined, undefined, ctx);
-    await sharedCall(fixture, "start", "owner-start", { unsupported: true });
-    assert.deepEqual(spy.calls.map(({ action, toolName, params: p }) => [action, toolName, p]), [
-      ["inspect", "SubtasksInspect", params],
-      ["inspect", "SubtasksInspect", params],
-      ["start", "SubtasksStart", { unsupported: true }],
-      ["start", "SubtasksStart", { unsupported: true }],
+    const results = [
+      await fixture.piExecute("SubtasksInspect")("pi-inspect", params, undefined, undefined, ctx),
+      await sharedCall(fixture, "inspect", "owner-inspect", params),
+      await fixture.piExecute("SubtasksStart")("pi-start", { unsupported: true }, undefined, undefined, ctx),
+      await sharedCall(fixture, "start", "owner-start", { unsupported: true }),
+    ];
+    assert.deepEqual(spy.calls.map(({ action, params: p }) => [action, p]), [
+      ["inspect", params],
+      ["inspect", params],
+      ["start", { unsupported: true }],
+      ["start", { unsupported: true }],
     ]);
-    assert.equal(spy.calls[0]!.binding.toolCallId, "pi-inspect");
-    assert.equal(spy.calls[0]!.binding.host?.ctx, ctx, "Pi keeps its tool call context");
-    assert.equal(spy.calls[1]!.binding.toolCallId, "owner-inspect");
-    assert.equal(spy.calls[1]!.binding.host, undefined, "the shared binding carries no host context");
+    // The tool name is derived from the action, so the result is what shows it.
+    for (const [index, name] of ["SubtasksInspect failed:", "SubtasksInspect failed:", "Invalid SubtasksStart request:", "Invalid SubtasksStart request:"].entries()) {
+      assert.ok(results[index]!.content[0].text.startsWith(name), `${index}: ${name}`);
+    }
+    assert.equal(spy.calls[0]!.toolCallId, "pi-inspect");
+    assert.deepEqual(spy.calls[0]!.origin, { kind: "pi", ctx }, "Pi keeps its tool call context");
+    assert.equal(spy.calls[1]!.toolCallId, "owner-inspect");
+    assert.deepEqual(spy.calls[1]!.origin, { kind: "owner" }, "the shared call is owner-scoped and carries no host context");
   } finally {
     spy.restore();
     await fixture.dispose();
@@ -180,7 +186,7 @@ test("shared Start queues the admitted snapshot under its raw identity, and shar
       assertManagedEnvelope(refused, true, label);
       assert.match(refused.content[0].text, /failed closed: no owner admission for this call and tool; nothing was started or read/, label);
     }
-    assert.equal(spy.calls.length, handlerCalls, "unadmitted Inspect fails before executeAction");
+    assert.equal(spy.calls.length, handlerCalls, "unadmitted Inspect fails before the managed call");
 
     const viaShared = await sharedCall(fixture, "inspect", "owner-inspect-1", handle);
     const viaPi = await fixture.piExecute("SubtasksInspect")("pi-inspect-1", handle, undefined, undefined, {});

@@ -43,6 +43,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test from "node:test";
 import type { BackgroundExecutionController } from "../src/execution/background-controller";
+import type { ManagedCall } from "../src/execution/managed-operation";
 import { EXECUTION_TOOL_NAMES, SHARED_MANAGED_TOOL_ACTIONS, type ManagedToolAdmission, type SharedManagedToolAction } from "../src/execution/tool";
 import { EXECUTION_TOOL_ACTIONS, type ExecutionToolAction } from "../src/execution/tool-names";
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
@@ -64,19 +65,18 @@ const UNBOUND = EXECUTION_TOOL_ACTIONS.filter((action) => !(SHARED_MANAGED_TOOL_
 const nameOf = (action: ExecutionToolAction) => EXECUTION_TOOL_NAMES[action];
 const call = (toolCallId: string) => ({ toolCallId });
 
-type SpyBinding = { toolCallId: string; host?: { ctx: unknown } };
-type Handler = (action: string, toolName: string, params: unknown, binding: SpyBinding) => Promise<Record<string, unknown>>;
+type Handler = (call: ManagedCall) => Promise<Record<string, unknown>>;
 
-/** Records every call that reaches the private canonical handler. */
-function spyHandler(manager: unknown): { calls: Array<{ action: string; toolName: string; params: unknown }>; restore(): void } {
-  const instance = manager as { executeAction: Handler };
-  const original = instance.executeAction.bind(manager);
-  const calls: Array<{ action: string; toolName: string; params: unknown }> = [];
-  instance.executeAction = async (action, toolName, params, binding) => {
-    calls.push({ action, toolName, params });
-    return original(action, toolName, params, binding);
+/** Records every call that reaches the one managed-call entry point. */
+function spyHandler(manager: unknown): { calls: ManagedCall[]; restore(): void } {
+  const instance = manager as { runManagedCall: Handler };
+  const original = instance.runManagedCall.bind(manager);
+  const calls: ManagedCall[] = [];
+  instance.runManagedCall = async (managed) => {
+    calls.push(managed);
+    return original(managed);
   };
-  return { calls, restore: () => { instance.executeAction = original; } };
+  return { calls, restore: () => { instance.runManagedCall = original; } };
 }
 
 function controllerOf(fixture: ManagedToolFixture): BackgroundExecutionController {
@@ -575,15 +575,15 @@ test("a shared call whose owner scope closes while the handler runs returns only
     const params = { executionId, taskId, instructions: "steer across a restore" };
     // The real handler runs, but only after the manager has restored the next
     // owner, whose conflict gate carries secrets (no engine override).
-    const instance = owner.manager as unknown as { executeAction: Handler };
-    const original = instance.executeAction.bind(owner.manager);
+    const instance = owner.manager as unknown as { runManagedCall: Handler };
+    const original = instance.runManagedCall.bind(owner.manager);
     let restored = false;
-    instance.executeAction = async (action, toolName, handlerParams, binding) => {
+    instance.runManagedCall = async (managed) => {
       if (!restored) {
         restored = true;
         await restoreForeignGate(owner, root, "NEXT-OWNER-SECRET-682", "next-secret-path.txt");
       }
-      return original(action, toolName, handlerParams, binding);
+      return original(managed);
     };
     try {
       const stale = await sharedCall(owner, "steer", "steer-1", params);
@@ -600,7 +600,7 @@ test("a shared call whose owner scope closes while the handler runs returns only
       assertManagedEnvelope(viaPi, true, "Pi after restore");
       assert.match(viaPi.content[0].text, /NEXT-OWNER-SECRET-682/);
     } finally {
-      instance.executeAction = original;
+      instance.runManagedCall = original;
     }
     assert.equal(owner.manager.associations().conflictGates?.length, 1, "the next owner's gate is untouched");
   } finally {

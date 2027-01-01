@@ -55,6 +55,7 @@ import type { NativeMcpRegistration } from "../src/session-host/broker";
 import type { NativeMcpArtifactCleanup, NativeMcpLaunchOutcome } from "../src/session-host/native-mcp-launch-prep";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
 import type { NativeCliBackend } from "../src/session-host/session-backend";
+import type { ManagedCall } from "../src/execution/managed-operation";
 import {
   EFFECT_GUARD_ADD_REVOKED,
   EFFECT_GUARD_CONTINUE_REVOKED,
@@ -102,21 +103,15 @@ function fixtureConfig() {
   return config;
 }
 
-type Binding = {
-  toolCallId: string;
-  ownerScopedInputsOnly: boolean;
-  host?: unknown;
-  effectGuard?: { isCurrent(): boolean; signal?: AbortSignal };
-  admittedFingerprint?: () => unknown;
-  startSettings?: { config: ReturnType<typeof fixtureConfig>; authorizedTools: readonly string[] };
-  addSettings?: { config: ReturnType<typeof fixtureConfig>; authorizedTools: readonly string[] };
-};
-type Handler = (action: string, toolName: string, params: unknown, binding: Binding) => Promise<Record<string, unknown>>;
+type OwnerOrigin = Extract<ManagedCall["origin"], { kind: "owner" }>;
+/** One call that entered the manager, with its owner origin (absent for a Pi call) and its result. */
+type HandlerCall = ManagedCall & { owner?: OwnerOrigin; result?: Record<string, unknown> };
+type Handler = (call: ManagedCall) => Promise<Record<string, unknown>>;
 
 interface HostManager {
   manager: ExecutionToolManager;
   config: ReturnType<typeof fixtureConfig>;
-  handlerCalls: Array<{ action: string; params: unknown; binding: Binding; result?: Record<string, unknown> }>;
+  handlerCalls: HandlerCall[];
   /** Admissions bound through the real manager, in order. */
   admissions: ManagedToolAdmission[];
   hooks: { allow?: (name: string) => boolean; onPolicy?: () => void; beforeHandler?: () => void | Promise<void>; onCwd?: () => void };
@@ -165,16 +160,16 @@ async function hostManager(
     hostExposure: { actions },
     ...(hostActivityCensus === undefined ? {} : { hostActivityCensus }),
   });
-  const handlerCalls: HostManager["handlerCalls"] = [];
-  const instance = manager as unknown as { executeAction: Handler };
-  const original = instance.executeAction.bind(manager);
-  instance.executeAction = async (action, toolName, params, binding) => {
-    const entry: HostManager["handlerCalls"][number] = { action, params, binding };
+  const handlerCalls: HandlerCall[] = [];
+  const instance = manager as unknown as { runManagedCall: Handler };
+  const original = instance.runManagedCall.bind(manager);
+  instance.runManagedCall = async (managed) => {
+    const entry: HandlerCall = { ...managed, ...(managed.origin.kind === "owner" ? { owner: managed.origin } : {}) };
     handlerCalls.push(entry);
     // Await only an async hook, so a synchronous path (Watch) stays synchronous after admission.
     const gate = hooks.beforeHandler?.();
     if (gate !== undefined) await gate;
-    entry.result = await original(action, toolName, params, binding);
+    entry.result = await original(managed);
     return entry.result;
   };
   const admissions: ManagedToolAdmission[] = [];
@@ -375,28 +370,28 @@ test("Start through the lane runs the canonical handler with the raw snapshot id
 
     const started = host.handlerCalls.at(-1)!;
     assert.equal(started.action, "start");
-    assert.match(started.binding.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
-    assert.equal(started.binding.ownerScopedInputsOnly, true);
-    assert.equal(started.binding.host, undefined, "no synthetic Pi host context");
+    assert.match(started.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
+    assert.equal(started.origin.kind, "owner");
+    assert.equal("ctx" in started.origin, false, "no synthetic Pi host context");
     assert.deepEqual(started.params, args);
     assert.notEqual(started.params, args, "the handler runs the owner's snapshot, not the caller's object");
-    assert.equal(started.binding.admittedFingerprint?.(), fingerprint, "identity is the raw snapshot fingerprint");
-    assert.equal(started.binding.effectGuard?.isCurrent(), true);
+    assert.equal(started.startIdentity(), fingerprint, "identity is the raw snapshot fingerprint");
+    assert.equal(started.owner?.effectGuard?.isCurrent(), true);
     // The controller recorded that identity on the group it attached.
     const liveness = host.manager.startLiveness(fingerprint);
     assert.equal(liveness.state, "active");
     const executionId = (liveness as { identity: string }).identity;
     assert.match(String(viaLane.content[0]!.text), new RegExp(executionId));
     // One use: replaying the same id now admits nothing.
-    assert.equal(host.admissions.at(-1)!.resolveCall(started.binding.toolCallId, "SubtasksStart"), undefined);
+    assert.equal(host.admissions.at(-1)!.resolveCall(started.toolCallId, "SubtasksStart"), undefined);
 
     // The guard is the lane itself: revocation or abort turns it off for good.
     lane.revoke();
-    assert.equal(started.binding.effectGuard?.isCurrent(), false);
+    assert.equal(started.owner?.effectGuard?.isCurrent(), false);
     const aborted = laneContext();
     const abortedDelegate = createNativeManagedToolDelegate({ resolveScope: exactResolver(aborted, host, ["start"]).resolver });
     await abortedDelegate.callTool(aborted.context, { name: "SubtasksStart", arguments: startArgs("aborted later") });
-    const guard = host.handlerCalls.at(-1)!.binding.effectGuard!;
+    const guard = host.handlerCalls.at(-1)!.owner!.effectGuard!;
     assert.equal(guard.isCurrent(), true);
     aborted.abort();
     assert.equal(guard.isCurrent(), false);
@@ -561,13 +556,13 @@ test("every admitted native Start reads one fresh settings snapshot and the cano
     const starts = host.handlerCalls.filter((call) => call.action === "start");
     assert.equal(starts.length, 2);
     for (const [index, expected] of expectations.entries()) {
-      const binding = starts[index]!.binding;
+      const start = starts[index]!;
       // The canonical boundary's own validated copy of exactly that read.
-      assert.equal(binding.startSettings?.config.maxCorrectionCycles, expected.cycles);
-      assert.deepEqual(binding.startSettings?.authorizedTools, expected.ceiling);
-      assert.notEqual(binding.startSettings?.config, served[index]!.config, "copied by the boundary, not shared with the host");
+      assert.equal(start.owner?.settings?.config.maxCorrectionCycles, expected.cycles);
+      assert.deepEqual(start.owner?.settings?.authorizedTools, expected.ceiling);
+      assert.notEqual(start.owner?.settings?.config, served[index]!.config, "copied by the boundary, not shared with the host");
       const fingerprint = toolCallFingerprint("SubtasksStart", startArgs(expected.title))!;
-      assert.equal(binding.admittedFingerprint?.(), fingerprint);
+      assert.equal(start.startIdentity(), fingerprint);
       const executionId = (host.manager.startLiveness(fingerprint) as { identity: string }).identity;
       const group = controller.groups.get(executionId)!;
       assert.deepEqual(group.tasks[0]!.definition.executorToolCatalog?.allowedToolCatalog, expected.ceiling, "the task ceiling is the snapshot's");
@@ -583,7 +578,7 @@ test("every admitted native Start reads one fresh settings snapshot and the cano
     const executionId = (host.manager.startLiveness(toolCallFingerprint("SubtasksStart", startArgs("first snapshot"))!) as { identity: string }).identity;
     const watched = await delegate.callTool(lane.context, { name: "SubtasksWatch", arguments: { executionId, after: "1h" } });
     assert.equal(watched?.isError, false, JSON.stringify(watched?.content));
-    assert.equal(host.handlerCalls.at(-1)!.binding.startSettings, undefined, "Watch carries no Start settings");
+    assert.equal(host.handlerCalls.at(-1)!.owner?.settings, undefined, "Watch carries no Start settings");
     assert.equal(served.length, 2, "no refused Start and no other action read settings");
     assert.equal(host.groupCount(), 2);
   } finally {
@@ -820,10 +815,10 @@ test("Inspect through the lane is canonical, guarded by the lane, and confined t
     assert.match(String(inspected?.content[0]!.text), new RegExp(executionA));
     const call = hostA.handlerCalls.at(-1)!;
     assert.equal(call.action, "inspect");
-    assert.equal(call.binding.ownerScopedInputsOnly, true);
-    assert.equal(call.binding.effectGuard?.isCurrent(), true);
-    assert.equal(call.binding.admittedFingerprint?.(), undefined, "Inspect admits no Start identity");
-    assert.equal(call.binding.startSettings, undefined, "Inspect carries no Start settings");
+    assert.equal(call.origin.kind, "owner");
+    assert.equal(call.owner?.effectGuard?.isCurrent(), true);
+    assert.equal(call.startIdentity(), undefined, "Inspect admits no Start identity");
+    assert.equal(call.owner?.settings, undefined, "Inspect carries no Start settings");
 
     // The other conversation reaches only its own manager: A's execution is unknown there,
     // and the duplicate exclusion is per owner, so B may start the same request itself.
@@ -882,13 +877,13 @@ test("Watch maps to the canonical definition and handler with host-assigned one-
 
     const watched = host.handlerCalls.at(-1)!;
     assert.equal(watched.action, "watch");
-    assert.match(watched.binding.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
-    assert.equal(watched.binding.ownerScopedInputsOnly, true);
-    assert.equal(watched.binding.host, undefined, "no synthetic Pi host context");
+    assert.match(watched.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
+    assert.equal(watched.origin.kind, "owner");
+    assert.equal("ctx" in watched.origin, false, "no synthetic Pi host context");
     assert.deepEqual(watched.params, args);
     assert.notEqual(watched.params, args, "the handler runs the owner's snapshot, not the caller's object");
     // One use: replaying the same id now admits nothing.
-    assert.equal(host.admissions.at(-1)!.resolveCall(watched.binding.toolCallId, "SubtasksWatch"), undefined);
+    assert.equal(host.admissions.at(-1)!.resolveCall(watched.toolCallId, "SubtasksWatch"), undefined);
 
     // Canonical validation failures keep the canonical shape and text.
     const invalid = await delegate.callTool(lane.context, { name: "SubtasksWatch", arguments: { executionId, after: "1ms" } });
@@ -1324,12 +1319,11 @@ test("native Add tops off an owned group with one fresh settings read per call; 
     assert.equal(served.length, 2, "one fresh read for the admitted Add");
     const addCall = host.handlerCalls.at(-1)!;
     assert.equal(addCall.action, "add");
-    assert.equal(addCall.binding.ownerScopedInputsOnly, true);
-    assert.equal(addCall.binding.effectGuard?.isCurrent(), true, "the lane is Add's effect guard");
-    assert.equal(addCall.binding.startSettings, undefined, "Add carries no Start settings");
-    assert.equal(addCall.binding.admittedFingerprint?.(), undefined, "Add admits no Start identity");
-    assert.deepEqual(addCall.binding.addSettings?.authorizedTools, ["read", "grep", "edit"]);
-    assert.notEqual(addCall.binding.addSettings?.config, firstAdd.config, "copied by the boundary, not shared with the host");
+    assert.equal(addCall.origin.kind, "owner");
+    assert.equal(addCall.owner?.effectGuard?.isCurrent(), true, "the lane is Add's effect guard");
+    assert.equal(addCall.startIdentity(), undefined, "Add admits no Start identity");
+    assert.deepEqual(addCall.owner?.settings?.authorizedTools, ["read", "grep", "edit"]);
+    assert.notEqual(addCall.owner?.settings?.config, firstAdd.config, "copied by the boundary, not shared with the host");
     const [newId] = addedIdsOf(host) ?? [];
     assert.ok(newId, "the canonical result names the new task");
     assert.notEqual(newId, original.taskId);
@@ -1732,9 +1726,9 @@ test("Steer through the lane commits synchronously after admission, reaches only
     assert.deepEqual(Object.keys(steered!).sort(), ["content", "isError"]);
     const call = hostA.handlerCalls.at(-1)!;
     assert.equal(call.action, "steer");
-    assert.equal(call.binding.ownerScopedInputsOnly, true);
-    assert.equal(call.binding.effectGuard?.isCurrent(), true, "Steer carries the lane guard");
-    assert.match(call.binding.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
+    assert.equal(call.origin.kind, "owner");
+    assert.equal(call.owner?.effectGuard?.isCurrent(), true, "Steer carries the lane guard");
+    assert.match(call.toolCallId, /^native-mcp-call-[0-9a-f-]{36}$/);
     assert.deepEqual(atFirstSave[0], ["queued"], "recorded before the first await");
     assert.deepEqual(commandsOf(task, "steer"), ["queued"]);
 
@@ -1743,7 +1737,7 @@ test("Steer through the lane commits synchronously after admission, reaches only
     const many = await delegate.callTool(laneA.context, { name: "SubtasksSteer", arguments: { ...group, taskIds: [task.taskId], instructionId: "lane-many" } });
     assert.equal(many?.isError, false, JSON.stringify(many?.content));
     assert.match(JSON.stringify(many?.content), /selected tasks — 1 queued/);
-    assert.equal(hostA.handlerCalls.at(-1)!.binding.effectGuard?.isCurrent(), true);
+    assert.equal(hostA.handlerCalls.at(-1)!.owner?.effectGuard?.isCurrent(), true);
     assert.deepEqual(commandsOf(task, "steer"), ["queued", "queued"]);
     task.commands.pop();
 
@@ -1834,8 +1828,8 @@ test("Continue through the lane is guarded by the lane, confined to its owner, r
     assert.equal(continued?.isError, false, JSON.stringify(continued?.content));
     assert.deepEqual(Object.keys(continued!).sort(), ["content", "isError"]);
     const admitted = hostA.handlerCalls.at(-1)!;
-    assert.equal(admitted.binding.ownerScopedInputsOnly, true);
-    assert.equal(admitted.binding.effectGuard?.isCurrent(), true);
+    assert.equal(admitted.origin.kind, "owner");
+    assert.equal(admitted.owner?.effectGuard?.isCurrent(), true);
     assert.equal(tasks[0]!.state, "queued");
     assert.deepEqual(commandsOf(tasks[0]!, "continue"), ["queued"]);
 
@@ -1906,9 +1900,9 @@ test("Interrupt, ForceMerge, and MarkClean through the lane carry the lane as th
     assert.deepEqual(Object.keys(interrupted!).sort(), ["content", "isError"]);
     const admitted = hostA.handlerCalls.at(-1)!;
     assert.equal(admitted.action, "interrupt");
-    assert.equal(admitted.binding.ownerScopedInputsOnly, true);
-    assert.equal(admitted.binding.effectGuard?.isCurrent(), true);
-    assert.equal(admitted.binding.effectGuard?.signal, laneA.context.signal, "the canonical guard carries the exact request signal");
+    assert.equal(admitted.origin.kind, "owner");
+    assert.equal(admitted.owner?.effectGuard?.isCurrent(), true);
+    assert.equal(admitted.owner?.effectGuard?.signal, laneA.context.signal, "the canonical guard carries the exact request signal");
     assert.equal(tasks[0]!.state, "interrupted");
     assert.deepEqual(commandsOf(tasks[0]!, "interrupt"), ["acknowledged"]);
 
@@ -1940,8 +1934,8 @@ test("Interrupt, ForceMerge, and MarkClean through the lane carry the lane as th
     during = undefined;
     const refusedMerge = hostA.handlerCalls.at(-1)!;
     assert.equal(refusedMerge.action, "force_merge");
-    assert.equal(typeof refusedMerge.binding.effectGuard?.isCurrent, "function");
-    assert.equal(refusedMerge.binding.effectGuard?.signal, racing.context.signal, "ForceMerge's guard carries the exact request signal");
+    assert.equal(typeof refusedMerge.owner?.effectGuard?.isCurrent, "function");
+    assert.equal(refusedMerge.owner?.effectGuard?.signal, racing.context.signal, "ForceMerge's guard carries the exact request signal");
     assert.ok(JSON.stringify(refusedMerge.result?.content).includes(EFFECT_GUARD_FORCE_MERGE_REVOKED));
     assert.deepEqual(backfills, [true]);
     assert.equal(tasks[0]!.bundle, undefined, "no backfill update");
@@ -1978,7 +1972,7 @@ test("Interrupt, ForceMerge, and MarkClean through the lane carry the lane as th
     const cleaned = await delegate.callTool(laneA.context, { name: "SubtasksMarkClean", arguments: {} });
     assert.equal(cleaned?.isError, false, JSON.stringify(cleaned?.content));
     assert.match(String(cleaned?.content[0]!.text), /^Conflict gate cleared for 1 path\(s\)/);
-    assert.equal(hostA.handlerCalls.at(-1)!.binding.effectGuard?.isCurrent(), true);
+    assert.equal(hostA.handlerCalls.at(-1)!.owner?.effectGuard?.isCurrent(), true);
     assert.deepEqual(ownGates(hostA), []);
   } finally {
     await hostA.dispose();
@@ -2088,7 +2082,7 @@ test("Interrupt, ForceMerge, and MarkClean through the lane return Pi's canonica
       const viaPi = await pi.piExecute(name)(`pi-call-${index}`, argsFor(piExecution, piTask), undefined, undefined, {});
       assert.equal(viaLane?.isError, viaPi.isError === true, name);
       assert.equal(canonical(viaLane?.content), canonical(viaPi.content.map((item: { type: string; text: string }) => ({ type: item.type, text: item.text }))), name);
-      assert.equal(typeof host.handlerCalls.at(-1)!.binding.effectGuard?.isCurrent, "function", `${name}: the lane call carries the guard`);
+      assert.equal(typeof host.handlerCalls.at(-1)!.owner?.effectGuard?.isCurrent, "function", `${name}: the lane call carries the guard`);
     }
     // Pi reaches the same controller methods with no guard at all.
     assert.deepEqual(piArgs.map(([method]) => method), ["interrupt", "forceMerge", "markClean"]);

@@ -38,6 +38,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { ManagedCall } from "../src/execution/managed-operation";
 import { toolCallFingerprint } from "../src/tool-call-fingerprint";
 import { plantDirectoryLink } from "./helpers/directory-link";
 import { canCreateTestSymlink } from "./helpers/test-symlink-capability";
@@ -61,18 +62,17 @@ const OWNER_SCRIPT = join(__dirname, "managed-tool-mcp-smoke-owner.js");
 const task = (title: string) => ({ title, instructions: `bounded instructions for ${title}`, acceptanceCriteria: [`${title} done`] });
 const researchStart = (title: string) => ({ kind: "research", tasks: [task(title)] });
 
-type SpyBinding = { toolCallId: string; host?: unknown };
-type Handler = (action: string, toolName: string, params: unknown, binding: SpyBinding) => Promise<Record<string, unknown>>;
+type Handler = (call: ManagedCall) => Promise<Record<string, unknown>>;
 
 function spyHandler(manager: unknown) {
-  const instance = manager as { executeAction: Handler };
-  const original = instance.executeAction.bind(manager);
-  const calls: Array<{ action: string; toolName: string; params: unknown; binding: SpyBinding }> = [];
-  instance.executeAction = async (action, toolName, params, binding) => {
-    calls.push({ action, toolName, params, binding });
-    return original(action, toolName, params, binding);
+  const instance = manager as { runManagedCall: Handler };
+  const original = instance.runManagedCall.bind(manager);
+  const calls: ManagedCall[] = [];
+  instance.runManagedCall = async (managed) => {
+    calls.push(managed);
+    return original(managed);
   };
-  return { calls, restore: () => { instance.executeAction = original; } };
+  return { calls, restore: () => { instance.runManagedCall = original; } };
 }
 
 async function smokeScratch(): Promise<string> {
@@ -147,15 +147,13 @@ test("Claude- and Codex-identified MCP sessions reach the same canonical handler
         assert.ok(executionId && taskId, "Start returns handles immediately");
         const inspect = await callTool(owner, "SubtasksInspect", { executionId, taskId });
         const invalid = await callTool(owner, "SubtasksInspect", { executionId });
-        assert.deepEqual(spy.calls.map(({ action, toolName }) => [action, toolName]), [
-          ["start", "SubtasksStart"],
-          ["inspect", "SubtasksInspect"],
-          ["inspect", "SubtasksInspect"],
-        ]);
+        assert.deepEqual(spy.calls.map(({ action }) => action), ["start", "inspect", "inspect"]);
+        assert.match(inspect.content[0].text as string, /^SubtasksInspect: /);
+        assert.match(invalid.content[0].text as string, /^Invalid SubtasksInspect request: /);
         assert.deepEqual(spy.calls[0]!.params, researchStart("parity"), "the owner's snapshot of the submitted arguments runs");
         for (const call of spy.calls) {
-          assert.ok(call.binding.toolCallId.startsWith(`${owner.ownerId}:call-`), "call ids come from the owner");
-          assert.equal(call.binding.host, undefined, "the shared binding carries no host context");
+          assert.ok(call.toolCallId.startsWith(`${owner.ownerId}:call-`), "call ids come from the owner");
+          assert.deepEqual(call.origin, { kind: "owner" }, "the shared call is owner-scoped and carries no host context");
         }
         assert.equal(start.isError, false);
         assert.match(startText, /^SubtasksStart accepted: research group exec-/);
@@ -250,13 +248,13 @@ test("unexposed tools and other MCP methods fail closed; caller metadata cannot 
       // `_meta` and extra fields are never read as the call id or the owner.
       await callTool(owner, "SubtasksStart", researchStart("meta"), { _meta: { toolCallId: "attacker-call", ownerId: "attacker" }, toolCallId: "attacker-call" });
       assert.equal(spy.calls.length, 1);
-      assert.ok(spy.calls[0]!.binding.toolCallId.startsWith(`${owner.ownerId}:call-`));
-      assert.notEqual(spy.calls[0]!.binding.toolCallId, "attacker-call");
+      assert.ok(spy.calls[0]!.toolCallId.startsWith(`${owner.ownerId}:call-`));
+      assert.notEqual(spy.calls[0]!.toolCallId, "attacker-call");
 
       // Each admission is consumed by its invocation: replaying the id is refused.
       const definition = (owner as unknown as { definitions: Map<string, { invoke(call: { toolCallId: string }): Promise<Record<string, any>> }> })
         .definitions.get("SubtasksStart")!;
-      const replay = await definition.invoke({ toolCallId: spy.calls[0]!.binding.toolCallId });
+      const replay = await definition.invoke({ toolCallId: spy.calls[0]!.toolCallId });
       assert.equal(replay.isError, true);
       assert.match(replay.content[0].text, /no owner admission for this call and tool/);
       assert.equal(groupCount(owner), 1, "the replay created nothing");

@@ -40,7 +40,7 @@
  * afterward.
  */
 
-import { execFile } from "node:child_process";
+import { execFile, type PromiseWithChild } from "node:child_process";
 import { mkdtemp, realpath as fsRealpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -121,6 +121,25 @@ export type SalvageSourceSelection =
 /** Without this, Git reads a file name such as `:!todo` as a pattern. */
 const LITERAL_PATHS = { GIT_LITERAL_PATHSPECS: "1" };
 
+/** Empty stdout can be valid; undefined means the output may be incomplete. */
+async function completeGitOutput(
+  running: PromiseWithChild<{ stdout: string }>,
+  settle: typeof settleWritingChild,
+): Promise<string | undefined> {
+  // At the time limit Node drops unread output, then kills. A child that had already exited still
+  // succeeds, with `child.killed` false, so remember the attempt.
+  const { child } = running;
+  const kill = child.kill;
+  let killAttempted = false;
+  child.kill = (signal) => { killAttempted = true; return kill.call(child, signal); };
+  try {
+    const { stdout } = await settle(running);
+    return killAttempted ? undefined : stdout;
+  } finally {
+    child.kill = kill;
+  }
+}
+
 async function gitOut(repoPath: string, args: readonly string[], env?: Record<string, string>): Promise<string> {
   try {
     const running = execFileAsync(
@@ -128,19 +147,9 @@ async function gitOut(repoPath: string, args: readonly string[], env?: Record<st
       ["-C", repoPath, ...args],
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SALVAGE_GIT_TIMEOUT_MS, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", ...env } },
     );
-    // At the time limit Node drops unread output, then kills. A child that had already exited still
-    // succeeds, with `child.killed` false, so remember the attempt: its output may be incomplete.
-    const { child } = running;
-    const kill = child.kill;
-    let killAttempted = false;
-    child.kill = (signal) => { killAttempted = true; return kill.call(child, signal); };
-    try {
-      // Some callers write: a private index, or objects such as those of `add` and `write-tree`.
-      const { stdout } = await settleWritingChild(running);
-      if (!killAttempted) return stdout;
-    } finally {
-      child.kill = kill;
-    }
+    // Some callers write: a private index, or objects such as those of `add` and `write-tree`.
+    const stdout = await completeGitOutput(running, settleWritingChild);
+    if (stdout !== undefined) return stdout;
   } catch (error) {
     if (isCleanupUnconfirmed(error)) throw error;
     const { stderr: output, killed, code } = error as { stderr?: string; killed?: boolean; code?: unknown };
@@ -220,15 +229,14 @@ async function preexistingInSource(sourceRoot: string, shas: readonly string[]):
   // Git that stops before it read every line reports why through its exit.
   running.child.stdin?.on("error", () => undefined);
   running.child.stdin?.end(`${shas.join("\n")}\n`);
-  let stdout: string;
+  let stdout: string | undefined;
   try {
-    ({ stdout } = await settleReadOnlyChild(running));
+    stdout = await completeGitOutput(running, settleReadOnlyChild);
   } catch (error) {
     if (isCleanupUnconfirmed(error)) throw error;
-    // The target repository is unavailable or unreadable: pre-existence cannot
-    // be proven, so nothing committed may be attributed (conservative).
-    return new Set(["__unavailable__"]);
   }
+  // A failed or interrupted check cannot establish which commits predate the worker.
+  if (stdout === undefined) return new Set(["__unavailable__"]);
   const existing = new Set<string>();
   for (const line of stdout.split("\n")) {
     if (!line.trim()) continue;

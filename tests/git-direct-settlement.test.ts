@@ -340,9 +340,12 @@ test("#1685 a salvage whose read of a file's entry exits just before its time li
   assert.deepEqual(await readdir(scratch), []);
 });
 
-test("#1363 a salvage that cannot check commits against the source in time attributes none of them", async (t) => {
+for (const [name, exited] of [
+  ["#1363 a salvage that cannot check commits against the source in time attributes none of them", false],
+  ["#1685 a source check that exits just before timeout cannot attribute pre-existing commits to the worker", true],
+] as const) test(name, async (t) => {
   const { capture, worktreeRoot } = await worktree(t, true);
-  const reached = limitGit(t, / cat-file --batch-check/, 600_000);
+  const reached = limitGit(t, / cat-file --batch-check/, 600_000, exited);
   const candidate = await salvageWorktreeCandidate(capture, "task-0", "title", worktreeRoot);
   assert.ok(reached());
   assert.deepEqual(candidate.attributedPaths, ["file.txt"], "only the edit in the worktree is proven");

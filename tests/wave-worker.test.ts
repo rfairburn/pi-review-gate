@@ -527,6 +527,8 @@ test("wave-worker checkpoints partial edits and automatically recovers a failed 
       "const fs=require('node:fs');",
       "const path=require('node:path');",
       `const counter=${JSON.stringify(counter)};`,
+      // Wait for the prompt before counting the attempt or simulating a failure.
+      "process.stdin.resume();process.stdin.once('end',()=>{",
       "const count=fs.existsSync(counter)?Number(fs.readFileSync(counter,'utf8')):0;",
       "fs.writeFileSync(counter,String(count+1));",
       "console.log(JSON.stringify({type:'session',sessionId:'retry-session'}));",
@@ -537,6 +539,7 @@ test("wave-worker checkpoints partial edits and automatically recovers a failed 
       "}",
       "fs.writeFileSync(path.join(process.cwd(),'finished.txt'),'done\\n');",
       "console.log(JSON.stringify({type:'assistant',text:'Recovered and completed.'}));",
+      "});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
     const config = normalizeConfig({

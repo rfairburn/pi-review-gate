@@ -1141,10 +1141,13 @@ test("lifecycle: zero-event XML-shaped correction text is never executed and its
       "const fs = require('node:fs');",
       "const turn = process.env.PI_REVIEW_EXECUTOR_TURN || '1';",
       "const operation = process.env.PI_REVIEW_EXECUTOR_OPERATION || 'start';",
+      // An early exit can turn prompt delivery into EPIPE and add a recovery turn.
+      "process.stdin.resume();process.stdin.once('end',()=>{",
       `fs.appendFileSync(${JSON.stringify(turnLog)}, turn + ':' + operation + String.fromCharCode(10));`,
       "if (turn === '1') fs.writeFileSync('implementation.txt', 'implemented' + String.fromCharCode(10));",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID || 'xml-session' }));",
       `console.log(JSON.stringify({ type: 'assistant', text: turn === '1' ? 'Initial implementation complete.' : ${JSON.stringify(xmlText)} }));`,
+      "});",
     ].join("\n"), "utf8");
     await chmod(command, 0o755);
 

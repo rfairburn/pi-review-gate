@@ -13,13 +13,31 @@ import {
   workerResourceSupportsResearch,
 } from "../config";
 import { expandHomePath } from "../apply-patch/paths";
-import { createWorkspaceSnapshot, type WorkspaceSnapshot } from "../capture";
-import { activeExchangeBaseline, type ReviewBaseline, type ReviewGateState } from "../state";
-import { type ReviewCheckpointDescriptor } from "../review-checkpoint";
+import type { ReviewGateState } from "../state";
 import { rememberReviewCheckpointFailure } from "../review-checkpoint-failure";
 import { configDigest, type ExecutionAssociationsSnapshot } from "../session-state";
-import { materializeLandingConflicts } from "./conflict-materialization";
-import { ConflictGateStore, cloneConflictGate, type ConflictGate as BackgroundConflictGate, type ConflictGateEntry } from "./conflict-gate-store";
+import { ConflictGateStore, cloneConflictGate, conflictGatePrompt, type ConflictGate as BackgroundConflictGate } from "./conflict-gate-store";
+import {
+  EFFECT_GUARD_ADD_REVOKED,
+  EFFECT_GUARD_CONTINUE_REVOKED,
+  EFFECT_GUARD_FORCE_MERGE_REVOKED,
+  EFFECT_GUARD_INSPECT_REVOKED,
+  EFFECT_GUARD_INTERRUPT_MERGE_REVOKED,
+  EFFECT_GUARD_INTERRUPT_REVOKED,
+  EFFECT_GUARD_START_REVOKED,
+  EFFECT_GUARD_STEER_REVOKED,
+  effectGuardCurrent,
+  requireEffectGuard,
+  type ControllerEffectGuard,
+} from "./effect-guard";
+import {
+  OWNER_TRANSITION_FORCE_MERGE_REFUSAL,
+  RecoveryCommands,
+  durabilityFailure,
+  type BackgroundForceMergeInput,
+  type BackgroundMarkCleanResult,
+  type GateChanges,
+} from "./recovery-commands";
 import {
   isExecutionPathPositivelyAbsent,
   isRestoredTaskReferenceReleased,
@@ -56,7 +74,7 @@ import {
 import { applyExecutorIdentity } from "./task-lifecycle-helpers";
 import { captureWorkerReviewEvidencePolicy } from "./review-evidence-policy";
 import { inPlaceWorkerCanResume } from "./inplace/coordinator";
-import { inspectOperation, inspectOperationForGit, readOperationTask, readVerifiedAcceptedResult, resolveLandingBase, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
+import { inspectOperationForGit, readOperationTask, readVerifiedAcceptedResult, restoreRecoveryRoute, verifyContinuationEvidence, verifyInPlaceContinuation, verifyRecoveryCheckpoint, type RestoreRecoveryRoute } from "./operation-actions";
 import type { OperationRecord, ReattachmentBundle } from "./operation-record";
 import { createReattachmentBundle, operationOwnershipStatus, operationRecordPath, readOperationRecord } from "./operation-record";
 import {
@@ -67,7 +85,6 @@ import {
   type RetiredExecutionCensusInventory,
 } from "./retired-activity-census";
 import { readTaskEvidence, type SubtaskEvidenceRead, type SubtaskEvidenceSelector } from "./subtask-evidence";
-import { sourceMutationCoordinator } from "./source-mutation-lease";
 import {
   RETIRED_ACTIVITY_CENSUS_DISCARDED,
   isOwnedActivityActive,
@@ -98,18 +115,7 @@ import {
   type BackgroundTaskState,
   type BackgroundTaskTimingSummary,
 } from "./task-state";
-import {
-  captureSalvageSource,
-  describeSalvageSource,
-  identifyWorkBeyondCheckpoint,
-  landedReviewStatusOf,
-  recordSalvageProvenanceIncident,
-  resolveUnverifiedForceMergeBundle,
-  salvageProvenanceFor,
-  sameWorkspaceGate,
-  type ForceMergeLandingSource,
-  type LandedReviewStatus,
-} from "./force-merge-salvage";
+import { resolveUnverifiedForceMergeBundle, sameWorkspaceGate } from "./force-merge-salvage";
 import { deriveGroupConfig, resolveGroupRoute } from "./scheduled-group-config";
 import { ParentCheckpointLedger, type ParentReviewHost, type ParentCheckpointSaveResult } from "./parent-checkpoint-ledger";
 import { WakeDelivery, type ManagedNativeEventSink } from "./wake-delivery";
@@ -140,20 +146,15 @@ import {
   captureRejectionSummary,
   completionGroupAggregateLines,
   finalRuntime,
-  finalRuntimeLines,
-  isToolResultConfirmedCompletionWake,
   restorePauseNotice,
   type SubtaskWakeActor,
   type SubtaskWakeKind,
 } from "./subtask-notifications";
 import { notifyDispatchCards } from "./dispatch-cards";
 import type { ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
-import { GitCheckpointError, isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
+import { isCleanupUnconfirmed, killedChildrenClosed } from "../checkpoint/errors";
 import { isWaveChildCloseUnconfirmedError, readWaveCaptureRecord, waveCaptureEntryRejectionOf } from "./wave-repository";
 import { MAX_CLEANUP_REFUSALS } from "./native-session-refs";
-import { executeWaveLanding, planWaveLanding } from "./wave-landing";
-import { waveLineageOf } from "./wave-commits";
-import { pinCommit } from "./wave-worktrees";
 import type { StartLiveness } from "../tool-call-fingerprint";
 
 /**
@@ -219,34 +220,30 @@ export {
 // #154: conflict-gate storage/validation moved to ./conflict-gate-store; the
 // original public surface of this module is preserved via the re-export below.
 export type { ConflictGate as BackgroundConflictGate } from "./conflict-gate-store";
+// The per-call lifecycle guard and its fixed refusals (./effect-guard), and the
+// recovery commands' inputs and results (./recovery-commands), keep their
+// original public surface here.
+export {
+  EFFECT_GUARD_ADD_REVOKED,
+  EFFECT_GUARD_CONTINUE_REVOKED,
+  EFFECT_GUARD_FORCE_MERGE_REVOKED,
+  EFFECT_GUARD_INSPECT_REVOKED,
+  EFFECT_GUARD_INTERRUPT_MERGE_REVOKED,
+  EFFECT_GUARD_INTERRUPT_REVOKED,
+  EFFECT_GUARD_MARK_CLEAN_REVOKED,
+  EFFECT_GUARD_START_REVOKED,
+  EFFECT_GUARD_STEER_REVOKED,
+  type ControllerEffectGuard,
+} from "./effect-guard";
+export type { BackgroundForceMergeInput, BackgroundMarkCleanAggregate, BackgroundMarkCleanResult } from "./recovery-commands";
 
 /** Durable forced-salvage provenance and landing-source identity live in
  *  ./force-merge-salvage; pure scheduled route/config derivations live in
  *  ./scheduled-group-config. The controller keeps consuming them at their
  *  existing call points. */
 const RECENT_ACTIVITY_LIMIT = 10;
-/**
- * #682: fixed force-merge refusal when only another owner's conflict gate
- * blocks the source workspace. It deliberately carries no foreign task id,
- * path, or reason.
- */
-const FOREIGN_CONFLICT_GATE_REFUSAL = "Force-merge refused: the source workspace is blocked by an active conflict gate held outside this session; nothing was merged. Retry after that gate is cleared.";
-/** #682 owner-transition (detach or restore) refusals: fixed text that names no other owner's state. */
-const OWNER_TRANSITION_FORCE_MERGE_REFUSAL = "Force-merge refused: the owning session is changing (detach or restore in progress); nothing was merged.";
+/** #682: fixed refusal of a guarded interrupt during an owner transition (detach or restore); it names no other owner's state. */
 const OWNER_TRANSITION_INTERRUPT_REFUSAL = "Interrupt refused: the owning session is changing (detach or restore in progress); no interrupt was recorded or delivered.";
-const OWNER_TRANSITION_FORCE_MERGE_CANCELLED = "Force-merge cancelled: the owning session changed while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.";
-const OWNER_TRANSITION_MARK_CLEAN_REFUSAL = "Mark-clean refused: the owning session changed (detach or restore) before validated conflict resolution could be committed; no conflict gate or task was changed. Inspect the current gates and retry.";
-const FORCE_MERGE_SETTLING_MARK_CLEAN_REFUSAL = "Mark-clean refused: a force-merge is still recording its conflict outcome; no conflict gate or task was changed. Await its outcome and retry.";
-const SHUTDOWN_MARK_CLEAN_REFUSAL = "Mark-clean refused: application shutdown is in progress; no conflict gate or task was changed.";
-
-export interface BackgroundForceMergeInput {
-  executionId?: string;
-  taskId?: string;
-  mergeAnyhow: boolean;
-  instructionId: string;
-  /** #117: the invoking actor decides completion-wake delivery (see isToolResultConfirmedCompletionWake). */
-  actor: SubtaskWakeActor;
-}
 
 /** #745: the actual merge target and its scoped conflict prompt, if still attached. */
 export type ForceMergeFailureContext =
@@ -258,30 +255,6 @@ export type ForceMergeFailureContext =
     readonly conflictPrompt?: string;
   }
   | { readonly resolved: false; readonly reason: string };
-
-/** Per-landed-task aggregate folded into a mark-clean result (#117). */
-export interface BackgroundMarkCleanAggregate {
-  executionId: string;
-  taskId: string;
-  /** Group aggregate lines built by the shared completion formatter. */
-  aggregate: string;
-  /** #228: the landed task's final runtime; absent when none was recorded. */
-  runtime?: string;
-}
-
-export interface BackgroundMarkCleanResult {
-  /** Call-local evidence only; never a claim about the restored snapshot. */
-  durabilityWarning?: string;
-  cleared: boolean;
-  paths: string[];
-  /**
-   * #117: group aggregates folded into this result for landed tasks whose
-   * completion wakes were suppressed because the model's direct tool result
-   * already confirms them. Absent when no aggregate is folded in (user-actor
-   * invocations keep their per-task completion wakes).
-   */
-  completionAggregates?: BackgroundMarkCleanAggregate[];
-}
 
 export interface BackgroundSchedulingSnapshot extends WorkerCapacitySnapshot {
   dispatchPending: number;
@@ -310,43 +283,6 @@ interface RestoreOwner {
   readonly restore: symbol;
   /** The detach epoch this restore attaches under; unset until its initial detach began. */
   epoch?: number;
-}
-
-/**
- * #682: the exact conflict gates one crossed owner operation installed or
- * cleared. A restore reconciles its incoming snapshot with the records of
- * operations still in flight when it began (see restoreAdmitted).
- */
-interface OwnerGateChanges {
-  created: BackgroundConflictGate[];
-  cleared: BackgroundConflictGate[];
-}
-
-/** A force-merge request that is not a runtime task but must stay cancellable. */
-interface PendingForceMerge {
-  abort: AbortController;
-  /** Resolves once the force-merge settles and its durable outcome is saved. */
-  done: Promise<void>;
-  /** True once the source mutation lease has been acquired. */
-  acquired: boolean;
-  /**
-   * Owner epoch (detachEpoch) the request was admitted under. Crossing into
-   * the source workspace requires this epoch to still be current; once
-   * crossed, an owner transition drains the merge under this owner instead.
-   */
-  epoch: number;
-  /** Owner attachment the request was admitted against. */
-  group: BackgroundExecutionGroup;
-  task: BackgroundTaskRecord;
-  /** The durable force_merge command, once recorded (before any lease wait). */
-  command?: BackgroundCommandRecord;
-  /**
-   * Set when an owner transition finalized this request's cancellation on its
-   * original attachment; the request itself then records nothing further.
-   */
-  cancellationRecorded?: boolean;
-  /** Gates this request installed (see OwnerGateChanges). */
-  gateChanges: OwnerGateChanges;
 }
 
 /**
@@ -732,64 +668,6 @@ export interface ScheduledStartOptions {
 }
 
 /**
- * #682: an optional trusted, per-call lifecycle guard that a host admission
- * (never request data) hands to a specific controller operation. The
- * controller evaluates it synchronously at that operation's existing effect
- * boundaries, immediately before each new effect that follows an await, so a
- * caller revoked across an await never enters it. It does NOT cancel or roll
- * back an effect that was already admitted: once a Start group is attached,
- * an Inspect backfill has updated its task, an Interrupt has recorded and
- * delivered its abort, a ForceMerge has entered the source workspace, or a
- * MarkClean has begun committing, that work settles as Pi would leave it.
- *
- * `isCurrent` must be synchronous and side-effect free, and monotonic (once
- * revoked, never current again). Anything other than a returned `true`
- * (false, a throw, a non-boolean) counts as revoked.
- */
-export interface ControllerEffectGuard {
-  readonly isCurrent: () => boolean;
-  /**
-   * Optional cancellation notification for the same caller. An aborted signal
-   * counts as revoked at every check, and it additionally ends a cancellable
-   * wait before an effect is admitted (ForceMerge's source-lease wait). It is
-   * never consulted after an effect was admitted; `isCurrent` stays the
-   * authority, since loss of authority is not limited to cancellation.
-   */
-  readonly signal?: AbortSignal;
-}
-
-/** #682: fixed refusal when a guarded SubtasksStart caller was revoked before its group was attached. */
-export const EFFECT_GUARD_START_REVOKED =
-  "The calling session is no longer current; no execution group or tasks were created.";
-/** #682: fixed refusal when a guarded SubtasksAdd caller was revoked before its tasks were attached. */
-export const EFFECT_GUARD_ADD_REVOKED =
-  "The calling session is no longer current; no tasks were added to the execution group.";
-/** #682: fixed refusal when a guarded SubtasksInspect caller was revoked before a checkpoint backfill update. */
-export const EFFECT_GUARD_INSPECT_REVOKED =
-  "The calling session is no longer current; inspection stopped before any further checkpoint backfill was recorded.";
-/** #682: fixed refusal when a guarded SubtasksContinue caller was revoked before its continuation was admitted. */
-export const EFFECT_GUARD_CONTINUE_REVOKED =
-  "The calling session is no longer current; the continuation was not admitted and the task was not queued.";
-/** #682: fixed refusal when a guarded SubtasksSteer caller was revoked before its steering was recorded. */
-export const EFFECT_GUARD_STEER_REVOKED =
-  "The calling session is no longer current; no steering was recorded or sent.";
-/** #682: fixed refusal when a guarded SubtasksInterrupt caller was revoked before its command was recorded. */
-export const EFFECT_GUARD_INTERRUPT_REVOKED =
-  "The calling session is no longer current; no interrupt was recorded or delivered.";
-/**
- * #682: fixed refusal when a guarded interrupt_with_merge caller was revoked
- * after its interrupt settled and before the separate merge was requested.
- */
-export const EFFECT_GUARD_INTERRUPT_MERGE_REVOKED =
-  "The calling session is no longer current; the interrupt settled, but the separate merge was not requested and nothing was merged.";
-/** #682: fixed refusal when a guarded SubtasksForceMerge caller was revoked before the merge entered the source workspace. */
-export const EFFECT_GUARD_FORCE_MERGE_REVOKED =
-  "The calling session is no longer current; the force-merge stopped before entering the source workspace, so no checkpoint landed and the main workspace is unchanged.";
-/** #682: fixed refusal when a guarded SubtasksMarkClean caller was revoked before its validated clearance was committed. */
-export const EFFECT_GUARD_MARK_CLEAN_REVOKED =
-  "The calling session is no longer current; no conflict gate or task was changed.";
-
-/**
  * #1371: how long a multi-task steer waits for transports before it reports
  * what each task's steer reached. Well inside the shortest tool-call limit of
  * any harness (Codex's 60 s relay limit), so the report always arrives.
@@ -801,19 +679,6 @@ function steerSkipReason(task: BackgroundTaskRecord): string {
   if (isActiveTaskState(task.state)) return `${task.state}: no executor startup or live turn can accept steering`;
   if (task.state === "conflicted") return "stopped (conflicted): resolve its conflicts in the main workspace, then call SubtasksMarkClean";
   return `stopped (${task.state}): use SubtasksContinue if it should resume`;
-}
-
-function effectGuardCurrent(guard: ControllerEffectGuard | undefined): boolean {
-  if (guard === undefined) return true;
-  try {
-    return guard.signal?.aborted !== true && guard.isCurrent() === true;
-  } catch {
-    return false;
-  }
-}
-
-function requireEffectGuard(guard: ControllerEffectGuard | undefined, refusal: string): void {
-  if (!effectGuardCurrent(guard)) throw new Error(refusal);
 }
 
 /**
@@ -898,7 +763,13 @@ export class BackgroundExecutionController {
    * about owners, routes, and durable task state.
    */
   private readonly dispatch: WorkerDispatch;
-  private readonly pendingForceMerges = new Map<string, PendingForceMerge>();
+  /**
+   * ForceMerge and MarkClean from admission to settled evidence
+   * (./recovery-commands): waiting and crossed merges, the order of clearances,
+   * and the gates either changed while still running. The controller resolves a
+   * merge target and keeps the owner epoch and the one set of owner commits.
+   */
+  private readonly recovery: RecoveryCommands;
   /** Reserve command admission before recovery's first await, including bundle adoption. */
   private readonly continuationAdmissions = new Set<string>();
   /**
@@ -936,9 +807,9 @@ export class BackgroundExecutionController {
    * Narrow lifecycle capabilities (./task-lifecycle-services) handed to the
    * extracted per-kind runners. Every durable authority — admission, the
    * group/task records, save/steering tails, command transitions, gate
-   * installation, checkpoints, force-merge/markClean — stays in this
-   * controller; runs and leases stay in ./worker-dispatch. Each capability is a
-   * live projection.
+   * installation, checkpoints — stays in this controller; runs and leases stay
+   * in ./worker-dispatch, force-merge/markClean in ./recovery-commands. Each
+   * capability is a live projection.
    */
   private readonly caps: {
     persistence: LifecyclePersistence;
@@ -986,10 +857,6 @@ export class BackgroundExecutionController {
    * registers.
    */
   private readonly ownerCommits = new Set<Promise<void>>();
-  /** Serializes markClean calls (see markClean). */
-  private markCleanTail: Promise<void> = Promise.resolve();
-  /** Gate changes of markClean commits currently in flight (see OwnerGateChanges). */
-  private readonly activeClearances = new Set<OwnerGateChanges>();
   /**
    * #682: shared across overlapping restores until the current owner handoff
    * settles (see finishOwnerRestore): the settlement records of every crossed
@@ -1000,17 +867,9 @@ export class BackgroundExecutionController {
    * (and whose store it already cleared), and no reserved root is released
    * until the latest restore has installed its gates.
    */
-  private readonly restoringGateChanges = new Set<OwnerGateChanges>();
+  private readonly restoringGateChanges = new Set<GateChanges>();
   private readonly restoringGateGroupRoots = new Map<string, string>();
   private readonly restoreGateReservations = new Map<string, () => void>();
-  /**
-   * #781: distinct same-root conflict gates this owner holds but the
-   * one-gate-per-root store could not install. They are an owner-specific hold,
-   * not a second ledger: each keeps blocking its own task and group, refuses a
-   * markClean that would release its source root, and is dropped when this owner
-   * detaches. Nothing here withholds a tool or the catalog.
-   */
-  private readonly restoreOmittedSiblingGates = new Map<string, BackgroundConflictGate>();
   private scopedModels: string[] = [];
   /** #682: the validated, nonpersisted host-admitted Pi executable, or undefined. */
   private readonly admittedPiCommand: string | undefined;
@@ -1021,9 +880,10 @@ export class BackgroundExecutionController {
    * leak each other's block; landings into an already-gated root serialize
    * behind that root's block in the coordinator instead.
    * #154: the map, its root-keyed identity/lookups, lease blocking, and
-   * unresolved-marker/sidecar validation live in ./conflict-gate-store; this
-   * controller keeps the lifecycle orchestration (transitions, saves,
-   * notifications, force-merge) and sequences the store.
+   * unresolved-marker/sidecar validation live in ./conflict-gate-store, with
+   * the same-root siblings a restore could not install (#781). The controller
+   * sequences it for landings, restore, and detach; ./recovery-commands does
+   * for force-merge and markClean.
    */
   private readonly conflictGates = new ConflictGateStore();
   /** Indicator presentation state (./subtask-indicator); the controller
@@ -1139,7 +999,7 @@ export class BackgroundExecutionController {
       groupOf: (taskId) => [...this.groups.values()].find((group) => group.tasks.some((candidate) => candidate.taskId === taskId)),
       schedulingSnapshot: (group, releasingTask) => this.schedulingSnapshot(group, releasingTask),
       inspect: (executionId) => this.inspect(executionId),
-      gateForTask: (executionId, taskId) => this.gateForTask(executionId, taskId),
+      gateForTask: (executionId, taskId) => this.conflictGates.forTask(executionId, taskId),
     });
     // Narrow per-kind lifecycle capabilities (no host bag): the extracted
     // runners receive exactly the members their deps interfaces declare,
@@ -1174,11 +1034,46 @@ export class BackgroundExecutionController {
       live: { runtime: (taskId) => this.dispatch.run(taskId) },
       gates: {
         install: (gate) => this.setConflictGate(gate),
-        gateForTask: (executionId, taskId) => this.gateForTask(executionId, taskId),
+        gateForTask: (executionId, taskId) => this.conflictGates.forTask(executionId, taskId),
         criticalPrompt: (gate) => this.criticalPrompt(gate),
       },
-      bookkeeping: { tolerate: (task, step, run, outcome) => this.completeLandedBookkeeping(task, step, run, outcome) },
+      bookkeeping: { tolerate: (task, step, run, outcome, onFailure) => this.completeLandedBookkeeping(task, step, run, outcome, onFailure) },
     };
+    this.recovery = new RecoveryCommands({
+      gates: this.conflictGates,
+      ledger: this.ledger,
+      wakes: this.wakes,
+      owner: {
+        epoch: () => this.detachEpoch,
+        current: (epoch) => this.ownerEpochCurrent(epoch),
+        inTransition: () => this.ownerTransitionInFlight(),
+        shuttingDown: () => this.shuttingDown,
+        attached: (group) => this.groups.get(group.executionId) === group,
+        commit: (operation) => this.trackOwnerCommit(operation),
+        mergeChanged: (task, at) => this.forceMergeChanged(task, at),
+      },
+      records: {
+        ...this.caps.persistence,
+        find: (executionId, taskId) => {
+          const group = this.groups.get(executionId);
+          const task = group?.tasks.find((candidate) => candidate.taskId === taskId);
+          return group && task ? { group, task } : undefined;
+        },
+        recoverAssociation: (group, task, beforeUpdate) =>
+          this.recoverTaskAssociation(group, task, undefined, { tolerateUnverifiedCheckpoint: true, beforeUpdate }),
+        inspect: (group, task) => this.inspect(group.executionId, task.taskId),
+        completionAggregate: (group, task) =>
+          completionGroupAggregateLines(group, this.schedulingSnapshot(group, task)).join("\n"),
+      },
+      activity: this.caps.activity,
+      bookkeeping: this.caps.bookkeeping,
+      indicator: this.caps.indicator,
+      live: {
+        config: () => this.input.config,
+        parentState: () => this.parentReviewState(),
+        faults: () => this.input.faults,
+      },
+    });
     this.researchDeps = {
       persistence: this.caps.persistence,
       notify: this.caps.notify,
@@ -1455,7 +1350,7 @@ export class BackgroundExecutionController {
       for (const root of currentAssociations.waveRoots) inventory.waveRoots.add(resolve(root));
 
       for (const taskId of this.dispatch.runningTaskIds()) inventory.unresolvedTaskIds.add(taskId);
-      for (const taskId of this.pendingForceMerges.keys()) inventory.unresolvedTaskIds.add(taskId);
+      for (const taskId of this.recovery.mergingTaskIds()) inventory.unresolvedTaskIds.add(taskId);
       for (const taskId of this.continuationAdmissions) inventory.unresolvedTaskIds.add(taskId);
       for (const group of this.groups.values()) {
         for (const task of group.tasks) {
@@ -1635,7 +1530,7 @@ export class BackgroundExecutionController {
     // An in-flight force-merge is current-runtime activity (the same predicate
     // that publishes its intent token), so it is counted rather than treated as
     // an unknowable window; only its exact single owning group can carry it.
-    for (const taskId of this.pendingForceMerges.keys()) {
+    for (const taskId of this.recovery.mergingTaskIds()) {
       const owners = [...currentGroups.values()].filter((entry) =>
         entry.snapshot.tasks.some((task) => task.taskId === taskId)).length;
       if (owners !== 1) return;
@@ -1951,7 +1846,7 @@ export class BackgroundExecutionController {
   /** Work admitted outside the restore that its walk did not observe. */
   private restoreAdmissionsOpen(): boolean {
     return this.startAdmissions > 0 || this.recoveryAdmissions > 0
-      || this.continuationAdmissions.size > 0 || this.pendingForceMerges.size > 0;
+      || this.continuationAdmissions.size > 0 || this.recovery.mergingTaskIds().length > 0;
   }
 
   /**
@@ -2026,13 +1921,7 @@ export class BackgroundExecutionController {
     // snapshot just before the store is cleared, so a drained conflict is not
     // dropped and a drained clearance is not resurrected. A different gate the
     // snapshot itself supplies for that root is never overwritten.
-    const inFlight: OwnerGateChanges[] = [
-      ...[...this.pendingForceMerges.values()]
-        .filter((pending) => pending.acquired && pending.gateChanges !== undefined)
-        .map((pending) => pending.gateChanges),
-      ...this.activeClearances,
-    ];
-    for (const changes of inFlight) this.restoringGateChanges.add(changes);
+    for (const changes of this.recovery.crossedGateChanges()) this.restoringGateChanges.add(changes);
     for (const group of this.groups.values()) {
       this.restoringGateGroupRoots.set(group.executionId, resolve(group.root));
     }
@@ -2046,8 +1935,7 @@ export class BackgroundExecutionController {
       // #781: the outgoing owner's holds are dropped wholesale rather than
       // merged: a sibling an earlier owner held must never make this owner's
       // clearance refuse on that owner's task.
-      this.restoreOmittedSiblingGates.clear();
-      for (const [identity, gate] of heldGates) this.restoreOmittedSiblingGates.set(identity, gate);
+      this.conflictGates.replaceHeld(heldGates);
     });
     owner.epoch = this.detachEpoch;
     await initialDetach;
@@ -2784,7 +2672,7 @@ export class BackgroundExecutionController {
     }
     for (const task of group.tasks.filter((task) => !taskId || task.taskId === taskId)) {
       if (group.kind !== "execute" || !task.waveRoot || isArchivableTaskState(task.state)
-        || isActiveTaskState(task.state) || this.dispatch.isRunning(task.taskId) || this.pendingForceMerges.has(task.taskId)) continue;
+        || isActiveTaskState(task.state) || this.dispatch.isRunning(task.taskId) || this.recovery.isMerging(task.taskId)) continue;
       // #682: with a guard, the backfill's first task update runs only for a
       // caller still current after recovery's awaits; a revoked caller records
       // neither the backfill nor a refusal activity, and saves nothing. A
@@ -2854,7 +2742,7 @@ export class BackgroundExecutionController {
     const count = Math.max(1, Math.min(lines ?? MAX_ACTIVITY, 500));
     // #25 multi-target: at most one gate per group (same-root landings
     // serialize behind the coordinator), so a single optional field suffices.
-    const conflictGate = this.gateForGroup(group);
+    const conflictGate = this.conflictGates.forExecution(group.executionId);
     return {
       executionId: group.executionId,
       kind: group.kind,
@@ -3042,7 +2930,7 @@ export class BackgroundExecutionController {
   reviewActivityRevision(): number | undefined {
     if (this.ownerTransitionInFlight() || this.shuttingDown || this.startAdmissions > 0
       || this.recoveryAdmissions > 0 || this.continuationAdmissions.size > 0
-      || this.pendingForceMerges.size > 0 || this.dispatch.runningTaskIds().length > 0) return undefined;
+      || this.recovery.mergingTaskIds().length > 0 || this.dispatch.runningTaskIds().length > 0) return undefined;
     return this.censusRevision;
   }
 
@@ -3079,7 +2967,7 @@ export class BackgroundExecutionController {
 
   private conflictReviewReadiness(): BackgroundReviewReadinessTask[] {
     const readiness: BackgroundReviewReadinessTask[] = [];
-    if (this.conflictGates.size === 0 || !this.reviewLandedChangesEnabled()) return readiness;
+    if (this.conflictGates.size === 0 || !this.ledger.reviewLandedChangesEnabled()) return readiness;
     for (const { gate } of this.conflictGates.entries()) {
       if (!sameWorkspaceGate(gate.sourceRoot, this.input.cwd())) continue;
       const group = this.groups.get(gate.executionId);
@@ -3129,7 +3017,7 @@ export class BackgroundExecutionController {
     const taskId = input.taskId ?? input.bundle?.taskId ?? this.resolveTask(input.executionId).task.taskId;
     if (this.shuttingDown || this.detaching > 0) throw new Error("Application shutdown or controller detach is in progress.");
     if (this.continuationAdmissions.has(taskId)) throw new Error(`Task ${taskId} has a continuation admission in progress.`);
-    if (this.pendingForceMerges.has(taskId)) throw new Error(`Task ${taskId} has a force-merge in progress.`);
+    if (this.recovery.isMerging(taskId)) throw new Error(`Task ${taskId} has a force-merge in progress.`);
     const epoch = this.detachEpoch;
     this.continuationAdmissions.add(taskId);
     this.censusRevision += 1;
@@ -3323,7 +3211,7 @@ export class BackgroundExecutionController {
     if (isArchivableTaskState(task.state)) {
       throw new Error(`In-place continuation refused: task ${task.taskId} is ${task.state}; settled work has no retained worktree to reuse. Use SubtasksContinue without inPlace.`);
     }
-    if (task.state === "conflicted" || restoreGatedTaskIds?.has(task.taskId) || this.gateForTask(group.executionId, task.taskId)) {
+    if (task.state === "conflicted" || restoreGatedTaskIds?.has(task.taskId) || this.conflictGates.forTask(group.executionId, task.taskId)) {
       throw new Error(`In-place continuation refused: task ${task.taskId} has an outstanding landing conflict gate. Resolve the conflict and call SubtasksMarkClean first.`);
     }
     if (!task.waveRoot) {
@@ -3386,7 +3274,7 @@ export class BackgroundExecutionController {
     // #682: same synchronous turn as the epoch check and the mutation it fences.
     requireEffectGuard(effectGuard, EFFECT_GUARD_CONTINUE_REVOKED);
     if (isActiveTaskState(task.state) || this.dispatch.isRunning(task.taskId)) throw new Error(`Task ${task.taskId} is already active.`);
-    if (this.pendingForceMerges.has(task.taskId)) throw new Error(`Task ${task.taskId} has a force-merge in progress.`);
+    if (this.recovery.isMerging(task.taskId)) throw new Error(`Task ${task.taskId} has a force-merge in progress.`);
   }
 
   /** Restore metadata from the task's already-owned wave, never from a guessed
@@ -3684,7 +3572,7 @@ export class BackgroundExecutionController {
         if (matches.length !== 1) throw new Error("Recovery bundle task/execution ownership mismatch or ambiguous target.");
         const target = matches[0]!;
         if (this.dispatch.isRunning(target.task.taskId) || isActiveTaskState(target.task.state)
-          || this.pendingForceMerges.has(target.task.taskId)) throw new Error("Recovery task still has a live or queued writer.");
+          || this.recovery.isMerging(target.task.taskId)) throw new Error("Recovery task still has a live or queued writer.");
         if (deferUnverifiedRestoreRecovery && target.task.restoreRecoveryUnverified === true) return target;
         await this.recoverTaskAssociation(target.group, target.task, bundle, { checkEvidence: !restoring });
         await this.save(target.group);
@@ -4094,8 +3982,11 @@ export class BackgroundExecutionController {
   ): Promise<{ kind: "settled"; inspection: BackgroundInspection } | { kind: "merge" }> {
     // A force-merge waiting for source workspace access has no runtime, but it
     // must still be quiesceable: cancel it instead of blocking or failing.
-    const pendingMerge = this.pendingForceMerges.get(task.taskId);
-    if (pendingMerge && !pendingMerge.acquired && !this.dispatch.isRunning(task.taskId)) {
+    // The cancellation and this command share one synchronous turn.
+    const merge = this.dispatch.isRunning(task.taskId) ? undefined : this.recovery.cancelWaiting(task.taskId, new Error(
+      `Force-merge cancelled by a ${input.actor} interrupt while it waited for source workspace access; no checkpoint landed and the main workspace is unchanged.`,
+    ));
+    if (merge) {
       const command: BackgroundCommandRecord = {
         instructionId: input.instructionId,
         action: "interrupt",
@@ -4106,14 +3997,7 @@ export class BackgroundExecutionController {
         deliveredAt: new Date().toISOString(),
       };
       task.commands.push(command);
-      pendingMerge.abort.abort(new Error(
-        `Force-merge cancelled by a ${input.actor} interrupt while it waited for source workspace access; no checkpoint landed and the main workspace is unchanged.`,
-      ));
-      await pendingMerge.done;
-      // pendingMerge.acquired is set synchronously right after the lease was
-      // granted, so it is the authoritative signal for whether the merge had
-      // already entered the source workspace before the interrupt landed.
-      if (pendingMerge.acquired) {
+      if (await merge === "crossed") {
         command.status = "failed";
         command.error = `The force-merge for task ${task.taskId} entered the source workspace before the interrupt could cancel it; inspect its durable outcome.`;
       } else {
@@ -4309,47 +4193,6 @@ export class BackgroundExecutionController {
     return operation;
   }
 
-  /**
-   * Owner transition, synchronous part: cancel every force-merge still waiting
-   * for source workspace access (it has mutated nothing and must never enter
-   * the workspace under a later owner) and register every merge already
-   * holding the lease as an owner commit to drain.
-   */
-  private fenceOwnerOperations(): void {
-    for (const pending of this.pendingForceMerges.values()) {
-      if (pending.acquired) {
-        this.trackOwnerCommit(pending.done);
-        continue;
-      }
-      // Tolerate a placeholder entry (no controller) defensively; detach must
-      // never fail on its own fence.
-      pending.abort?.abort(new Error(OWNER_TRANSITION_FORCE_MERGE_CANCELLED));
-      this.recordOwnerTransitionCancellation(pending);
-    }
-  }
-
-  /**
-   * Finalize a cancelled pre-lease force-merge's durable record against its
-   * ORIGINAL attachment, while that attachment still exists (detach has not
-   * cleared it yet; its save tail is quiesced before clearing). This never
-   * waits for the request itself, which may still be in read-only
-   * pre-lease inspection: once the attachment is gone the request records
-   * nothing (see runForceMerge), so its queued command is never left behind
-   * and never reaches the next owner's activity or records.
-   */
-  private recordOwnerTransitionCancellation(pending: PendingForceMerge): void {
-    const { group, task, command } = pending;
-    if (!command || command.status !== "queued" || this.groups.get(group.executionId) !== group) return;
-    command.status = "failed";
-    command.error = OWNER_TRANSITION_FORCE_MERGE_CANCELLED;
-    task.summary = "Force-merge was cancelled while waiting for source workspace access; no checkpoint landed and the main workspace is unchanged.";
-    task.error = undefined;
-    this.addActivity(task, "force_merge", task.summary);
-    pending.cancellationRecorded = true;
-    // Registered synchronously, so detach's save-tail quiescence awaits it.
-    void this.save(group).catch(() => undefined);
-  }
-
   /** Settle every owner commit under its original owner (commits started while draining included). */
   private async drainOwnerCommits(): Promise<void> {
     while (this.ownerCommits.size > 0) await Promise.allSettled([...this.ownerCommits]);
@@ -4382,7 +4225,8 @@ export class BackgroundExecutionController {
     if (this.shuttingDown) throw new Error("Application shutdown is in progress.");
     const effectGuard = options?.effectGuard;
     requireEffectGuard(effectGuard, EFFECT_GUARD_FORCE_MERGE_REVOKED);
-    // Owner epoch this request is admitted under (see PendingForceMerge.epoch).
+    // Owner epoch this request is admitted under: it may enter the source
+    // workspace only while this epoch is still current.
     const epoch = this.detachEpoch;
     const { group, task } = this.resolveTask(input.executionId, input.taskId);
     // #745: publish the exact attachment this merge targets — synchronously, as
@@ -4397,504 +4241,30 @@ export class BackgroundExecutionController {
     if (this.dispatch.isRunning(task.taskId) || isActiveTaskState(task.state)) {
       throw new Error(`Task ${task.taskId} still has a live or queued writer; interrupt and await acknowledgement before force-merge.`);
     }
-    const duplicate = task.commands.find((command) => command.instructionId === input.instructionId);
-    if (duplicate) return this.inspect(group.executionId, task.taskId);
-    if (this.pendingForceMerges.has(task.taskId)) {
-      throw new Error(`Task ${task.taskId} already has a force-merge in progress; await its outcome before retrying.`);
-    }
-    // Register before any await so shutdown or a later interrupt can always
-    // cancel the request while it waits for source workspace access, instead
-    // of blocking indefinitely behind another mutation or conflict gate.
-    let signalDone!: () => void;
-    const done = new Promise<void>((resolveDone) => { signalDone = resolveDone; });
-    const pending: PendingForceMerge = { abort: new AbortController(), done, acquired: false, epoch, group, task, gateChanges: { created: [], cleared: [] } };
-    // #682: a request arriving during an owner transition (detach, or a
-    // restore still attaching groups and installing gates) stays visible to
-    // the activity/ownership census as admitted work, but is cancelled
-    // before anything else happens: it records no command, never requests
-    // the source lease, and so can never mutate the workspace or replace a
-    // gate the transition is about to install.
-    if (this.ownerTransitionInFlight()) pending.abort.abort(new Error(OWNER_TRANSITION_FORCE_MERGE_REFUSAL));
-    this.pendingForceMerges.set(task.taskId, pending);
-    this.censusRevision += 1;
-    // An actual force-merge operation is activity the moment it is registered,
-    // even if the task's durable state is already terminal and has not changed.
-    this.syncActiveIntent(task);
-    try {
-      return await this.runForceMerge(input, group, task, pending, effectGuard);
-    } finally {
-      // Exact identity: after an owner transition the map may already hold a
-      // later owner's merge for the same task id.
-      if (this.pendingForceMerges.get(task.taskId) === pending) this.pendingForceMerges.delete(task.taskId);
-      this.censusRevision += 1;
-      // The owned force-merge operation settled: reconcile this task id's
-      // tokens against its currently attached record only. A detached record
-      // (owner transition) is never read; with no live record for the id, only
-      // the activity intent this request itself acquired at admission is
-      // released, and ownership stays as the detach left it.
-      const live = this.taskById(task.taskId);
-      if (live) this.syncOwnedTask(live);
-      else {
-        this.censusRevision += 1;
-        this.ownedActivity.releaseIntent(task.taskId);
-      }
-      this.signalActivityReadiness();
-      signalDone();
-    }
+    return await this.recovery.forceMerge({ group, task, epoch }, input, effectGuard);
   }
 
-  /**
-   * Finding-13 boundary: the conflict-gate/force-merge cluster intentionally
-   * remains in the controller. runForceMerge is a single transaction over
-   * controller-owned state — the source-mutation lease, conflict gate, durable
-   * save-tail ordering (save), association publication, parent checkpoint,
-   * tolerated landed-bookkeeping, and wake delivery. Extracting it behind
-   * callbacks would move transaction ownership into a callback bag without
-   * reducing coupling, so it stays here; the pure state/format mechanics it
-   * touches live in task-state and background-group-store.
-   */
-  private async runForceMerge(
-    input: BackgroundForceMergeInput,
-    group: BackgroundExecutionGroup,
-    task: BackgroundTaskRecord,
-    pending: PendingForceMerge,
-    effectGuard?: ControllerEffectGuard,
-  ): Promise<BackgroundInspection> {
-    // #682: every step after an await may continue only for the owner that
-    // admitted this request and only against its exact attachment.
-    const requireOriginalOwner = (): void => {
-      if (!this.ownerEpochCurrent(pending.epoch) || this.groups.get(group.executionId) !== group) {
-        throw new Error(OWNER_TRANSITION_FORCE_MERGE_CANCELLED);
-      }
-    };
-    // #682: a guarded caller's pre-effect check (see forceMerge). No guard: a no-op.
-    const requireCaller = (): void => requireEffectGuard(effectGuard, EFFECT_GUARD_FORCE_MERGE_REVOKED);
-    // #682: source preparation is not read-only — it can create a commit and
-    // pin a candidate ref in the retained wave repository. It starts only for
-    // the original owner and is registered (in the same synchronous turn) as
-    // an owner commit, so an owner transition drains it under this owner
-    // instead of letting the ref appear after the next owner attached. The
-    // source lease wait is deliberately NOT tracked: it stays cancellable.
-    const prepareSource = <T>(prepare: () => Promise<T>): Promise<T> => {
-      requireOriginalOwner();
-      // #682: a revoked caller never starts preparation; once started it is a
-      // tracked commit and runs to completion.
-      requireCaller();
-      return this.trackOwnerCommit(Promise.resolve().then(async () => {
-        const prepared = await prepare();
-        await this.input.faults?.forceMergeSourcePrepared?.({ executionId: group.executionId, taskId: task.taskId, taskState: task.state });
-        return prepared;
-      }));
-    };
-    // #126: an explicit force-merge is salvage-capable. Association recovery
-    // tolerates a missing or unverified checkpoint; only a verified checkpoint
-    // is published as the task's continuation bundle, so salvage never launders
-    // into ordinary continuation eligibility.
-    if (!task.waveRoot) {
-      throw new Error(`Task ${task.taskId} has no durable wave ownership anchor; there is no recoverable work to force-merge.`);
+  /** A force-merge was registered, or was removed after it settled: refresh the census and its tokens. */
+  private forceMergeChanged(task: BackgroundTaskRecord, at: "admitted" | "settled"): void {
+    this.censusRevision += 1;
+    if (at === "admitted") {
+      // An actual force-merge operation is activity the moment it is registered,
+      // even if the task's durable state is already terminal and has not changed.
+      this.syncActiveIntent(task);
+      return;
     }
-    // #682: a request cancelled at admission (owner transition) or no longer
-    // bound to its original attachment must not backfill the task's
-    // association: the check runs immediately before the first task update.
-    await this.recoverTaskAssociation(group, task, undefined, {
-      tolerateUnverifiedCheckpoint: true,
-      beforeUpdate: () => {
-        if (pending.abort.signal.aborted) {
-          const reason: unknown = pending.abort.signal.reason;
-          throw reason instanceof Error ? reason : new Error(OWNER_TRANSITION_FORCE_MERGE_CANCELLED);
-        }
-        requireOriginalOwner();
-        requireCaller();
-      },
-    });
-    const bundle = task.bundle ?? (await resolveUnverifiedForceMergeBundle(task));
-    if (!bundle) throw new Error(`Task ${task.taskId} has no durable wave/operation anchor; there is no recoverable work to force-merge.`);
-    // #126 correction: an explicit force-merge always merges all identified
-    // work in one call, so the request carries no mode; `input.mergeAnyhow`
-    // is accepted for caller compatibility but recorded nowhere and controls
-    // nothing.
-    const command: BackgroundCommandRecord = {
-      instructionId: input.instructionId,
-      action: "force_merge",
-      actor: input.actor,
-      status: "queued",
-      createdAt: new Date().toISOString(),
-    };
-    // An owner transition may have cancelled this request during the awaits
-    // above; it then records nothing (no durable command can be left queued
-    // behind an attachment that is being cleared).
-    if (pending.abort.signal.aborted) {
-      const reason: unknown = pending.abort.signal.reason;
-      throw reason instanceof Error ? reason : new Error(OWNER_TRANSITION_FORCE_MERGE_CANCELLED);
+    // The owned force-merge operation settled: reconcile this task id's
+    // tokens against its currently attached record only. A detached record
+    // (owner transition) is never read; with no live record for the id, only
+    // the activity intent this request itself acquired at admission is
+    // released, and ownership stays as the detach left it.
+    const live = this.taskById(task.taskId);
+    if (live) this.syncOwnedTask(live);
+    else {
+      this.censusRevision += 1;
+      this.ownedActivity.releaseIntent(task.taskId);
     }
-    // #682: a caller revoked across the awaits above records nothing either.
-    requireCaller();
-    task.commands.push(command);
-    pending.command = command;
-    await this.save(group);
-    requireOriginalOwner();
-
-    // Never queue indefinitely behind an active conflict gate: refuse promptly
-    // with an actionable durable outcome instead of waiting for a mark-clean
-    // that may never arrive. #682 owner isolation: the coordinator is
-    // process-wide, so only this controller's own gate reason may appear; a
-    // gate held by any other owner yields a fixed redacted refusal that names
-    // no foreign task, path, or reason (in the thrown error, the durable
-    // command record, or an interrupt_with_merge result alike).
-    const blocked = this.conflictGates.blockedState(group.cwd);
-    if (blocked.blocked) {
-      command.status = "failed";
-      command.error = blocked.ownReason !== undefined
-        ? `Force-merge refused: the source workspace is blocked by an active conflict gate (${blocked.ownReason}). Resolve the conflicts and call SubtasksMarkClean before retrying force-merge.`
-        : FOREIGN_CONFLICT_GATE_REFUSAL;
-      await this.save(group);
-      throw new Error(command.error);
-    }
-
-    const inspection = await inspectOperation(bundle);
-    requireOriginalOwner();
-    if (inspection.checkpointVerification.cleanupUnconfirmed) {
-      // Not a failed check: salvaging instead would start more Git beside that child.
-      command.status = "failed";
-      command.error = inspection.checkpointVerification.error!;
-      await this.save(group);
-      throw new GitCheckpointError(command.error, "cleanup_unconfirmed");
-    }
-    // Real source authority is preserved regardless of salvage: a live or
-    // uncertain writer must be interrupted and acknowledged first, and an
-    // incomplete landing rollback blocks further mutation.
-    if (inspection.live) {
-      command.status = "failed";
-      command.error = `Force-merge requires no live or uncertain writer on task ${task.taskId}; interrupt it and await acknowledgement before force-merging.`;
-      await this.save(group);
-      throw new Error(command.error);
-    }
-    if (inspection.manifest.sourceWorkspace.disposition === "recovery_required") {
-      command.status = "failed";
-      command.error = `Force-merge requires an unresolved landing recovery to be resolved first: inspect and complete the landing recovery for task ${task.taskId}.`;
-      await this.save(group);
-      throw new Error(command.error);
-    }
-    // #126: ordinary lifecycle gates no longer wall off explicit salvage. A
-    // verified checkpoint still lands through the unchanged ordinary path; a
-    // verified checkpoint under failed_critical is an explicit override of the
-    // lifecycle refusal; anything else salvages an identified snapshot of the
-    // worker's actual work (retained worktree first, surviving refs otherwise).
-    const checkpoint = inspection.record.checkpoint;
-    const verifiedCheckpoint = inspection.checkpointVerification.status === "verified" && Boolean(checkpoint?.commitSha);
-    let source: ForceMergeLandingSource;
-    if (verifiedCheckpoint) {
-      // #126 correction: a verified checkpoint must not silently hide newer
-      // retained work. The retained worktree is inspected for identified
-      // content the checkpoint's tree does not carry; when it provably
-      // subsumes the checkpoint it supersedes it, and anything that cannot be
-      // ordered is surfaced rather than guessed. Surviving refs are excluded
-      // as superseded review history (see identifyWorkBeyondCheckpoint). This
-      // preparation runs before the source-mutation lease and can pin a
-      // candidate in the private repository, so it is a drained owner commit.
-      let supersession;
-      try {
-        supersession = await prepareSource(() => identifyWorkBeyondCheckpoint(task, inspection.record, checkpoint!));
-      } catch (error) {
-        requireOriginalOwner();
-        command.status = "failed";
-        command.error = messageOf(error);
-        await this.save(group);
-        throw error;
-      }
-      requireOriginalOwner();
-      if (supersession.kind === "ambiguous") {
-        command.status = "failed";
-        command.error = supersession.message;
-        task.summary = supersession.message;
-        await this.save(group);
-        throw new Error(supersession.message);
-      }
-      if (supersession.kind === "salvage") {
-        source = {
-          kind: "salvage",
-          candidate: supersession.candidate,
-          supersededCheckpoint: { commitSha: checkpoint!.commitSha, ref: checkpoint!.ref },
-        };
-      } else {
-        source = inspection.record.state === "failed_critical"
-          ? { kind: "forced_checkpoint", commitSha: checkpoint!.commitSha, ref: checkpoint!.ref, reason: "verified checkpoint despite failed_critical operation state" }
-          : { kind: "checkpoint", commitSha: checkpoint!.commitSha, ref: checkpoint!.ref };
-      }
-    } else {
-      // Salvage capture runs before the source-mutation lease and can pin a
-      // candidate in the private repository, so it is a drained owner commit;
-      // a same-owner refusal marks the command failed durably, matching the
-      // other pre-acquisition refusals.
-      try {
-        source = await prepareSource(() => captureSalvageSource(task, inspection.record, group.tasks.filter((candidate) => candidate.taskId !== task.taskId && candidate.waveRoot === task.waveRoot)));
-      } catch (error) {
-        requireOriginalOwner();
-        command.status = "failed";
-        command.error = messageOf(error);
-        await this.save(group);
-        throw error;
-      }
-      requireOriginalOwner();
-    }
-    const commitSha = source.kind === "salvage" ? source.candidate.commitSha : source.commitSha;
-    const originalCapture = await readWaveCaptureRecord(bundle.waveRoot);
-    requireOriginalOwner();
-    const lineage = waveLineageOf(originalCapture);
-    const generation = inspection.record.generation;
-    const capture = generation > 0 ? {
-      ...originalCapture, waveId: `${lineage.rootWaveId}-g${generation}`,
-      rootWaveId: lineage.rootWaveId, continuationGeneration: generation,
-    } : originalCapture;
-    const reviewWindowId = this.parentReviewState().reviewWindow?.id;
-    const parentBaseline = activeExchangeBaseline(this.parentReviewState());
-    const snapshotBaseline = parentBaseline?.kind === "snapshot" ? parentBaseline.snapshot : undefined;
-    const preTaskSnapshot = parentBaseline?.kind === "checkpoint" ? await this.preTaskParentChanges(group.cwd)
-      : snapshotBaseline ? await createWorkspaceSnapshot(group.cwd, {
-      maxFileBytes: this.input.config.maxFileBytes,
-      maxSnapshotBytes: this.input.config.maxSnapshotBytes,
-      reuseUnchangedFrom: snapshotBaseline,
-    }) : undefined;
-    const warnings: string[] = [];
-    const recordWarning = (step: string, error: unknown): void => {
-      const effect = task.state === "conflicted" ? "Force-merge materialized conflicts; gate remains active" : "Force-merge landed mechanically";
-      warnings.push(durabilityFailure(`${effect} (${step})`, error));
-    };
-    let landingGuard = preTaskSnapshot;
-    let release: (() => void) | undefined;
-    try {
-      await this.input.faults?.forceMergeBeforeLease?.({ executionId: group.executionId, taskId: task.taskId, taskState: task.state });
-      // #682: a revoked caller never requests the lease. Cancelled like a
-      // waiting merge, so the catch below records the no-landing outcome.
-      if (!effectGuardCurrent(effectGuard)) {
-        pending.abort.abort(new Error(EFFECT_GUARD_FORCE_MERGE_REVOKED));
-        throw pending.abort.signal.reason as Error;
-      }
-      // #682: a guarded caller's cancellation ends this wait promptly (nothing
-      // has entered the workspace yet; the catch below records the no-landing
-      // outcome). The listener is removed before the crossing, so an admitted
-      // merge settles unchanged. No guard signal (Pi): exactly as before.
-      const callerSignal = effectGuard?.signal;
-      const cancelCallerWait = (): void => pending.abort.abort(new Error(EFFECT_GUARD_FORCE_MERGE_REVOKED));
-      callerSignal?.addEventListener("abort", cancelCallerWait, { once: true });
-      try {
-        release = await sourceMutationCoordinator.acquire(group.cwd, pending.abort.signal);
-      } finally {
-        callerSignal?.removeEventListener("abort", cancelCallerWait);
-      }
-      // Irreversible boundary: past this point the merge may mutate the source
-      // workspace. Cross only while this request's owner is still attached;
-      // the check and pending.acquired are set in one synchronous turn, so a
-      // detach either cancelled it above (nothing landed) or will drain it.
-      if (pending.abort.signal.aborted) {
-        const reason: unknown = pending.abort.signal.reason;
-        throw reason instanceof Error ? reason : new Error(OWNER_TRANSITION_FORCE_MERGE_CANCELLED);
-      }
-      if (!this.ownerEpochCurrent(pending.epoch)) {
-        pending.abort.abort(new Error(OWNER_TRANSITION_FORCE_MERGE_CANCELLED));
-        throw pending.abort.signal.reason as Error;
-      }
-      // #682: the guarded caller's last check, in the same synchronous turn as
-      // the crossing; past it the merge settles even if the caller falls.
-      if (!effectGuardCurrent(effectGuard)) {
-        pending.abort.abort(new Error(EFFECT_GUARD_FORCE_MERGE_REVOKED));
-        throw pending.abort.signal.reason as Error;
-      }
-      pending.acquired = true;
-      command.status = "delivered";
-      command.deliveredAt = new Date().toISOString();
-      transitionTask(group, task, "waiting_to_land", "recovery");
-      this.addActivity(task, "force_merge", source.kind === "checkpoint"
-        ? `Force-merge requested from ${commitSha}. This is a mechanical landing attempt; manual inspection of the main workspace is required afterward in every outcome.`
-        : source.kind === "forced_checkpoint"
-          ? `Forced force-merge requested from its verified checkpoint (candidate ${commitSha}) despite the operation lifecycle state (${source.reason}); no review success is asserted. Manual inspection of the main workspace is required in every outcome.`
-          : source.supersededCheckpoint
-            ? `Salvage force-merge requested from ${describeSalvageSource(source)} (candidate ${commitSha}); it supersedes the verified checkpoint ${source.supersededCheckpoint.ref} (${source.supersededCheckpoint.commitSha.slice(0, 12)}), which does not carry all identified retained work. No review success is asserted; manual inspection of the main workspace is required in every outcome.`
-            : `Salvage force-merge requested from ${describeSalvageSource(source)} (candidate ${commitSha}); no ordinary verified checkpoint is being landed. Manual inspection of the main workspace is required in every outcome.`);
-      await this.save(group);
-
-      const landedBase = await resolveLandingBase(originalCapture, inspection.record, inspection.manifest, task.manualLandingBase);
-      const landingCapture = { ...capture, baseCommit: landedBase ?? originalCapture.baseCommit };
-      await pinCommit(capture, commitSha, { type: "integration" });
-      const plan = await planWaveLanding(landingCapture, commitSha, group.cwd);
-      if (plan.conflicts.length > 0) {
-        // #126 correction: an explicit force-merge merges ALL identified work
-        // in one call for every source kind — clean paths apply and ordinary
-        // text conflicts materialize standard diff3 markers here. There is no
-        // clean-only refusal to retry; `input.mergeAnyhow` is accepted for
-        // caller compatibility but controls nothing.
-        await this.input.faults?.materializeLandingConflicts?.({ executionId: group.executionId, taskId: task.taskId, taskState: task.state });
-        // #126 approved representation modes (explicit force-merge only):
-        // binary conflicts keep their target in place with the worker version
-        // saved alongside, and other unrepresentable conflicts are preserved —
-        // available worker bytes alongside, deletions recorded — while the
-        // remaining identified work still merges in this same call.
-        landingGuard = await this.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
-        const materialized = await materializeLandingConflicts(landingCapture, plan, `forced subtask ${task.taskId}`, {
-          binarySidecars: true,
-          preserveUnrepresentable: true,
-        });
-        // #682: markers are on disk from here on. The gate is installed and the
-        // conflicted outcome recorded before any bookkeeping that can fail;
-        // the parent checkpoint below is tolerated post-conflict bookkeeping,
-        // so its failure can never leave real markers in an ungated workspace.
-        // #126 approved: conflicts that cannot carry markers are preserved
-        // instead of represented, so the preserved target and any worker
-        // version saved alongside (or a recorded deletion) must both be named.
-        // The gate reason is rendered by SubtasksInspect and the failure wake,
-        // so it is the visible durable place for the pairing.
-        const sidecarNote = materialized.sidecars.length > 0
-          ? ` Unrepresentable conflict(s) preserved without markers: ${materialized.sidecars.map((sidecar) => sidecar.sidecarPath
-              ? `${sidecar.path} -> worker version saved alongside at ${sidecar.sidecarPath}`
-              : `${sidecar.path}: worker-side deletion recorded; the target is preserved and no worker version exists`).join("; ")} Resolve each path in the main workspace, remove any saved worker version you do not keep, then call SubtasksMarkClean; preservation is not resolution.`
-          : "";
-        const gateSidecars = materialized.sidecars.map((sidecar) => sidecar.sidecarPath
-          ? { path: sidecar.path, sidecarPath: sidecar.sidecarPath }
-          : { path: sidecar.path });
-        const conflictGate: BackgroundConflictGate = {
-          executionId: group.executionId,
-          taskId: task.taskId,
-          sourceRoot: group.cwd,
-          paths: materialized.paths,
-          activatedAt: new Date().toISOString(),
-          manifestPath: materialized.manifestPath,
-          reason: `Forced task ${task.taskId} materialized conflicts that require immediate resolution.${sidecarNote}`,
-          ...(gateSidecars.length > 0 ? { sidecars: gateSidecars } : {}),
-        };
-        this.setConflictGate(conflictGate);
-        task.conflictCandidate = { manifestPath: materialized.manifestPath, commitSha };
-        pending.gateChanges.created.push(conflictGate);
-        transitionTask(group, task, "conflicted", "conflict");
-        const salvageConflictNote = source.kind === "salvage" && source.supersededCheckpoint
-          ? `this snapshot supersedes the verified checkpoint ${source.supersededCheckpoint.ref} but carries no review behind it`
-          : source.kind === "salvage"
-            ? "salvaged content has no ordinary checkpoint or review behind it"
-            : "force-merge does not verify the requested result";
-        task.summary = (source.kind === "salvage"
-          ? `Salvage force-merge from ${describeSalvageSource(source)} materialized conflicts in ${materialized.paths.join(", ")}. Resolve them and manually inspect the complete workspace; ${salvageConflictNote}.`
-          : `Force-merge materialized conflicts in ${materialized.paths.join(", ")}. Resolve them and manually inspect the complete workspace; force-merge does not verify the requested result.`) + sidecarNote;
-        command.status = "acknowledged";
-        command.acknowledgedAt = new Date().toISOString();
-        // #126: a conflicted salvage still transferred its non-conflicting
-        // paths, so the forced-salvage provenance is recorded durably here as
-        // well; it must survive the later markClean landing and never read
-        // like an ordinary verified-checkpoint merge.
-        command.salvage = salvageProvenanceFor(source, commitSha, checkpoint);
-        await this.completeLandedBookkeeping(task, "parent checkpoint", () =>
-          this.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd,
-            materialized.appliedPaths, { executionId: group.executionId, taskId: task.taskId },
-            this.landedReviewStatus(task, source)), "conflicted");
-        await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "conflicted", recordWarning);
-        if (command.salvage) {
-          const salvageProvenance = command.salvage;
-          await this.completeLandedBookkeeping(task, "salvage provenance", () =>
-            recordSalvageProvenanceIncident(task, salvageProvenance, {
-              appliedPaths: materialized.appliedPaths,
-              conflictPaths: materialized.paths,
-            }), "conflicted");
-        }
-        await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations(), "conflicted", recordWarning);
-        await this.wake(task, "failure", this.criticalPrompt(conflictGate)!);
-        const inspection = this.inspect(group.executionId, task.taskId);
-        return warnings.length ? { ...inspection, durabilityWarning: warnings.join("\n") } : inspection;
-      }
-      transitionTask(group, task, "landing", "recovery");
-      landingGuard = await this.landingParentGuard(group.cwd, preTaskSnapshot) ?? (preTaskSnapshot instanceof Map ? undefined : preTaskSnapshot);
-      const landing = await executeWaveLanding(plan, landingCapture);
-      if (landing.status !== "landed") throw new Error(`Force-merge landing ended in ${landing.status}.`);
-      const paths = [...landing.appliedPaths, ...landing.alreadyAppliedPaths];
-      // #126: durable forced-salvage provenance is recorded with the landed
-      // state; it never implies review success or a normal checkpoint.
-      command.salvage = salvageProvenanceFor(source, commitSha, checkpoint);
-      task.summary = source.kind === "checkpoint"
-        ? (paths.length > 0
-            ? "Stopped task force-merged mechanically into the main workspace; manual workspace inspection is still required to confirm the requested changes are present and correct."
-            : "Force-merge checkpoint contains no changes that remain to be landed; manual workspace inspection is still required to determine whether the requested changes are present.")
-        : source.kind === "forced_checkpoint"
-          ? (paths.length > 0
-              ? `Verified checkpoint force-merged into the main workspace from ${describeSalvageSource(source)} despite the operation lifecycle state (${source.reason}); no review success was asserted, so manual inspection is still required to confirm what actually arrived.`
-              : "Force-merge checkpoint contains no changes that remain to be landed; manual workspace inspection is still required to determine whether the requested changes are present.")
-          : (paths.length > 0
-              ? source.supersededCheckpoint
-                ? `Salvage force-merge landed ${describeSalvageSource(source)} into the main workspace, superseding verified checkpoint ${source.supersededCheckpoint.ref}; no review success was asserted, so manual inspection is required to confirm what actually arrived.`
-                : `Salvage force-merge landed ${describeSalvageSource(source)} into the main workspace without an ordinary checkpoint or review; manual inspection is required to confirm what actually arrived.`
-              : "Salvage force-merge identified no remaining changes to land; manual inspection is still required to determine whether the requested changes are present.");
-      command.status = "acknowledged";
-      command.acknowledgedAt = new Date().toISOString();
-      // The landing mutated main (finding 2): run the parent checkpoint as
-      // tolerated bookkeeping (preserving the success-path ordering where the
-      // checkpoint completes before the landed state becomes visible), then
-      // transition to landed unconditionally; save/publish/wake stay tolerated
-      // so the landed outcome survives any of them failing.
-      await this.completeLandedBookkeeping(task, "parent checkpoint", async () => {
-        await this.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, paths, { executionId: group.executionId, taskId: task.taskId }, this.landedReviewStatus(task, source));
-      });
-      if (command.salvage) {
-        const salvageProvenance = command.salvage;
-        await this.completeLandedBookkeeping(task, "salvage provenance", () =>
-          recordSalvageProvenanceIncident(task, salvageProvenance));
-      }
-      task.manualLandingBase = commitSha;
-      transitionTask(group, task, "landed", "recovery");
-      await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "landed", recordWarning);
-      await this.completeLandedBookkeeping(task, "association publish", () => this.publishAssociations(), "landed", recordWarning);
-      // #117: a model tool call's direct result already confirms this
-      // synchronous landing, so the follow-up completion wake is suppressed
-      // and its group aggregate is folded into the returned inspection instead.
-      let completionAggregate: string | undefined;
-      if (isToolResultConfirmedCompletionWake("completion", input.actor)) {
-        // #117 review fix: suppression removes only the notification. The
-        // actionable-completion watch housekeeping still runs so a stale
-        // checkpoint can never fire after this direct-result-confirmed landing.
-        this.wakes.suppressWake(task, "completion", { group, task }, "replaced");
-        completionAggregate = this.completionAggregateFor(group, task);
-      } else {
-        await this.completeLandedBookkeeping(task, "completion wake", () =>
-          this.wake(task, "completion", source.kind === "checkpoint"
-            ? `Task ${task.taskId} force-merged and landed mechanically. This does not verify that the requested changes are present or correct; inspect the main workspace manually before claiming success.`
-            : source.kind === "forced_checkpoint"
-              ? `Task ${task.taskId} landed its verified checkpoint despite the operation lifecycle state (${source.reason}); no review success was asserted. Inspect the main workspace manually before claiming success.`
-              : source.supersededCheckpoint
-                ? `Task ${task.taskId} was salvaged and landed from ${describeSalvageSource(source)}, superseding its verified checkpoint ${source.supersededCheckpoint.ref}; no review success was asserted. Inspect the main workspace manually before claiming success.`
-                : `Task ${task.taskId} was salvaged and landed from ${describeSalvageSource(source)} without an ordinary checkpoint or review. Inspect the main workspace manually before claiming success.`));
-      }
-      // Always persist the landed state and any bookkeeping diagnostics recorded
-      // after the initial save (e.g., when the first save failed).
-      await this.completeLandedBookkeeping(task, "durable save", () => this.save(group), "landed", recordWarning);
-      return {
-        ...this.inspect(group.executionId, task.taskId),
-        ...(completionAggregate ? { completionAggregate } : {}),
-        ...(warnings.length ? { durabilityWarning: warnings.join("\n") } : {}),
-      };
-    } catch (error) {
-      const cancelledWhileWaiting = !pending.acquired && pending.abort.signal.aborted;
-      // #682: a request whose attachment is gone (owner transition) touches
-      // nothing — no activity, no task state, no save — so the next owner's
-      // widget and records never see it. Its durable outcome was finalized
-      // on the original attachment by the transition (or nothing was recorded).
-      if (this.groups.get(group.executionId) !== group) throw error;
-      if (cancelledWhileWaiting && pending.cancellationRecorded) throw error;
-      if (command.status !== "failed") {
-        command.status = "failed";
-        command.error = messageOf(error);
-      }
-      if (cancelledWhileWaiting) {
-        // The request was cancelled before it ever entered the source
-        // workspace: nothing landed, so keep the pre-merge state and record a
-        // clear no-landing outcome instead of implying a merge or checkpoint.
-        task.summary = "Force-merge was cancelled while waiting for source workspace access; no checkpoint landed and the main workspace is unchanged.";
-        this.addActivity(task, "force_merge", task.summary);
-        task.error = undefined;
-      } else {
-        if (task.state !== "conflicted" && task.state !== "landed") transitionTask(group, task, "paused_recoverable", "error");
-        task.error = messageOf(error);
-      }
-      await this.save(group);
-      throw error;
-    } finally {
-      release?.();
-      this.updateIndicator();
-    }
+    this.signalActivityReadiness();
   }
 
   /**
@@ -4903,7 +4273,7 @@ export class BackgroundExecutionController {
    * calls). Omitted callers predate the model/user split and keep the
    * notifying default.
    */
-  async markClean(input?: {
+  markClean(input?: {
     actor?: SubtaskWakeActor;
     /**
      * #682: optional trusted per-call lifecycle guard (see
@@ -4916,218 +4286,7 @@ export class BackgroundExecutionController {
      */
     effectGuard?: ControllerEffectGuard;
   }): Promise<BackgroundMarkCleanResult> {
-    const actor: SubtaskWakeActor = input?.actor ?? "user";
-    const effectGuard = input?.effectGuard;
-    requireEffectGuard(effectGuard, EFFECT_GUARD_MARK_CLEAN_REVOKED);
-    this.refuseMarkCleanDuringLifecycle();
-    // Owner epoch this call is admitted under, captured BEFORE it may wait
-    // behind an earlier clearance: waiting never transfers authority to
-    // whichever owner happens to be attached when the wait ends.
-    const epoch = this.detachEpoch;
-    // #682: clearances are serialized. Each call snapshots and validates only
-    // after every earlier call fully committed or refused, so two calls can
-    // never both clear one exact gate, and a later call validates any
-    // successor gate installed meanwhile itself.
-    const previous = this.markCleanTail;
-    let finished!: () => void;
-    const tail = new Promise<void>((resolveTail) => { finished = resolveTail; });
-    this.markCleanTail = tail;
-    try {
-      await previous;
-      return await this.markCleanSerialized(actor, epoch, effectGuard);
-    } finally {
-      finished();
-    }
-  }
-
-  /** Fixed refusals while shutdown or an owner transition (detach, restore) is in flight. */
-  private refuseMarkCleanDuringLifecycle(): void {
-    if (this.shuttingDown) throw new Error(SHUTDOWN_MARK_CLEAN_REFUSAL);
-    if (this.ownerTransitionInFlight()) throw new Error(OWNER_TRANSITION_MARK_CLEAN_REFUSAL);
-  }
-
-  private async markCleanSerialized(actor: SubtaskWakeActor, epoch: number, effectGuard?: ControllerEffectGuard): Promise<BackgroundMarkCleanResult> {
-    this.refuseMarkCleanDuringLifecycle();
-    // Exact gate entries this call validates, read only while its admitting
-    // owner is still attached. Only those entries — and only while that owner
-    // is still attached — may be cleared.
-    if (!this.ownerEpochCurrent(epoch)) throw new Error(OWNER_TRANSITION_MARK_CLEAN_REFUSAL);
-    // #682: a guarded caller revoked while it waited behind an earlier clearance.
-    requireEffectGuard(effectGuard, EFFECT_GUARD_MARK_CLEAN_REVOKED);
-    const entries = this.conflictGates.entries();
-    if (entries.length === 0) return { cleared: false, paths: [] };
-    // #781: the store holds one gate per source root. If this owner also holds a
-    // distinct same-root sibling that could never be installed, clearing the
-    // installed gate would silently release the sibling's block, and the
-    // sibling's own conflict was never validated here. Refuse the whole call:
-    // nothing is validated, cleared, or saved.
-    const heldSibling = entries.map((entry) => this.omittedSiblingGateForRoot(entry.gate.sourceRoot))
-      .find((gate): gate is BackgroundConflictGate => gate !== undefined);
-    if (heldSibling !== undefined) {
-      throw new Error(`MarkClean refused: ${heldSibling.sourceRoot} also carries a persisted conflict gate (task ${heldSibling.taskId}) this session could not install, so clearing the installed gate would release an unvalidated block. Resolve that record's conflict, then restart so both gates are enforced; no gate was cleared.`);
-    }
-    // #25 multi-target: validate every outstanding gate before releasing any —
-    // one unresolved target must never clear another target's block. The
-    // single-gate message and behavior are unchanged; with several gates each
-    // dirty root is named so the remaining work stays actionable. #154: the
-    // unresolved-marker/sidecar scan itself lives in ./conflict-gate-store.
-    const dirty = await this.conflictGates.unresolvedReasons(entries);
-    await this.input.faults?.markCleanValidated?.({ kind: "mark_clean" });
-    // #682 owner lifecycle: validation awaited the filesystem. If the owner
-    // changed meanwhile (detach, restore), the store, groups, and durable
-    // associations now belong to the next owner — possibly with a same-root
-    // successor gate whose markers were never validated. Refuse without
-    // touching any of it; nothing this call validated was committed.
-    if (this.shuttingDown) throw new Error(SHUTDOWN_MARK_CLEAN_REFUSAL);
-    if (!this.ownerEpochCurrent(epoch)) throw new Error(OWNER_TRANSITION_MARK_CLEAN_REFUSAL);
-    // #682: likewise a guarded caller revoked during validation; nothing it
-    // validated is committed. No await follows before the commit below.
-    requireEffectGuard(effectGuard, EFFECT_GUARD_MARK_CLEAN_REVOKED);
-    if (dirty.length > 0) {
-      throw new Error(`Conflict markers remain in: ${dirty.join("; ")}`);
-    }
-    // A same-owner successor installed (or a concurrent markClean clearing)
-    // after the snapshot is not this call's validated gate: skip it.
-    const validated = entries.filter((entry) => this.conflictGates.isCurrent(entry));
-    if (validated.length === 0) return { cleared: false, paths: [] };
-    // #682: a force-merge installs its gate as soon as markers exist, then
-    // still records its conflicted outcome (checkpoint, save, publication,
-    // wake). Its gate cannot be cleared until that creating operation has
-    // settled; refuse promptly instead of waiting here.
-    if (validated.some(({ gate }) => this.pendingForceMerges.get(gate.taskId)?.gateChanges?.created.includes(gate) === true)) {
-      throw new Error(FORCE_MERGE_SETTLING_MARK_CLEAN_REFUSAL);
-    }
-    // Irreversible boundary: committing validated clearance mutates task
-    // state, durable records, the parent baseline, and the gates. Registered
-    // in this same synchronous turn as the shutdown/epoch checks above, so
-    // shutdown and any owner transition drain the commit under this owner
-    // before cleanup, final persistence, or reuse.
-    const changes: OwnerGateChanges = { created: [], cleared: [] };
-    this.activeClearances.add(changes);
-    const commit = this.commitMarkClean(validated, actor, changes);
-    void commit.then(() => this.activeClearances.delete(changes), () => this.activeClearances.delete(changes));
-    return this.trackOwnerCommit(commit);
-  }
-
-  /** Commit clearance of exactly the validated, still-current gate entries (see markClean). */
-  private async commitMarkClean(entries: ConflictGateEntry[], actor: SubtaskWakeActor, changes: OwnerGateChanges): Promise<BackgroundMarkCleanResult> {
-    const clearedPaths: string[] = [];
-    const cleared: ConflictGateEntry[] = [];
-    for (const entry of entries) {
-      const { gate, release } = entry;
-      // Re-check per entry: an earlier iteration awaited, and a concurrent
-      // same-owner markClean may have cleared this exact gate meanwhile.
-      if (!this.conflictGates.isCurrent(entry)) continue;
-      const group = this.groups.get(gate.executionId);
-      const task = group?.tasks.find((candidate) => candidate.taskId === gate.taskId);
-      if (task) {
-        if (task.conflictCandidate && task.conflictCandidate.manifestPath === gate.manifestPath) {
-          task.manualLandingBase = task.conflictCandidate.commitSha;
-          delete task.conflictCandidate;
-        }
-        transitionTask(group!, task, "landed", "conflict");
-        task.summary = "Conflict resolution was validated and marked landed.";
-        task.updatedAt = new Date().toISOString();
-        try {
-          await this.save(group!);
-        } catch (error) {
-          // A later gate's prerequisite is not a follow-up to its clearance.
-          // Preserve the refusal without hiding earlier irreversible releases.
-          if (!cleared.length) throw error;
-          const released = cleared.map(({ gate }) => gate.taskId).join(", ");
-          throw new Error(`Conflict gates already cleared for ${released}. Durability warning: clearance incomplete; ${gate.taskId} was not released. ${messageOf(error)}`, { cause: error });
-        }
-      }
-      // #25: same-directory identity guard as checkpointParent — a conflict
-      // gate on a foreign target must not merge that repository's files into
-      // the parent review baseline.
-      // #175: with the landed-change review policy on (and automatic primary
-      // review on), the resolved landed diff also remains in the primary
-      // review window here (no selective checkpoint after clearance): the
-      // resolution is unreviewed evidence, while the gate plus the #175
-      // review-readiness blocker kept the unresolved markers out of review
-      // until clearance. Only the post-resolution landed state is exposed.
-      if (!this.reviewLandedChangesEnabled()) {
-        const baseline = activeExchangeBaseline(this.parentReviewState());
-        await this.checkpointParent(this.parentReviewState().reviewWindow?.id, baseline,
-          baseline?.kind === "snapshot" ? baseline.snapshot : undefined,
-          gate.sourceRoot, gate.paths, { executionId: gate.executionId, taskId: gate.taskId }, { reviewed: true }, true);
-      }
-      // Forget and release only this exact validated entry; a successor gate
-      // on the same root keeps both its bookkeeping and its block. Only an
-      // entry this call actually removed is reported as cleared or announced.
-      if (!this.conflictGates.deleteIfCurrent(entry)) continue;
-      release();
-      changes.cleared.push(gate);
-      cleared.push(entry);
-      clearedPaths.push(...gate.paths);
-    }
-    if (cleared.length === 0) return { cleared: false, paths: [] };
-    // #682: every validated gate of this session is released by now, so any
-    // holder still overlapping a cleared root belongs to another owner. Record
-    // only that such a gate was active at clearance (existence only — never the
-    // other holder's task, path, or reason, and no claim about queued work).
-    const foreignHeldRoots = new Set(cleared
-      .filter(({ gate }) => this.conflictGates.blockedState(gate.sourceRoot).foreign)
-      .map(({ key }) => key));
-    const warnings: string[] = [];
-    try {
-      await this.publishAssociations();
-    } catch (error) {
-      warnings.push(durabilityFailure("Conflict gate clearance committed; associations not durably recorded", error));
-    }
-    const completionAggregates: BackgroundMarkCleanAggregate[] = [];
-    for (const { key, gate } of cleared) {
-      const group = this.groups.get(gate.executionId);
-      const task = group?.tasks.find((candidate) => candidate.taskId === gate.taskId);
-      if (task) {
-        this.addActivity(task, "landed", foreignHeldRoots.has(key)
-          ? "Conflict resolution validated; this session's conflict gate was cleared. Another overlapping conflict gate was still active at clearance."
-          : "Conflict resolution validated; queued landing attempts released.");
-        try {
-          await this.save(group!);
-        } catch (error) {
-          warnings.push(durabilityFailure(`Conflict gate cleared for ${task.taskId}; completion activity not durably recorded`, error));
-        }
-        // #117: a model tool call's direct result already confirms each
-        // validated landing, so its completion wake is suppressed and the group
-        // aggregate is folded into this result instead.
-        if (isToolResultConfirmedCompletionWake("completion", actor)) {
-          // #117 review fix: same watch housekeeping as the delivered wake
-          // path — folding the aggregate into this result never leaves a stale
-          // checkpoint armed or queued for this group.
-          this.wakes.suppressWake(task, "completion", { group: group!, task }, "replaced");
-          const runtime = finalRuntime(task.state, taskTiming(task).totalMs);
-          completionAggregates.push({
-            executionId: group!.executionId,
-            taskId: task.taskId,
-            ...(runtime ? { runtime } : {}),
-            aggregate: [
-              ...finalRuntimeLines(task.state, taskTiming(task).totalMs),
-              this.completionAggregateFor(group!, task),
-            ].join("\n"),
-          });
-        } else {
-          await this.wake(task, "completion", `Task ${task.taskId} conflict resolution was validated and landed.`);
-        }
-      }
-    }
-    this.updateIndicator();
-    return {
-      cleared: true, paths: clearedPaths,
-      ...(completionAggregates.length ? { completionAggregates } : {}),
-      ...(warnings.length ? { durabilityWarning: warnings.join("\n") } : {}),
-    };
-  }
-
-  /**
-   * #117: the group aggregate a suppressed completion wake would have
-   * conveyed, built by the same shared formatter (subtask-notifications) the
-   * wake path uses, so folded-in tool-result text and delivered wakes cannot
-   * drift.
-   */
-  private completionAggregateFor(group: BackgroundExecutionGroup, task: BackgroundTaskRecord): string {
-    return completionGroupAggregateLines(group, this.schedulingSnapshot(group, task)).join("\n");
+    return this.recovery.markClean(input);
   }
 
   /**
@@ -5140,21 +4299,7 @@ export class BackgroundExecutionController {
    * that task's target, which names its own source root.
    */
   criticalPrompt(gate?: BackgroundConflictGate): string | undefined {
-    return this.formatConflictPrompt(gate ? [gate] : this.conflictGates.list());
-  }
-
-  private formatConflictPrompt(gates: BackgroundConflictGate[]): string | undefined {
-    if (gates.length === 0) return undefined;
-    return [
-      "CRITICAL REVIEW-GATE WORKSPACE CONFLICT:",
-      ...gates.flatMap((target) => [
-        `Execution ${target.executionId}, task ${target.taskId} materialized merge conflicts in the source workspace ${target.sourceRoot}.`,
-        `Conflicted paths: ${target.paths.join(", ")}.`,
-        `Gate detail: ${target.reason}`,
-      ]),
-      "Automatic task landings into these targets are blocked. Resolve these files now, verify each workspace, then call SubtasksMarkClean.",
-      "Do not claim any of these workspaces is clean or continue unrelated source mutations while a gate remains active.",
-    ].join("\n");
+    return conflictGatePrompt(gate ? [gate] : this.conflictGates.list());
   }
 
   /**
@@ -5176,7 +4321,7 @@ export class BackgroundExecutionController {
     if (this.detachEpoch !== epoch || this.groups.get(group.executionId) !== group || !group.tasks.includes(task)) {
       return { resolved: false, reason: "the resolved force-merge target is no longer attached" };
     }
-    const conflictPrompt = this.formatConflictPrompt(this.conflictGates.blockingGates(group.cwd));
+    const conflictPrompt = conflictGatePrompt(this.conflictGates.blockingGates(group.cwd));
     return {
       resolved: true,
       executionId: group.executionId,
@@ -5202,15 +4347,9 @@ export class BackgroundExecutionController {
       // Quiesce force-merges that are waiting for source workspace access so
       // shutdown cannot hang behind another mutation or conflict gate. Each
       // signal is independent: one refusal must not skip the other workers.
-      for (const pending of [...this.pendingForceMerges.values()]) {
-        try {
-          pending.abort.abort(new Error(
-            "Force-merge cancelled: the application is shutting down while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.",
-          ));
-        } catch (error) {
-          this.recordShutdownFailure(error);
-        }
-      }
+      this.recovery.cancelAll(new Error(
+        "Force-merge cancelled: the application is shutting down while the merge waited for source workspace access; no checkpoint landed and the main workspace is unchanged.",
+      ), (error) => this.recordShutdownFailure(error));
       for (const group of this.groups.values()) {
         for (const task of group.tasks) {
           if (!isActiveTaskState(task.state)) continue;
@@ -5225,7 +4364,7 @@ export class BackgroundExecutionController {
         await attempt(() => this.save(group));
       }
       await this.dispatch.stopAll("session_shutdown", (error) => this.recordShutdownFailure(error));
-      await Promise.allSettled([...this.pendingForceMerges.values()].map((pending) => pending.done));
+      await this.recovery.settled();
       // #682: a markClean already committing validated clearance settles under
       // this owner before cleanup and final persistence, so a cleared gate is
       // never left installed (and persisted) for a group cleanup then removes.
@@ -5292,8 +4431,8 @@ export class BackgroundExecutionController {
       // references is never retired: the gate and its recovery stay intact.
       const settled = group.tasks.filter((task) =>
         (task.state === "landed" || task.state === "reported")
-        && !this.gateForTask(group.executionId, task.taskId));
-      const allSettledAndUngated = () => settled.length === group.tasks.length && !this.gateForGroup(group);
+        && !this.conflictGates.forTask(group.executionId, task.taskId));
+      const allSettledAndUngated = () => settled.length === group.tasks.length && !this.conflictGates.forExecution(group.executionId);
       for (const task of settled) {
         // #126 correction: a landed salvage whose provenance names untransferred
         // ambiguous paths keeps its wave root so the source bytes — not merely
@@ -5399,7 +4538,7 @@ export class BackgroundExecutionController {
       if (supersededRestore !== undefined) this.finishOwnerRestore(supersededRestore);
       // #781: an owner-specific hold never outlives its owner. The next owner's
       // restore re-derives them from its own record; nothing is carried over.
-      this.restoreOmittedSiblingGates.clear();
+      this.conflictGates.clearHeld();
     });
   }
 
@@ -5419,7 +4558,7 @@ export class BackgroundExecutionController {
     // force-merge still waiting for the source lease is cancelled (it never
     // enters the workspace), and every operation that already crossed an
     // irreversible boundary is registered to drain below.
-    this.fenceOwnerOperations();
+    this.recovery.fenceOwner();
     this.wakes.clearWatches();
     // #682: settle crossed operations under their ORIGINAL owner before any
     // state is cleared. Ignoring a stale result would not roll back a landing,
@@ -5447,17 +4586,16 @@ export class BackgroundExecutionController {
         const outstandingOwnedWork = [...this.groups.values()]
           .some((group) => group.tasks.some((task) => this.taskOwnsUnsettledWork(task)))
           || [...this.activeTasks.values()].some(({ task }) => this.taskOwnsUnsettledWork(task));
-        const outstandingIntent = this.dispatch.runningTaskIds().length > 0 || this.pendingForceMerges.size > 0
+        const outstandingIntent = this.dispatch.runningTaskIds().length > 0 || this.recovery.mergingTaskIds().length > 0
           || this.continuationAdmissions.size > 0 || this.startAdmissions > 0
           || [...this.groups.values()].some((group) => group.tasks.some((task) =>
             task.state !== "queued" && isActiveTaskState(task.state) && !this.dispatch.isRunning(task.taskId)));
         this.groups.clear();
         this.activeTasks.clear();
-        this.pendingForceMerges.clear();
         // #682: crossed clearances were drained above; calls still queued or
         // validating belong to the detached owner and refuse on their epoch,
         // so the next owner's clearances never wait behind them.
-        this.markCleanTail = Promise.resolve();
+        this.recovery.forgetOwner();
         this.censusRevision += 1;
         this.journal.forgetAll();
         // Issue #222: no pending launch-notice gate survives detach; a later
@@ -5827,75 +4965,8 @@ export class BackgroundExecutionController {
     this.conflictGates.install(gate);
   }
 
-  /** The outstanding gate for one execution group, if any (at most one per group). */
-  private gateForGroup(group: BackgroundExecutionGroup): BackgroundConflictGate | undefined {
-    // #781: a same-root sibling this owner could not install still protects its
-    // group exactly as an installed gate does — it is never retired or cleaned.
-    return this.conflictGates.forExecution(group.executionId)
-      ?? [...this.restoreOmittedSiblingGates.values()].find((gate) => gate.executionId === group.executionId);
-  }
-
-  /** The outstanding gate for one exact task, if any. */
-  private gateForTask(executionId: string, taskId: string): BackgroundConflictGate | undefined {
-    return this.conflictGates.forTask(executionId, taskId)
-      ?? this.omittedSiblingGateForTask(executionId, taskId);
-  }
-
-  /** #781: the owner-held same-root sibling gate for one exact task, if any. */
-  private omittedSiblingGateForTask(executionId: string, taskId: string): BackgroundConflictGate | undefined {
-    return [...this.restoreOmittedSiblingGates.values()]
-      .find((gate) => gate.executionId === executionId && gate.taskId === taskId);
-  }
-
-  /** #781: an owner-held same-root sibling gate blocking this source root. */
-  private omittedSiblingGateForRoot(sourceRoot: string): BackgroundConflictGate | undefined {
-    const key = resolve(sourceRoot);
-    return [...this.restoreOmittedSiblingGates.values()].find((gate) => resolve(gate.sourceRoot) === key);
-  }
-
   private parentReviewState(): ReviewGateState {
     return this.input.parentReview?.state() ?? this.input.state;
-  }
-
-  /** #175: the landed-change review policy ledger (./parent-checkpoint-ledger)
-   *  owns the parent-checkpoint invariants; these remain the single delegate
-   *  seam for the staying force-merge/mark-clean transactions and tests. */
-  private reviewLandedChangesEnabled(): boolean {
-    return this.ledger.reviewLandedChangesEnabled();
-  }
-
-  /** #175: establish the subtask-review status of this task's landing
-   *  outcome from its settled result, optionally qualified by an explicit
-   *  force-merge landing source. */
-  private landedReviewStatus(
-    task: BackgroundTaskRecord,
-    forceMergeSource?: ForceMergeLandingSource,
-  ): LandedReviewStatus {
-    return landedReviewStatusOf(task.result?.taskResults[0], forceMergeSource);
-  }
-
-  private async preTaskParentChanges(sourceRoot: string): Promise<Map<ReviewCheckpointDescriptor, Set<string>>> {
-    return this.ledger.preTaskParentChanges(sourceRoot);
-  }
-
-  private async landingParentGuard(
-    sourceRoot: string,
-    admission: WorkspaceSnapshot | Map<ReviewCheckpointDescriptor, Set<string>> | undefined,
-  ): Promise<Map<ReviewCheckpointDescriptor, Set<string>> | undefined> {
-    return this.ledger.landingParentGuard(sourceRoot, admission);
-  }
-
-  private async checkpointParent(
-    reviewWindowId: number | undefined,
-    taskBaseline: ReviewBaseline | undefined,
-    before: WorkspaceSnapshot | Map<ReviewCheckpointDescriptor, Set<string>> | undefined,
-    sourceRoot: string,
-    landedPaths: string[],
-    faultContext: BackgroundFaultContext = {},
-    landedReview?: LandedReviewStatus,
-    conflictResolution = false,
-  ): Promise<void> {
-    return this.ledger.checkpointParent(reviewWindowId, taskBaseline, before, sourceRoot, landedPaths, faultContext, landedReview, conflictResolution);
   }
 
   /**
@@ -6123,8 +5194,7 @@ export class BackgroundExecutionController {
    * Finding 14: wake eligibility, lanes, and delivery shapes are policy owned
    * by ./subtask-notifications; ./wake-delivery sequences the fault seam,
    * watch housekeeping (retireWakeWatch), persistence-aware snapshots, and
-   * delivery. This delegate keeps the single controller-side wake identity
-   * used by every lifecycle and command path.
+   * delivery. Recovery commands use the same delivery service directly.
    */
   private async wake(
     task: BackgroundTaskRecord,
@@ -6187,7 +5257,7 @@ export class BackgroundExecutionController {
    * PIDs or processes.
    */
   private taskOwnsUnsettledWork(task: BackgroundTaskRecord): boolean {
-    return taskOwnsUnsettledWork(task, this.dispatch.isRunning(task.taskId), this.pendingForceMerges.has(task.taskId));
+    return taskOwnsUnsettledWork(task, this.dispatch.isRunning(task.taskId), this.recovery.isMerging(task.taskId));
   }
 
   /** Acquire/release one task's owned-work token to match its unsettled ownership. */
@@ -6202,7 +5272,7 @@ export class BackgroundExecutionController {
 
   /** True while this task is admitted/running activity (not merely unsettled cleanup). */
   private taskHasActiveIntent(task: BackgroundTaskRecord): boolean {
-    return taskHasActiveIntent(task, this.pendingForceMerges.has(task.taskId));
+    return taskHasActiveIntent(task, this.recovery.isMerging(task.taskId));
   }
 
   /**
@@ -6416,10 +5486,6 @@ async function continuationEntryId(task: BackgroundTaskRecord): Promise<string |
   const operation = await readOperationRecord(join(await realpath(waveRoot), "artifacts", taskId, "operation.json"));
   if (operation.operationId !== operationId) return undefined;
   return operation.assignments.at(-1)?.entryId;
-}
-
-function durabilityFailure(effect: string, error: unknown): string {
-  return `${effect}. Durability warning: follow-up persistence failed. Do not resend; inspect state before recovery. ${messageOf(error)}`;
 }
 
 function messageOf(error: unknown): string {

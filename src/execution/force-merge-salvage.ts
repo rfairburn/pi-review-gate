@@ -6,9 +6,8 @@
  * by reference and never cached, and the only group-derived input — the
  * sibling tasks that share a wave's private repository and can therefore
  * contest ref ownership — arrives as an explicit parameter from the caller.
- * The force-merge and mark-clean transactions that consume them remain in the
- * controller (finding-13 boundary: a single transaction over lease, gate,
- * save, publish, parent checkpoint, and wake state).
+ * The force-merge and mark-clean transactions that consume them live in
+ * ./recovery-commands.
  */
 import { realpathSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";

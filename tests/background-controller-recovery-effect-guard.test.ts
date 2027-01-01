@@ -44,6 +44,7 @@ import {
 } from "../src/execution/background-controller";
 import { readGroup } from "../src/execution/background-group-store";
 import type { ConflictGate, ConflictGateStore } from "../src/execution/conflict-gate-store";
+import type { RecoveryCommands } from "../src/execution/recovery-commands";
 import { sourceMutationCoordinator } from "../src/execution/source-mutation-lease";
 import { setupInterruptedMergeTask, waitFor } from "./helpers/background-controller-fixtures";
 
@@ -166,7 +167,7 @@ function gate(sourceRoot: string, executionId: string, taskId: string, reason: s
 const store = (controller: BackgroundExecutionController) => (controller as unknown as { conflictGates: ConflictGateStore }).conflictGates;
 const installGate = (controller: BackgroundExecutionController, value: ConflictGate) =>
   (controller as unknown as { setConflictGate: (gate: ConflictGate) => void }).setConflictGate(value);
-const pendingMerges = (controller: BackgroundExecutionController) => (controller as unknown as { pendingForceMerges: Map<string, unknown> }).pendingForceMerges;
+const recoveryOf = (controller: BackgroundExecutionController) => (controller as unknown as { recovery: RecoveryCommands }).recovery;
 
 const MERGE_ATTEMPT = /Interrupt-with-merge is attempting/;
 const ownerCommits = (controller: BackgroundExecutionController) => (controller as unknown as { ownerCommits: Set<Promise<void>> }).ownerCommits;
@@ -204,7 +205,7 @@ test("ForceMerge: a caller revoked while waiting for the source lease never cros
     assert.equal(command?.status, "failed");
     assert.equal(command?.error, EFFECT_GUARD_FORCE_MERGE_REVOKED);
     assert.equal((await durableCommand(started.root, taskId, "force-guarded"))?.status, "failed", "and that outcome is durable");
-    assert.equal(pendingMerges(controller).has(taskId), false);
+    assert.equal(recoveryOf(controller).isMerging(taskId), false);
     assert.equal(sourceMutationCoordinator.blocked(root).blocked, false, "the lease was released");
 
     // Control: an unguarded (Pi) force-merge of the same task lands.
@@ -247,7 +248,7 @@ test("ForceMerge: a caller whose request signal aborts while queued for the sour
     // The lease is still held: the request must settle on its own.
     await assert.rejects(merge, { message: EFFECT_GUARD_FORCE_MERGE_REVOKED });
     assert.equal(checks, 5, "no crossing check ran");
-    assert.equal(pendingMerges(controller).has(taskId), false, "the pending merge was removed");
+    assert.equal(recoveryOf(controller).isMerging(taskId), false, "the pending merge was removed");
     const task = controller.inspect(started.executionId, taskId).tasks[0]!;
     assert.equal(task.state, "interrupted");
     assert.equal(task.commands.find((candidate) => candidate.instructionId === "force-signal")?.status, "failed");
@@ -312,7 +313,7 @@ test("ForceMerge: a caller current through the crossing lands even when revoked 
     const internals = controller as unknown as { save(group: unknown): Promise<unknown> };
     const save = internals.save.bind(controller);
     internals.save = async (group: unknown) => {
-      if ((pendingMerges(controller).get(taskId) as { acquired?: boolean } | undefined)?.acquired === true && !revokedAfterCrossing) {
+      if (recoveryOf(controller).crossedGateChanges().length === 1 && !revokedAfterCrossing) {
         revokedAfterCrossing = true;
         active.revoke();
       }
@@ -372,7 +373,7 @@ test("Interrupt: a revoked caller records nothing; an admitted interrupt_with_me
     assert.equal(settled.activity.some((event) => MERGE_ATTEMPT.test(event.message)), false, "no merge attempt is recorded in memory");
     const persisted = (await readGroup(started.root)).group.tasks.find((candidate) => candidate.taskId === taskId)!;
     assert.equal(persisted.activity.some((event) => MERGE_ATTEMPT.test(event.message)), false, "nor durably");
-    assert.equal(pendingMerges(controller).has(taskId), false);
+    assert.equal(recoveryOf(controller).isMerging(taskId), false);
     await assert.rejects(readFile(join(root, "draft.txt"), "utf8"), /ENOENT/, "nothing landed");
 
     // Control: the stopped task is still recoverable by an unguarded force-merge.

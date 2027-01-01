@@ -24,6 +24,7 @@ const fixtureGit = (cwd: string, ...args: string[]): Promise<string> =>
 
 import { BackgroundExecutionController } from "../src/execution/background-controller";
 import { ownedTaskArchiveIsPositivelyAbsent } from "../src/execution/background-group-store";
+import type { ConflictGateStore } from "../src/execution/conflict-gate-store";
 import type { ExecutionRestoreResult } from "../src/execution/restore-reconciliation";
 import { captureWaveBase } from "../src/execution/wave-repository";
 import { createWorkerWorktree } from "../src/execution/wave-worktrees";
@@ -878,8 +879,8 @@ test("two distinct same-root gates stay an owner hold that protects their work, 
     assert.ok(result.recovery.reasons.some((reason) => reason.code === "gate-collapsed"),
       "the gate the one-per-root store could not install is reported, not dropped");
     assert.equal(result.associations.conflictGates?.length, 2, "both gate records survive for this owner");
-    const holds = (controller as unknown as { restoreOmittedSiblingGates: Map<string, unknown> }).restoreOmittedSiblingGates;
-    assert.equal(holds.size, 1, "the omitted sibling stays an owner-specific hold, not a discarded record");
+    const store = (controller as unknown as { conflictGates: ConflictGateStore }).conflictGates;
+    assert.equal(store.heldForRoot(sourceRoot)?.taskId, "task-sibling", "the omitted sibling stays an owner-specific hold, not a discarded record");
 
     // Shutdown/cleanup protection: the sibling's group is entirely settled and
     // carries no live gate, so only the hold can keep it intact.
@@ -896,7 +897,7 @@ test("two distinct same-root gates stay an owner hold that protects their work, 
     await assert.rejects(() => controller!.markClean(), /MarkClean refused/);
 
     await controller.detach();
-    assert.equal(holds.size, 0, "an owner-specific hold never outlives its owner");
+    assert.equal(store.heldForRoot(sourceRoot), undefined, "an owner-specific hold never outlives its owner");
   } finally {
     await controller?.detach().catch(() => undefined);
   }
@@ -974,8 +975,8 @@ test("a replacing restore drops the outgoing owner's sibling holds instead of me
     controller = controllerFor(workspaceRoot, notifications);
     const first = await controller.restore(persisted);
     assert.equal(first.recovery.reasons.filter((reason) => reason.code === "gate-collapsed").length, 1);
-    const holds = (controller as unknown as { restoreOmittedSiblingGates: Map<string, unknown> }).restoreOmittedSiblingGates;
-    assert.equal(holds.size, 1, "the first owner holds the gate its store could not install");
+    const store = (controller as unknown as { conflictGates: ConflictGateStore }).conflictGates;
+    assert.equal(store.heldForRoot(sourceRoot)?.taskId, "task-sibling", "the first owner holds the gate its store could not install");
     await assert.rejects(() => controller!.markClean(), /MarkClean refused/);
 
     // A replacing restore on the SAME controller, with no explicit detach in
@@ -984,7 +985,7 @@ test("a replacing restore drops the outgoing owner's sibling holds instead of me
     const second = await controller.restore({ ...persisted, waveRoots: [installedWave], bundles: [settledTask("task-installed", installedWave).bundle!], conflictGates: [gateInstalled] });
     assert.equal(second.recovery.complete, true, "this owner's own record carries no collapse");
     assert.deepEqual(second.recovery.reasons.filter((reason) => reason.code === "gate-collapsed"), []);
-    assert.equal(holds.size, 0, "the outgoing owner's sibling hold never carries into the replacing owner");
+    assert.equal(store.heldForRoot(sourceRoot), undefined, "the outgoing owner's sibling hold never carries into the replacing owner");
 
     // The hazard: had that hold survived, this owner's clearance would refuse
     // on the outgoing owner's task.

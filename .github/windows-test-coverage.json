@@ -168,6 +168,13 @@
         }
       ]
     },
+    "tests/ownership-lifetime.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Manual recovery commands and ownership handoff.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/arch-background.test.ts": {
       "triage": "a",
       "reason": "Background persistence, dispatch and recovery run in full on Windows.",

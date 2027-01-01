@@ -11,6 +11,7 @@ import { BackgroundExecutionController, type BackgroundExecutionGroup } from "..
 import { readGroup, serializeGroupSnapshot, writeGroupSnapshot } from "../src/execution/background-group-store";
 import { inspectOperation } from "../src/execution/operation-actions";
 import { createIncident, createReattachmentBundle, operationOwnershipStatus, readOperationRecord, writeOperationRecord, type ReattachmentBundle } from "../src/execution/operation-record";
+import type { RecoveryCommands } from "../src/execution/recovery-commands";
 import { transitionTaskState } from "../src/execution/task-state";
 import { createTestSignedManifest } from "../src/execution/wave-landing";
 import { createState } from "../src/state";
@@ -301,7 +302,7 @@ test("recovery reserves continuation admission against overlapping continuations
   const controller = f.controller as unknown as {
     recoverTaskAssociation: (group: BackgroundExecutionGroup, task: BackgroundExecutionGroup["tasks"][number], bundle?: ReattachmentBundle) => Promise<void>;
     continuationAdmissions: Set<string>;
-    pendingForceMerges: Map<string, unknown>;
+    recovery: RecoveryCommands;
   };
   const recover = controller.recoverTaskAssociation.bind(f.controller);
   try {
@@ -333,7 +334,7 @@ test("recovery reserves continuation admission against overlapping continuations
     await assert.rejects(request("overlapping-implicit-continuation"), /continuation admission in progress/);
     await assert.rejects(request("overlapping-explicit-continuation", f.bundle), /continuation admission in progress/);
     await assert.rejects(force("overlapping-force"), /continuation admission in progress/);
-    assert.equal(controller.pendingForceMerges.size, 0);
+    assert.equal(controller.recovery.mergingTaskIds().length, 0);
     assert.equal(f.controller.inspect(f.started.executionId).tasks[0]!.commands.length, 0);
     release!();
     const admitted = (await first).tasks[0]!;
@@ -351,7 +352,7 @@ test("recovery reserves continuation admission against overlapping continuations
     // materializer fault; the clean-only refusal no longer exists.
     const merging = assert.rejects(force("force-wins-admission"), /Injected materializer PREPARATION failure/);
     await forceVerifying;
-    assert.ok(controller.pendingForceMerges.has(f.taskId));
+    assert.ok(controller.recovery.isMerging(f.taskId));
     await assert.rejects(request("continue-during-force"), /force-merge in progress/);
     assert.equal(controller.continuationAdmissions.size, 0);
     release!();
@@ -360,7 +361,7 @@ test("recovery reserves continuation admission against overlapping continuations
     assert.equal(stopped.pendingContinuation, undefined);
     assert.equal(stopped.commands.filter((command) => command.action === "continue").length, 1);
     assert.equal(stopped.commands.find((command) => command.action === "continue")?.status, "failed");
-    assert.equal(controller.pendingForceMerges.size, 0);
+    assert.equal(controller.recovery.mergingTaskIds().length, 0);
     assert.equal(await readFile(f.calls, "utf8"), calls);
     assert.equal(await readFile(join(f.root, "base.txt"), "utf8"), "parent\n");
     assert.equal(await git(f.root, "rev-parse", "HEAD"), f.head);

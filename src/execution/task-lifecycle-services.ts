@@ -1,9 +1,8 @@
 /**
  * Narrow per-kind lifecycle capability types for the extracted task runners
- * (research / in-place / wave), #237. Types only — every capability is
- * implemented live by the background controller, whose durable state
- * (groups/task records, save/steering tails, command transitions, gate
- * installation) never leaves it, or by ./worker-dispatch for runs and leases.
+ * (research / in-place / wave), #237. Types only — the background controller
+ * wires runners to live services, including ./worker-dispatch for runs and
+ * leases and the conflict gate store shared with recovery commands.
  * Capability objects hold no state and are never cached by the runners: the
  * narrow interfaces exist so each runner receives exactly the authority it uses
  * (no universal host bag), while all mutable truth stays with its owner.
@@ -121,14 +120,17 @@ export interface LifecycleLiveControl {
 /**
  * Post-landing tolerated bookkeeping (finding 2): a failed step after a
  * successful landing can never regress the landed outcome; the failure is
- * recorded as activity/diagnostic instead.
+ * recorded as activity/diagnostic instead. `onFailure` runs first, for a caller
+ * that also reports the failed step in its own result.
  */
 export interface LifecycleBookkeeping {
-  tolerate(task: BackgroundTaskRecord, step: string, run: () => Promise<unknown>, outcome?: "landed" | "conflicted"): Promise<void>;
+  tolerate(
+    task: BackgroundTaskRecord, step: string, run: () => Promise<unknown>,
+    outcome?: "landed" | "conflicted", onFailure?: (step: string, error: unknown) => void,
+  ): Promise<void>;
 }
 
-/** #25/#154 conflict-gate orchestration for wave landings (install stays the
- * single controller fence; gate reads project live store contents). */
+/** #25/#154 Wave landings install gates through the controller and read the live store. */
 export interface LifecycleGates {
   install(gate: ConflictGate): void;
   gateForTask(executionId: string, taskId: string): ConflictGate | undefined;

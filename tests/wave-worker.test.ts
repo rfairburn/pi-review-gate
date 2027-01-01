@@ -10,6 +10,7 @@ import { createTaskInstructionEvidenceRecorder, runWaveWorker, resumeWaveWorker,
 import { normalizeConfig, resolvedWorkerResources, type ReviewGateConfig } from "../src/config";
 import { resolve } from "node:path";
 import { createCommittedRepository } from "./helpers/repository-copies";
+import { afterExecutorPrompt } from "./helpers/worker-executor-script";
 
 // Node reports writeability bits rather than the ACL on Windows. This checks
 // the host's file-mode observation, not Windows access control.
@@ -101,7 +102,7 @@ async function git(args: string[], cwd: string): Promise<string> {
 async function createFakeExecutor(root: string, artifactDir = root): Promise<{ command: string; capture: string }> {
   const command = join(root, "fake-executor.cjs");
   const capture = join(artifactDir, "executor-capture.json");
-  await writeFile(command, [
+  await writeFile(command, afterExecutorPrompt([
     "const fs = require('node:fs');",
     "const path = require('node:path');",
     `const capture = process.env.CAPTURE_PATH || ${JSON.stringify(capture)};`,
@@ -114,7 +115,7 @@ async function createFakeExecutor(root: string, artifactDir = root): Promise<{ c
     "// Output in run-as-binary protocol format",
     "console.log(JSON.stringify({ type: 'session', sessionId: 'test-session-id' }));",
     "console.log(JSON.stringify({ type: 'assistant', text: 'Implemented the change.' }));",
-  ].join("\n"), "utf8");
+  ]), "utf8");
   await chmod(command, 0o755);
   return { command, capture };
 }
@@ -377,10 +378,10 @@ test("wave-worker returns no_changes when executor makes no modifications", asyn
 
     // Create a fake executor that does not modify any files.
     const command = join(root, "no-op-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "console.log(JSON.stringify({ type: 'session', sessionId: 'noc-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'No changes needed.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config: ReviewGateConfig = normalizeConfig({
@@ -957,14 +958,14 @@ test("wave-worker executor runs in effectiveCwd, not worktreeRoot", async () => 
     // Create a fake executor that records its cwd.
     const capturePath = join(root, "cwd-capture.json");
     const command = join(root, "cwd-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "const fs = require('node:fs');",
       `const capturePath = ${JSON.stringify(capturePath)};`,
       "fs.writeFileSync(capturePath, JSON.stringify({ cwd: process.cwd() }));",
       "fs.writeFileSync('worker-output.txt', 'done\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'cwd-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'done' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config: ReviewGateConfig = normalizeConfig({
@@ -1179,7 +1180,7 @@ test("resumeWaveWorker resumes the exact prior session", async () => {
     // Create a fake executor that records the session ID it receives.
     const capturePath = join(root, "resume-capture.json");
     const command = join(root, "resume-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "const fs = require('node:fs');",
       `const capturePath = ${JSON.stringify(capturePath)};`,
       "fs.writeFileSync(capturePath, JSON.stringify({",
@@ -1191,7 +1192,7 @@ test("resumeWaveWorker resumes the exact prior session", async () => {
       "fs.writeFileSync(path.join(process.cwd(), 'correction.txt'), 'corrected\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Applied corrections.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config: ReviewGateConfig = normalizeConfig({
@@ -1273,7 +1274,7 @@ test("resumeWaveWorker uses the configured default without a caller lease and ho
     const captureB = join(root, "capture-b.json");
     const writeExecutor = async (id: string, capturePath: string, marker: string) => {
       const command = join(root, `${id}.cjs`);
-      await writeFile(command, [
+      await writeFile(command, afterExecutorPrompt([
         "const fs = require('node:fs');",
         "const path = require('node:path');",
         `fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({`,
@@ -1283,7 +1284,7 @@ test("resumeWaveWorker uses the configured default without a caller lease and ho
         `fs.writeFileSync(path.join(process.cwd(), ${JSON.stringify(marker)}), 'done\\n');`,
         "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID }));",
         "console.log(JSON.stringify({ type: 'assistant', text: 'Applied corrections.' }));",
-      ].join("\n"), "utf8");
+      ]), "utf8");
       await chmod(command, 0o755);
       return command;
     };
@@ -1399,13 +1400,13 @@ test("resumeWaveWorker correction changes produce replacement sole-base-parent c
 
     // First run executor: writes initial file.
     const firstCommand = join(root, "resume2-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'initial.txt'), 'initial content\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'first-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const firstConfig: ReviewGateConfig = normalizeConfig({
@@ -1443,13 +1444,13 @@ workerResources: { "default": { selection: { source: "external", id: "resume2-fi
 
     // Resume executor: writes different correction file.
     const resumeCommand = join(root, "resume2-correction.cjs");
-    await writeFile(resumeCommand, [
+    await writeFile(resumeCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'correction.txt'), 'corrected content\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Applied corrections.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(resumeCommand, 0o755);
 
     const resumeConfig: ReviewGateConfig = normalizeConfig({
@@ -1535,10 +1536,10 @@ test("resumeWaveWorker unchanged confirmation reports no_changes only when truly
 
     // Create a fake executor that does NOT modify any files (confirmation).
     const command = join(root, "resume3-executor.cjs");
-    await writeFile(command, [
+    await writeFile(command, afterExecutorPrompt([
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'No changes needed, confirming.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(command, 0o755);
 
     const config: ReviewGateConfig = normalizeConfig({
@@ -1562,13 +1563,13 @@ workerResources: { "default": { selection: { source: "external", id: "resume3-ex
 
     // First run: make some changes.
     const firstCommand = join(root, "resume3-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'initial.txt'), 'initial\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'first-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const firstConfig: ReviewGateConfig = normalizeConfig({
@@ -1634,13 +1635,13 @@ workerResources: { "default": { selection: { source: "external", id: "resume3-fi
 
     // First run on the revert worktree: make some changes.
     const revertFirstCommand = join(root, "resume3-revert-first.cjs");
-    await writeFile(revertFirstCommand, [
+    await writeFile(revertFirstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'initial.txt'), 'initial\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'revert-first-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(revertFirstCommand, 0o755);
 
     const revertFirstConfig: ReviewGateConfig = normalizeConfig({
@@ -1677,14 +1678,14 @@ workerResources: { "default": { selection: { source: "external", id: "resume3-re
 
     // Resume executor: deletes the file created in the first run.
     const revertCommand = join(root, "resume3-revert.cjs");
-    await writeFile(revertCommand, [
+    await writeFile(revertCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "const filePath = path.join(process.cwd(), 'initial.txt');",
       "if (fs.existsSync(filePath)) fs.unlinkSync(filePath);",
       "console.log(JSON.stringify({ type: 'session', sessionId: process.env.PI_REVIEW_EXECUTOR_SESSION_ID }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Reverted all changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(revertCommand, 0o755);
 
     const revertConfig: ReviewGateConfig = normalizeConfig({
@@ -1740,13 +1741,13 @@ test("resumeWaveWorker failure paths do not pin accepted refs", async () => {
 
     // First run: successful.
     const firstCommand = join(root, "resume4-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'initial.txt'), 'initial\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'first-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const firstConfig: ReviewGateConfig = normalizeConfig({
@@ -1848,13 +1849,13 @@ test("resumeWaveWorker returns cancelled on abort signal", async () => {
 
     // First run: successful.
     const firstCommand = join(root, "resume5-first.cjs");
-    await writeFile(firstCommand, [
+    await writeFile(firstCommand, afterExecutorPrompt([
       "const fs = require('node:fs');",
       "const path = require('node:path');",
       "fs.writeFileSync(path.join(process.cwd(), 'initial.txt'), 'initial\\n');",
       "console.log(JSON.stringify({ type: 'session', sessionId: 'first-session' }));",
       "console.log(JSON.stringify({ type: 'assistant', text: 'Initial changes.' }));",
-    ].join("\n"), "utf8");
+    ]), "utf8");
     await chmod(firstCommand, 0o755);
 
     const firstConfig: ReviewGateConfig = normalizeConfig({
@@ -2083,8 +2084,10 @@ test("resumeWaveWorker recovers candidate-less read-only research from its verif
     const executor = join(root, "research-resume.cjs");
     await writeFile(executor, [
       "if(process.env.PI_REVIEW_EXECUTOR_TURN==='1')process.exit(1);",
-      "console.log(JSON.stringify({type:'session',sessionId:'research-resumed-session'}));",
-      "console.log(JSON.stringify({type:'assistant',text:'Summary: recovered research report.'}));",
+      afterExecutorPrompt([
+        "console.log(JSON.stringify({type:'session',sessionId:'research-resumed-session'}));",
+        "console.log(JSON.stringify({type:'assistant',text:'Summary: recovered research report.'}));",
+      ]),
     ].join("\n"), "utf8");
     const config: ReviewGateConfig = normalizeConfig({
       enabled: true,

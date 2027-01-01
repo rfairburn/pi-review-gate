@@ -1587,6 +1587,8 @@ jobs:
           node --test
           --test-name-pattern="^an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone$"
           dist-test/tests/wave-controller.test.js
+      - name: Native review hook transactions (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-hook.test.js
       - name: Claude background evidence and count withdrawal (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/ownership-census.test.js
       # #1182: outside-only operations through the real hosted hook relay.

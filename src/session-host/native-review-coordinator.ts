@@ -147,7 +147,7 @@ import { join } from "node:path";
 import { removeReviewBundle, removeTransientWindowBundle } from "../bundle";
 import { automaticPrimaryReviewEnabled, effectiveReviewEvidenceSettings, resolveReviewers, type ReviewGateConfig } from "../config";
 import { createCorrectionFeedbackMarker, isCorrectionProgress, isRepeatedNoProgressFeedback } from "../correction-feedback";
-import { incomingPeerEvidence, recordToolEventObservability, rememberFinalAssistantSummaryText } from "../evidence";
+import { incomingPeerEvidence, recordToolEventObservability } from "../evidence";
 import {
   isProvenCancellation,
   raceNativeDetachedWork,
@@ -190,11 +190,17 @@ import {
   recordReviewTransmissionPass,
   renderReviewTransmissionMessage,
 } from "../review-transmission-pass";
-import { AutomaticReviewInput } from "../review-user-input";
 import { logAcceptedSteer, NativeReviewTrace } from "./native-review-application-events";
 import { isUserGuidance } from "./native-review-guidance";
-import { beginDeliveryAttempt, queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
-import { trackNativeReviewHandoff } from "./native-review-handoff";
+import { queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
+import {
+  exactCaptureScope,
+  NativeReviewHookTransaction,
+  type HookFeedbackStore,
+  type NativeObservationCut,
+  type NativeReviewCaptureScope,
+} from "./native-review-hook-transaction";
+import { boundedText, boundedUserMessage, NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE, noticeText } from "./native-review-notice";
 import { replaceReviewGateState, reviewCheckpointDescriptorIdentity, reviewerSelectionDigest } from "../session-state";
 import { acquireReviewStore, ReviewDirectoryUnavailable, type NativeReviewRecovery, type NativeReviewStore } from "./native-review-recovery";
 import {
@@ -214,7 +220,6 @@ import {
   rememberUserRequest,
   setReviewWindowCheckpointBaseline,
   type ActiveReviewExchange,
-  type PendingModelDelivery,
   type ReviewGateState,
   type ReviewWindow,
 } from "../state";
@@ -240,10 +245,10 @@ import {
   type NativeReviewToolObservation,
 } from "./native-review-observations";
 
+export type { NativeReviewCaptureScope } from "./native-review-hook-transaction";
 export type { NativeReviewToolObservation } from "./native-review-observations";
 
 type NativeObservationRequest = NativeReviewRequest & { readonly promptId?: string };
-type NativeObservationCut = ReturnType<NativeReviewObservations["cut"]>;
 
 /**
  * The coordinator's overall review deadline, derived from the provider's own
@@ -380,25 +385,6 @@ export interface NativeReviewCoordinatorDependencies {
   readonly scopedModels?: readonly string[];
 }
 
-/** Host-owned launch/scope proof. Codex can identify the thread at the prompt
- * before the relay has confirmed its turn. */
-export type NativeReviewCaptureScope = true | "provisional" | "unproved" | {
-  /** Revoked on provider lifecycle loss; never carried on the hook wire. */
-  readonly signal: AbortSignal;
-  /** Rechecks the exact manager row/run/lease at publication boundaries. */
-  readonly isLive: () => boolean;
-};
-
-function exactCaptureScope(scope: NativeReviewCaptureScope | undefined): boolean {
-  if (scope === true) return true;
-  if (typeof scope !== "object") return false;
-  try {
-    return !scope.signal.aborted && scope.isLive();
-  } catch {
-    return false;
-  }
-}
-
 export interface NativeReviewCoordinator {
   notePeerMessage(sessionId: string, text: string, current: () => boolean): void;
   noteAcceptedUserSteer?(sessionId: string, turnId: string): void;
@@ -463,10 +449,14 @@ interface OwnedDescriptor {
  */
 type ReviewDisabledReason = "tools_only" | "capture" | "aborted";
 
+/** In-flight work that supersession and disposal end with their own reason. */
+type Cancellable = Pick<AbortController, "abort">;
+
 /** One conversation's review state, owned entirely by this module. */
 interface Conversation {
   readonly sessionId: string;
-  interruptForPrompt?: (turnId: string) => boolean;
+  /** The latest `Stop` whose review a confirmed user message may release. */
+  assessment?: Pick<NativeReviewHookTransaction, "interruptForPrompt">;
   pendingUserTurn?: string;
   /** Claude queues B under A's id but runs it under a new id without a second
    * prompt hook. Quarantine its observations until the transcript
@@ -509,7 +499,7 @@ interface Conversation {
    * aborts them: a session switch ENDS the old review, it does not merely
    * prevent it from spending the incoming conversation's disclosure.
    */
-  readonly controllers: Set<AbortController>;
+  readonly controllers: Set<Cancellable>;
   /** True once superseded by another conversation; no new request joins it. */
   closed: boolean;
   /**
@@ -567,20 +557,6 @@ interface Conversation {
    * behind forever. This ledger is what makes the last owner explicit.
    */
   readonly owners: Map<string, OwnedDescriptor>;
-}
-
-/** #1216: what one request knows about its own review attempt, filled in as it
- * runs and read when its reply is composed. */
-interface ReviewAttempt {
-  readonly trace: NativeReviewTrace;
-  input?: AutomaticReviewInput;
-  delivery?: PendingModelDelivery;
-  /** Automatic review was On and this request had something to arm or settle. */
-  started: boolean;
-  /** A verdict was committed to review history, whether or not it was delivered. */
-  recorded: boolean;
-  /** The notice for a genuine failure, kept even if a cancellation raced it. */
-  failure?: string;
 }
 
 /** Notices the host shows the user; the row has no other user channel. */
@@ -696,8 +672,6 @@ const NATIVE_SNAPSHOT_FALLBACK_NOTICE
 const NATIVE_TOOLS_ONLY_NOTICE
   = "review gate: Primary review evidence is set to Tools only, which cannot see a hosted native session's tool calls,"
     + " so this session's turns are not reviewed; choose Workspace changes in Review settings to review them";
-const NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE
-  = "review gate: automatic review using tool observations is unavailable without an exact native capture scope; this turn was not reviewed";
 const NATIVE_TOOL_OBSERVATIONS_UNAVAILABLE_NOTICE
   = "review gate: no complete reviewable tool observation was retained for this turn; this turn was not reviewed";
 /**
@@ -804,48 +778,10 @@ function unattributedChangesNotice(reviewSequence: number): string {
     + " They could not be attributed to the running model and were not subject to further review.";
 }
 
-/**
- * Provider-visible text this module composes out of host or reviewer strings.
- * The transport refuses a `userMessage` or `reason` carrying a C0/DEL/C1
- * control, and a refused verdict answers the closed `failed` code — which would
- * unreview a turn this host actually reviewed. So the characters that could
- * make a notice unsendable are folded out here, and newlines are kept only
- * where a notice is deliberately multi-line.
- */
-function noticeText(value: string): string {
-  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u2028\u2029]/g, " ");
-}
-
 function closedReason(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   const oneLine = noticeText(message).replace(/[\r\n]+/g, " ").trim();
   return oneLine.length > 400 ? `${oneLine.slice(0, 400)}…` : oneLine;
-}
-
-/** Cut UTF-8 text to a byte bound on a character boundary, never mid-sequence. */
-function boundedText(value: string, maxBytes: number): string {
-  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
-  const cut = Buffer.from(value, "utf8").subarray(0, maxBytes).toString("utf8");
-  return cut.endsWith("\ufffd") ? cut.slice(0, -1) : cut;
-}
-
-/**
- * Join the notices one verdict carries into the ONE bounded line the provider
- * shows. The transport refuses an over-bound `userMessage` and answers the
- * closed `failed` code, which would unreview a turn this host did review, so
- * the bound is enforced here instead — whole entries first, then a byte cut.
- */
-function boundedUserMessage(parts: readonly (string | undefined)[]): string | undefined {
-  const kept: string[] = [];
-  for (const part of parts) {
-    const text = part === undefined ? "" : noticeText(part).trim();
-    if (text && !kept.includes(text)) kept.push(text);
-  }
-  if (kept.length === 0) return undefined;
-  // Whole notices first: the earliest one is the reason a turn was not
-  // reviewed, so it is the last one worth shortening.
-  while (kept.length > 1 && Buffer.byteLength(kept.join("\n"), "utf8") > MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES) kept.pop();
-  return boundedText(kept.join("\n"), MAX_NATIVE_REVIEW_USER_MESSAGE_BYTES);
 }
 
 /**
@@ -939,7 +875,7 @@ export function createNativeReviewCoordinator(
   /** #1414: how many of those calls were reported as successful discovery. */
   const discoveryActivity = new Map<string, number>();
   /** Every in-flight review's controller, so dispose can abort all of them. */
-  const inFlight = new Set<AbortController>();
+  const inFlight = new Set<Cancellable>();
   /**
    * Releases scheduled for a superseded conversation. They live outside
    * `conversations` on purpose (the conversation is already closed), and
@@ -1841,15 +1777,11 @@ export function createNativeReviewCoordinator(
   async function armConversation(
     conversation: Conversation,
     config: ReviewGateConfig,
-    signal: AbortSignal,
-    observationCut: NativeObservationCut,
     captureScope: NativeReviewCaptureScope | undefined,
-    lostBoundary: () => boolean,
-    stageCaptureWindow: (capture: NonNullable<Conversation["captureWindow"]>) => void,
-    stageFallbackArm: (window: ReviewWindow, commit: () => void) => void,
-    trace: NativeReviewTrace,
+    tx: NativeReviewHookTransaction,
   ): Promise<NativeReviewVerdict | undefined> {
     const state = conversation.state;
+    const { signal, trace } = tx;
     beginAgentRun(state);
     const window = state.reviewWindow;
     const captureWindow = captureScope !== undefined && window && conversation.captureWindow?.window !== window
@@ -1857,14 +1789,16 @@ export function createNativeReviewCoordinator(
       : conversation.captureWindow;
     // Do not freeze a new policy on the shared window until this arm finishes
     // with ownership. A previously published policy still belongs to the window.
-    if (captureWindow !== undefined && captureWindow !== conversation.captureWindow) stageCaptureWindow(captureWindow);
+    if (captureWindow !== undefined && captureWindow !== conversation.captureWindow) {
+      tx.stageCapturePolicy({ window: captureWindow.window, commit: () => { conversation.captureWindow = captureWindow; } });
+    }
     // Idempotent for a run that is already armed (a queued follow-up shares the
     // exchange its predecessor armed): never a second capture for one window.
     if (activeExchangeHasBaseline(state)) return undefined;
     const existing = window?.baseline;
     const structured = captureWindow !== undefined && captureWindow.window === window;
     const scoped = () => (exactCaptureScope(captureScope) || captureScope === "provisional")
-      && conversation.observations.canBindPrompt(observationCut);
+      && conversation.observations.canBindPrompt(tx.cut);
     const policy = structured ? primaryEvidencePolicy(captureWindow.config, state) : primaryEvidencePolicy(config);
     const capturedAt = now().toISOString();
     const disabled = conversation.reviewDisabled;
@@ -1918,14 +1852,14 @@ export function createNativeReviewCoordinator(
         captureRejection = { error };
       }
       trace.captureEnded(signal.aborted ? "cancelled" : captured?.status === "ok" ? "succeeded" : "failed");
-      if (lostBoundary() || signal.aborted || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
+      if (!tx.mayPublish()) {
         // Finished, but after this request was cancelled: the provider already
         // proceeded without this baseline, so publishing it (or sampling the
         // activity watermark now) would claim coverage of writes it never saw.
         // #736 R-fix (review pass 1): this answer can never carry a notice, so a
         // release that failed here is retained for the next request that can.
         if (captured?.status === "ok") await releaseUnpublishedCapture(conversation, captured.value);
-        if (!lostBoundary()) disableWindow(conversation, "aborted");
+        if (!tx.lostBoundary()) disableWindow(conversation, "aborted");
         return { action: "allow" };
       }
     }
@@ -1938,12 +1872,12 @@ export function createNativeReviewCoordinator(
       if (bound && window && policy.snapshotFailureFallback) {
         // Pi's initial-capture policy applies to every non-cancelled failure.
         // Publish only the tool basis, with the warning, at prompt delivery.
-        stageFallbackArm(window, () => {
+        tx.stageFallbackArm({ window, commit: () => {
           armToolWindow(conversation, config, true);
           rememberReviewCheckpointFailure(window, detail);
-          if (captureScope === "provisional") conversation.provisionalFallbackTurn = observationCut.turnId;
+          if (captureScope === "provisional") conversation.provisionalFallbackTurn = tx.cut.turnId;
           else latchPrimarySnapshotFallback(state);
-        });
+        } });
         return { action: "allow", userMessage: warning };
       }
       if (window !== undefined) rememberReviewCheckpointFailure(window, detail);
@@ -1974,7 +1908,7 @@ export function createNativeReviewCoordinator(
       // absent observer must not cost this step a yield — a yield here is a window
       // in which a cancellation can land between the check above and the publish.
       if (deps.observeBaselinePublish !== undefined) await deps.observeBaselinePublish();
-      if (lostBoundary() || signal.aborted || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
+      if (!tx.mayPublish()) {
         // #736 R-fix (review pass 2): the cancellation landed in that window. The
         // capture is released rather than attached — the provider already proceeded
         // without this baseline, so publishing it (or sampling the activity
@@ -1982,7 +1916,7 @@ export function createNativeReviewCoordinator(
         // it never saw — and the window is marked so no later prompt certifies this
         // turn's work with a baseline of its own.
         if (captured?.status === "ok") await releaseUnpublishedCapture(conversation, captured.value);
-        if (!lostBoundary()) disableWindow(conversation, "aborted");
+        if (!tx.lostBoundary()) disableWindow(conversation, "aborted");
         return { action: "allow" };
       }
       setReviewWindowCheckpointBaseline(state, baseline);
@@ -2023,20 +1957,13 @@ export function createNativeReviewCoordinator(
     conversation: Conversation,
     request: NativeReviewRequest,
     config: ReviewGateConfig,
-    signal: AbortSignal,
-    // #736 U8: the per-request holder `handleRequest` also reads when its own
-    // deadline answers, so a `Stop` that reconciled and then stalled still tells
-    // the user. Written here, read there; never awaited, so no reply is delayed.
-    reconcile: { notice?: string },
-    observationCut: NativeObservationCut,
     captureScope: NativeReviewCaptureScope | undefined,
-    conflictsWithBoundary: (() => boolean) | undefined,
-    recordResponse: (window: ReviewWindow, exchange: ActiveReviewExchange) => void,
-    onFallback: () => void,
-    onSkippedRebase: (window: ReviewWindow) => void,
-    attempt: ReviewAttempt,
+    // Whether the host or a durable identity can take this boundary away.
+    boundaryGuarded: boolean,
+    tx: NativeReviewHookTransaction,
   ): Promise<NativeReviewVerdict> {
     const state = conversation.state;
+    const { signal, trace, cut: observationCut } = tx;
     const window = state.reviewWindow;
     // Nothing was armed for this conversation: the provider may continue.
     if (!window?.baseline) {
@@ -2048,7 +1975,7 @@ export function createNativeReviewCoordinator(
       // request would arrive behind the stale first one the reviewer was told to
       // check, and the window's review-disabled mark would keep it unarmed. The
       // next prompt opens a fresh window and arms it normally.
-      attempt.trace.note("skipped", "not-ready");
+      trace.note("skipped", "not-ready");
       if (window) await retireWindow(conversation);
       return { action: "allow" };
     }
@@ -2081,7 +2008,7 @@ export function createNativeReviewCoordinator(
     // Reachable from this request's deadline reply, which may answer while this
     // settlement is still held by a stage an abort cannot interrupt.
     if (reconcileNotice !== undefined) {
-      reconcile.notice = reconcileNotice;
+      tx.stageReconcileNotice(reconcileNotice);
       // #736 R-fix: the window's selection is swapped NOW, so no later `Stop`
       // computes this notice again. If this verdict cannot carry it — the
       // quieter rule that keeps a quiet allow quiet — it stays pending on the
@@ -2106,10 +2033,9 @@ export function createNativeReviewCoordinator(
     const qualifying = activityCount(conversation.sessionId) > conversation.mark;
     const captureConfig = conversation.captureWindow?.window === window ? conversation.captureWindow.config : undefined;
     const structured = captureScope !== undefined || captureConfig !== undefined;
-    const scopeLost = (): boolean => conflictsWithBoundary?.() === true
-      || (typeof captureScope === "object" && !exactCaptureScope(captureScope));
+    const scopeLost = (): boolean => (boundaryGuarded && tx.lostBoundary()) || tx.scopeRevoked();
     const unowned = (): NativeReviewVerdict => {
-      attempt.trace.note("unavailable", "ownership");
+      trace.note("unavailable", "ownership");
       return { action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE };
     };
     if (scopeLost()) return unowned();
@@ -2160,14 +2086,14 @@ export function createNativeReviewCoordinator(
       // this one assessment: once work invalidates it, only a later `Stop` may
       // review.
       if (signal.aborted) return { action: "allow" };
-      readiness = new ReviewReadinessController(() => attempt.trace.observeBackground(deps.backgroundState(request)), signal);
+      readiness = new ReviewReadinessController(() => trace.observeBackground(deps.backgroundState(request)), signal);
       const ready = await readiness.check();
       // A census that never answered is not a verified idle state, and nothing
       // this turn produced has been reviewed: allow, and review no workspace.
       if (signal.aborted) return { action: "allow" };
       if (scopeLost()) return unowned();
       if (!ready) {
-        attempt.trace.defer();
+        trace.defer();
         return { action: "allow", userMessage: boundedUserMessage([readiness.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE)]) };
       }
       // Only this line proves it: `idle` is a positive observation that nothing
@@ -2180,12 +2106,12 @@ export function createNativeReviewCoordinator(
       // does not hold a turn that owes no assessment, and an idle answer here
       // covers subtasks only, so it never sets `writerCensusIdle`.
       if (signal.aborted) return { action: "allow" };
-      const subtasks = new ReviewReadinessController(() => attempt.trace.observeBackground(deps.subtaskState!(request)), signal);
+      const subtasks = new ReviewReadinessController(() => trace.observeBackground(deps.subtaskState!(request)), signal);
       const settled = await subtasks.check();
       if (signal.aborted) return { action: "allow" };
       if (scopeLost()) return unowned();
       if (!settled) {
-        attempt.trace.defer();
+        trace.defer();
         return { action: "allow", userMessage: boundedUserMessage([subtasks.notice(NATIVE_BACKGROUND_RESUME_GUIDANCE)]) };
       }
     }
@@ -2209,7 +2135,12 @@ export function createNativeReviewCoordinator(
         ...(matched ? { session } : {}),
       };
     const stageFallbackLatch = (): void => {
-      if (structured && matched && !signal.aborted && !scopeLost() && session.primarySnapshotFallback) onFallback();
+      if (structured && matched && !signal.aborted && !scopeLost() && session.primarySnapshotFallback) {
+        tx.stageFallbackLatch(() => {
+          latchPrimarySnapshotFallback(state);
+          conversation.provisionalFallbackTurn = undefined;
+        });
+      }
     };
     const qualifyingObservation = matched && writerCensusIdle && conversation.observations.hasReviewablePair(observationCut, window);
     // #316 under #754: the special post-pass fact, from this exchange's
@@ -2299,7 +2230,7 @@ export function createNativeReviewCoordinator(
           subsequentActivity: conversation.interruptedResponse!.activity !== settledActivity } : {}),
       };
       const reviewInput: ReviewRunInput = {
-        observation: attempt.trace.observation(),
+        observation: trace.observation(),
         evidencePolicy,
         // An unscoped route's later responses keep their existing checks: handing
         // them this record would demand a pair that route cannot prove.
@@ -2317,7 +2248,7 @@ export function createNativeReviewCoordinator(
         // Ownership also makes the shared run stage the exchange, which an
         // unowned mutation needs so that no outcome short of a review commits it.
         preserveUnmatchedExchange: unownedMutation,
-        ...(typeof captureScope !== "object" && conflictsWithBoundary === undefined && !unownedMutation ? {} : {
+        ...(typeof captureScope !== "object" && !boundaryGuarded && !unownedMutation ? {} : {
           ownsReviewWindow: () => {
             const owns = !signal.aborted && !scopeLost() && state.reviewWindow === window;
             if (!owns) ownershipDenied = true;
@@ -2380,7 +2311,7 @@ export function createNativeReviewCoordinator(
       };
       try {
         output = await runReview(reviewInput);
-        attempt.trace.runEnded(output);
+        trace.runEnded(output);
       } catch (error) {
         // A capture failure that still REACHES this lane is one the shared run
         // did not settle: its own typed evidence failures become the fallback or
@@ -2389,19 +2320,18 @@ export function createNativeReviewCoordinator(
         // so the next `Stop` retries even with no new tool call (U6/A4).
         const genuine = error instanceof ReviewEvidenceCaptureFailure
           || (!isProvenCancellation(signal, error) && !ownershipDenied);
-        if (genuine) {
-          attempt.failure = automaticReviewFailureNotice({
-            kind: "failure", phase: "review", error, snapshotFailureFallback: evidencePolicy.snapshotFailureFallback,
-          });
-        }
+        const failure = genuine ? automaticReviewFailureNotice({
+          kind: "failure", phase: "review", error, snapshotFailureFallback: evidencePolicy.snapshotFailureFallback,
+        }) : undefined;
+        if (failure !== undefined) tx.fail(failure);
         // The row hung up, its turn ended, or dispose ran. The reply is composed
-        // in `finish`, which keeps a genuine failure that raced it (#1216).
+        // by the transaction, which keeps a genuine failure that raced it (#1216).
         if (signal.aborted) return { action: "allow" };
         if (scopeLost()) return unowned();
         return {
           action: "allow",
           userMessage: boundedUserMessage([
-            attempt.failure ?? automaticReviewFailureNotice({ kind: "failure", phase: "review", error }),
+            failure ?? automaticReviewFailureNotice({ kind: "failure", phase: "review", error }),
             ...(error instanceof ReviewEvidenceCaptureFailure ? [] : notices),
           ]),
         };
@@ -2488,7 +2418,9 @@ export function createNativeReviewCoordinator(
         // the checkpoint from before the work, so a later Stop can compare it.
         if (output.queuedCheckpointFailureHandled
           && (window.baseline.kind === "checkpoint" || (window.baseline.kind === "tool" && !window.baseline.fallback))
-          && !evidencePolicy.toolOnly && (!structured || matched)) onSkippedRebase(window);
+          && !evidencePolicy.toolOnly && (!structured || matched)) {
+          tx.stageSkippedRebase({ window, commit: () => clearReviewCheckpointFailure(window) });
+        }
         if (structured) return { action: "allow", userMessage: boundedUserMessage([
           ...notices, "This turn stays pending for a later Stop.",
         ]) };
@@ -2541,7 +2473,7 @@ export function createNativeReviewCoordinator(
         // started since the shared run's own check makes this verdict stale.
         const stillReady = readiness === undefined || await readiness.check();
         if (signal.aborted || scopeLost()) {
-          attempt.trace.note("unavailable", "ownership");
+          trace.note("unavailable", "ownership");
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           return undefined;
         }
@@ -2553,7 +2485,7 @@ export function createNativeReviewCoordinator(
             output.settledExchange.reviewDueAtHistoryLength = window.reviewHistory.length;
           }
           backgroundDeferred = true;
-          attempt.trace.defer();
+          trace.defer();
           if (window.activeExchange?.baseline !== output.reviewedBaseline) await output.releaseReviewedBaseline?.();
           return undefined;
         }
@@ -2584,21 +2516,20 @@ export function createNativeReviewCoordinator(
           conversation.owners.set(identity, owner);
         }
         recordReviewTransmissionPass({ state, output, source: "automatic", disposition });
-        attempt.input?.close();
-        attempt.recorded = true;
+        tx.recordVerdict();
         if (conversation.storage && window.activeExchange) {
           // Only the latest response exchange can own a Stop. A newer verdict
           // supersedes its predecessor, not an ever-growing archive of messages.
           const undisclosed = state.pendingModelDeliveries.find(d => d.status === "uncertain");
           state.pendingModelDeliveries.length = 0;
-          attempt.delivery = queueModelDelivery(state, {
+          tx.claim(queueModelDelivery(state, {
             kind: "review_transmission", channel: "stop_hook", action, message,
             hookTurn: matched ? observationCut.turnId : undefined,
             reviewContext: { windowId: window.id, exchangeSequence: window.activeExchange.sequence },
-          });
+          }));
           if (undisclosed) state.pendingModelDeliveries.push(undisclosed);
         }
-        if ((structured ? matched : !evidencePolicy.toolOnly) && window.activeExchange?.baseline) recordResponse(window, window.activeExchange);
+        if ((structured ? matched : !evidencePolicy.toolOnly) && window.activeExchange?.baseline) tx.stageResponse(window, window.activeExchange);
         stageFallbackLatch();
         // #803: this is the lane's commit boundary, and the only place its
         // watermark advances — so it is also where the window's queued
@@ -2940,6 +2871,25 @@ export function createNativeReviewCoordinator(
     return { ...verdict, userMessage };
   }
 
+  /** This conversation's saved feedback, for the one hook that may hand it off. */
+  function feedbackStore(conversation: Conversation): HookFeedbackStore {
+    const { state } = conversation;
+    return {
+      save: (drainingRetiredOwner) => persist(conversation, drainingRetiredOwner),
+      failureNotice: () => reviewStateSaveNotice(conversation.saveError),
+      oweFailureNotice: () => { conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError); },
+      takeUncertain: () => {
+        const pending = state.pendingModelDeliveries;
+        if (!pending.some(d => d.status === "uncertain")) return false;
+        state.pendingModelDeliveries = pending.filter(d => d.status !== "uncertain");
+        saveActivity(conversation);
+        return true;
+      },
+      awaits: (delivery) => state.pendingModelDeliveries[0] === delivery,
+      saveLater: () => saveActivity(conversation),
+    };
+  }
+
   /**
    * Hand one already-routed request to its conversation's serialized chain.
    */
@@ -2998,12 +2948,12 @@ export function createNativeReviewCoordinator(
       if (steeredStop?.turnId === turnId || canClaim) conversation.steeredStop = undefined;
       if (deps.backend === "claude") {
         const window = conversation.state.reviewWindow;
-        if (seen && conversation.interruptForPrompt?.(turnId) && window && request.prompt) {
+        if (seen && conversation.assessment?.interruptForPrompt(turnId) && window && request.prompt) {
           conversation.observations.detachQueuedPredecessor(turnId, window);
           conversation.queuedClaude = { previous: turnId, prompt: request.prompt, window, observations: [] };
         } else if (canClaim) {
           const previous = conversation.observations.armedTurn();
-          if (previous) conversation.interruptForPrompt?.(previous);
+          if (previous) conversation.assessment?.interruptForPrompt(previous);
           conversation.queuedClaude = undefined;
         }
       }
@@ -3055,97 +3005,9 @@ export function createNativeReviewCoordinator(
     const successor = queued && !queued.checking && request.event === "Stop" && turnId && canClaim
       && queued.window === conversation.state.reviewWindow && exactCaptureScope(captureScope) ? queued : undefined;
     if (successor) successor.checking = true;
-    let observationCut = steeringCut ?? retryCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
+    const receipt = steeringCut ?? retryCut ?? deferredStop?.receipt ?? conversation.observations.cut(request.event,
       unmatchedStop ? undefined : turnId, request.stopHookActive);
     if (request.event === "UserPromptSubmit") noteInterruptedResponse(conversation, steeringCut !== undefined);
-    let skippedBoundary = false;
-    let identityLost = false;
-    const lostBoundary = (): boolean => skippedBoundary ||= observationCut.opening?.superseded === true
-      || conflictsWithBoundary?.() === true
-      || (identityLost = conversation.durableWindow === true && !deps.recovery?.verified(conversation.sessionId));
-    let commitPrompt: (() => string | undefined) | undefined;
-    let pendingCaptureWindow: Conversation["captureWindow"];
-    let armedPrompt: ReviewWindow | undefined;
-    let pendingFallbackArm: { window: ReviewWindow; commit: () => void } | undefined;
-    let latchAtDelivery = false;
-    let skippedRebase: ReviewWindow | undefined;
-    let response: { window: ReviewWindow; exchange: ActiveReviewExchange } | undefined;
-    // The broker's signal ends when the row hangs up; dispose aborts the
-    // derived controller instead. The reason object is carried through so a
-    // cancellation stays PROVEN to runReview rather than merely observed.
-    const controller = new AbortController();
-    const phase = request.event === "UserPromptSubmit" ? "prompt" : "review";
-    const attempt: ReviewAttempt = { trace, started: false, recorded: false };
-    const interruptForPrompt = (turn: string): boolean => {
-      if (turn !== observationCut.turnId || controller.signal.aborted || attempt.recorded
-        || conversation.closed || disposed || !exactCaptureScope(captureScope) || lostBoundary()) return false;
-      attempt.input?.userMessage();
-      return attempt.input?.interrupted === true;
-    };
-    /**
-     * #1216: what ended this request first, and whether it still owned its
-     * conversation then. A successor that starts while the cancelled work winds
-     * down must not hide the loss, and a request that was already foreign must
-     * not report one. Supersession and disposal abort without setting this: they
-     * have their own disclosures.
-     */
-    let interruption: { readonly kind: "disconnected" | "interrupted" | "timeout"; readonly owned: boolean } | undefined;
-    const interrupt = (kind: NonNullable<typeof interruption>["kind"], reason: unknown): void => {
-      if (interruption === undefined) {
-        let owned = false;
-        try {
-          // Not `lostBoundary`, which would latch what is only a sample here.
-          owned = !skippedBoundary && observationCut.opening?.superseded !== true && conflictsWithBoundary?.() !== true;
-        } catch {
-          // An abort listener must never throw into the host; unproved is unowned.
-        }
-        interruption = { kind, owned };
-      }
-      controller.abort(reason);
-    };
-    trace.cancelled = () => !controller.signal.aborted ? undefined
-      : controller.signal.reason === "user_input" ? "user"
-      : interruption?.kind ?? (disposed ? "shutdown" : conversation.closed ? "session-changed" : "cancelled");
-    const relayAbort = (): void => interrupt("disconnected", signal.reason);
-    if (signal.aborted) relayAbort();
-    else signal.addEventListener("abort", relayAbort, { once: true });
-    const turnSignal = typeof captureScope === "object" ? captureScope.signal : undefined;
-    const revokeScope = (): void => interrupt("interrupted", turnSignal?.reason);
-    if (turnSignal?.aborted) revokeScope();
-    else turnSignal?.addEventListener("abort", revokeScope, { once: true });
-    const abandonObservationPrompt = (): void => {
-      if (request.event !== "UserPromptSubmit") return;
-      conversation.observations.abandonPrompt(observationCut);
-      if (pendingFallbackArm && pendingFallbackArm.window === conversation.state.reviewWindow && !lostBoundary()) {
-        disableWindow(conversation, "aborted");
-      }
-    };
-    if (controller.signal.aborted) abandonObservationPrompt();
-    else controller.signal.addEventListener("abort", abandonObservationPrompt, { once: true });
-    inFlight.add(controller);
-    conversation.controllers.add(controller);
-
-    // The overall deadline. It starts when the request is ACCEPTED, queued
-    // behind its conversation's chain included, because what has to stay bounded
-    // is how long one held provider hook can be held at all — not merely how
-    // long its own reviewer runs. When it fires, the request is cancelled through
-    // the SAME path a hang-up takes: runReview's signal aborts, the window keeps
-    // its baseline, and this turn's qualifying activity is NOT spent, so the next
-    // `Stop` re-reviews the very same change.
-    let deadlineTimer: NodeJS.Timeout | undefined;
-    let answerDeadline: ((verdict: NativeReviewVerdict) => void) | undefined;
-    /** #1216: the deadline already told this request's own hook the outcome. */
-    let reported = false;
-    /**
-     * #736 U8: the reconcile notice this request's settlement computed, if it got
-     * that far. A `Stop` that reconciled its window and then stalled past this
-     * host's deadline is answered here rather than by that settlement, and the
-     * window HAS changed — without this the change would go unreported forever,
-     * because the next `Stop` sees an already-reconciled selection. Read, never
-     * awaited: the reply is never delayed, and a settlement that computed nothing
-     * (including one cancelled before it reached the reconcile) leaves it out.
-     */
-    const reconciled: { notice?: string } = {};
     /**
      * #736 R-fix: what this request may still owe the user on its conversation's
      * behalf — a reconcile notice an earlier quiet `Stop` of this same window
@@ -3154,484 +3016,250 @@ export function createNativeReviewCoordinator(
      * cleanup this conversation could not report, which any request may carry.
      */
     const owner = { conversation, settles: request.event === "Stop" };
-    /**
-     * The timed-out turn's reply, on its OWN promise, separate from the
-     * settlement (#736 review pass 1). An abort cannot interrupt a stage that is
-     * awaiting the filesystem rather than a process — provider launch discovery
-     * is one — so a stalled stage can keep the settlement open past the deadline,
-     * and the provider holding this connection must not be kept waiting with it.
-     */
-    const deadlineAnswer: Promise<NativeReviewVerdict> | undefined = deadlineMs > 0
-      ? new Promise<NativeReviewVerdict>((resolve) => {
-        answerDeadline = resolve;
-      })
-      : undefined;
-    if (deadlineMs > 0) {
-      deadlineTimer = setTimeout(() => {
-        deadlineTimer = undefined;
-        trace.expire();
-        interrupt("timeout", new Error("review gate: automatic review exceeded its time limit"));
-        // The provider is still holding this connection open for exactly one
-        // answer, and the deadline is this host's own promise that it gets one —
-        // delivered now, whether or not the cancelled work ever finishes.
-        if (disposed || conversation.closed || (lostBoundary() && !identityLost)) {
-          answerDeadline?.({ action: "allow" });
-          return;
-        }
-        // A turn that already ended keeps that cause, even if its cancelled work
-        // then ran out the clock. A dead hook is told nothing here; its own
-        // settlement still owes the conversation the disconnect.
-        const kind = interruption?.kind === "interrupted" && !attempt.recorded ? "interrupted" : "timeout";
-        reported = !signal.aborted;
-        answerDeadline?.(deliverable(signal, {
-          action: "allow",
-          userMessage: boundedUserMessage([automaticReviewFailureNotice({ kind, phase, recorded: attempt.recorded })]),
-        }, reconciled.notice, owner));
-      }, deadlineMs);
-      // Never a reason for the host process to stay alive, and never a handle
-      // this coordinator leaks past its own request.
-      deadlineTimer.unref?.();
-    }
-    const clearDeadline = (): void => {
-      const timer = deadlineTimer;
-      if (timer === undefined) return;
-      clearTimeout(timer);
-      deadlineTimer = undefined;
-    };
-
-    /**
-     * #736 U19: set by the unreadable-settings branch when THIS request could not
-     * read the lane's settings. The warning is deliberately NOT chosen or recorded
-     * there: that branch and `finish` are separate promise reactions, so a
-     * cancellation can land between them, and a verdict `finish` discards must
-     * spend nothing. Both the decision and the record therefore belong to
-     * `finish`, after its own cancellation check.
-     */
-    let configUnreadable = false;
-    /** The snapshot-failure setting this request read, for a failure it reports. */
-    let fallback: boolean | undefined;
-    let stopSummary: { window: ReviewWindow; index: number; exchangeCount: number } | undefined;
-    /** #1216: the reply of an aborted request, which may owe the outcome instead. */
-    const interruptedAnswer = (verdict: NativeReviewVerdict, stale: boolean): NativeReviewVerdict => {
-      const quiet: NativeReviewVerdict = { action: "allow" };
-      if (attempt.input?.interrupted && !stale && !disposed && !conversation.closed
-        && !signal.aborted && exactCaptureScope(captureScope)) {
-        if (deps.backend === "codex") conversation.steeredStop = observationCut;
-        return deliverable(signal, { ...quiet, userMessage: attempt.failure ??
-          "review gate: automatic review interrupted by a new prompt; outstanding work remains pending." }, reconciled.notice, owner);
-      }
-      if (disposed || conversation.closed || reported || !attempt.started
-        || interruption === undefined || !interruption.owned) return quiet;
-      const live = !signal.aborted && !stale;
-      // The verdict stands even though its feedback cannot travel any more; only
-      // its own line may describe it, never a claim that nothing was recorded.
-      if (attempt.recorded && live) {
-        return deliverable(signal, { ...quiet, userMessage: verdict.userMessage }, reconciled.notice, owner);
-      }
-      const kind = attempt.failure !== undefined ? "failure" : attempt.recorded ? "disconnected" : interruption.kind;
-      const notice = attempt.failure ?? automaticReviewFailureNotice({ kind, phase });
-      if (live) return deliverable(signal, { ...quiet, userMessage: boundedUserMessage([notice]) }, reconciled.notice, owner);
-      oweFailure(conversation, kind, notice);
-      return quiet;
-    };
-    const finish = (verdict: NativeReviewVerdict): NativeReviewVerdict => {
-      const stale = lostBoundary();
-      trace.settle({ recorded: attempt.recorded, failed: attempt.failure !== undefined, superseded: stale });
-      const scopeRevoked = typeof captureScope === "object" && !exactCaptureScope(captureScope);
-      if (scopeRevoked && request.event === "Stop") conversation.observations.discardRevokedStop(observationCut);
-      // Includes revocation during settlement cleanup. Requests are serialized:
-      // remove only this Stop's uncommitted summary, not prior live context.
-      if ((scopeRevoked || stale) && stopSummary) {
-        const { window, index, exchangeCount } = stopSummary;
-        if (window.exchanges.length === exchangeCount) window.evidence.finalAssistantSummaries.splice(index, 1);
-        stopSummary = undefined;
-      }
-      // A verdict nobody can see consumed nothing: the disclosure that a
-      // previous conversation's window was closed unreviewed stays pending for
-      // the next request that can actually carry it. A superseded conversation
-      // is always cancelled above, so its late verdict is suppressed here rather
-      // than reaching a provider that stopped asking for it. A deadline-cancelled
-      // request was already answered above, on `deadlineAnswer`, from the host's
-      // own notice — and a late settlement may never commit anything: every
-      // committing step below re-checks the aborted signal first.
-      if (stale) {
-        if (request.event === "UserPromptSubmit") conversation.observations.abandonPrompt(observationCut);
-        return controller.signal.aborted ? interruptedAnswer(verdict, true) : { action: "allow" };
-      }
-      if (!disposed && !conversation.closed && pendingCaptureWindow !== undefined
-        && pendingCaptureWindow.window === conversation.state.reviewWindow) {
-        conversation.captureWindow = pendingCaptureWindow;
-      }
-      const recordPrompt = commitPrompt;
-      commitPrompt = undefined;
-      const continuation = !disposed && !conversation.closed && !scopeRevoked ? recordPrompt?.() : undefined;
-      if (controller.signal.aborted) {
-        // Even if the relay left, the recorded verdict owns the response
-        // interval needed to prove a later retry belongs to this exact turn.
-        if (attempt.delivery && response && !scopeRevoked && response.window === conversation.state.reviewWindow) {
-          conversation.observations.openResponse(observationCut, response.window, response.exchange);
-          attachPeerMessages(conversation);
-        }
-        return interruptedAnswer(verdict, false);
-      }
-      if (scopeRevoked) {
-        abandonObservationPrompt();
-        return deliverable(controller.signal, { action: "allow",
-          userMessage: boundedUserMessage([attempt.failure ?? NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE]) }, reconciled.notice, owner);
-      }
-      if (request.event === "UserPromptSubmit") {
-        if (continuation !== undefined) verdict = {
-          ...verdict, userMessage: boundedUserMessage([continuation, verdict.userMessage]),
-        };
-        if (pendingFallbackArm !== undefined) {
-          if (verdict.action !== "allow" || pendingFallbackArm.window !== conversation.state.reviewWindow
-            || !conversation.observations.canBindPrompt(observationCut)) {
-            abandonObservationPrompt();
-            return deliverable(controller.signal, { action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE }, reconciled.notice, owner);
-          }
-          pendingFallbackArm.commit();
-          armedPrompt = pendingFallbackArm.window;
-          pendingFallbackArm = undefined;
-        }
-        if (verdict.action === "allow" && armedPrompt !== undefined && armedPrompt === conversation.state.reviewWindow) {
-          conversation.observations.openPrompt(observationCut, armedPrompt);
-          attachPeerMessages(conversation);
-        } else {
-          abandonObservationPrompt();
-        }
-      } else {
-        if (skippedRebase && skippedRebase === conversation.state.reviewWindow) clearReviewCheckpointFailure(skippedRebase);
-        if (latchAtDelivery && exactCaptureScope(captureScope)) {
-          latchPrimarySnapshotFallback(conversation.state);
-          conversation.provisionalFallbackTurn = undefined;
-        }
-        if (verdict.action === "block" && response !== undefined && response.window === conversation.state.reviewWindow) {
-          conversation.observations.openResponse(observationCut, response.window, response.exchange);
-          attachPeerMessages(conversation);
-        }
-      }
-      // #736 U19: the unreadable-settings warning describes the SETTINGS DOCUMENT,
-      // not this turn, so it is warned once per conversation while that stretch
-      // lasts, and it is recorded at THIS point — the first one at which it is
-      // known that whoever asked can actually be told. The action is the same
-      // either way: an unreadable configuration never blocks.
-      if (configUnreadable && !configUnreadableWarned.has(conversation.sessionId)) {
-        markConfigUnreadableWarned(conversation.sessionId);
-        return deliverable(controller.signal, {
-          action: "allow",
-          userMessage: boundedUserMessage([UNREADABLE_CONFIG_NOTICE]),
-        }, reconciled.notice, owner);
-      }
-      return deliverable(controller.signal, verdict, reconciled.notice, owner);
-    };
+    const tx = new NativeReviewHookTransaction({
+      event: request.event, relay: signal, scope: captureScope, cut: receipt, conflicts: conflictsWithBoundary, deadlineMs, trace,
+      conversation: {
+        observations: conversation.observations,
+        disposed: () => disposed,
+        closed: () => conversation.closed,
+        currentWindow: () => conversation.state.reviewWindow,
+        identityLost: () => conversation.durableWindow === true && !deps.recovery?.verified(conversation.sessionId),
+        intervalOpened: () => attachPeerMessages(conversation),
+        disableUnarmedWindow: () => disableWindow(conversation, "aborted"),
+        steeredStop: (cut) => { if (deps.backend === "codex") conversation.steeredStop = cut; },
+        owes: (kind) => conversation.owedFailures.has(kind),
+        oweFailure: (kind, notice) => oweFailure(conversation, kind, notice),
+        takeUnreadableSettingsNotice: () => {
+          if (configUnreadableWarned.has(conversation.sessionId)) return undefined;
+          markConfigUnreadableWarned(conversation.sessionId);
+          return UNREADABLE_CONFIG_NOTICE;
+        },
+        deliver: (audience, verdict, reconcileNotice) => deliverable(audience, verdict, reconcileNotice, owner),
+        feedbackStore: () => conversation.storage && feedbackStore(conversation),
+        released: () => {
+          if (conversation.lastQueued === trace) conversation.lastQueued = undefined;
+          if (conversation.assessment === tx) conversation.assessment = undefined;
+          inFlight.delete(tx);
+          conversation.controllers.delete(tx);
+        },
+      },
+    });
+    inFlight.add(tx);
+    conversation.controllers.add(tx);
 
     // Subscribe at Stop receipt, not after asynchronous settings or storage
     // work. A user message already accepted but not processed is equivalent.
     const receiptWindow = conversation.state.reviewWindow;
     if (request.event === "Stop" && receiptWindow && !retryCut && exactCaptureScope(captureScope)
-      && (successor || conversation.observations.matchesStop(observationCut, receiptWindow))) {
-      attempt.input = new AutomaticReviewInput(() => controller.abort("user_input"));
-      conversation.interruptForPrompt = interruptForPrompt;
-      if (conversation.pendingUserTurn !== undefined) interruptForPrompt(conversation.pendingUserTurn);
+      && (successor || conversation.observations.matchesStop(tx.cut, receiptWindow))) {
+      tx.acceptUserInput();
+      conversation.assessment = tx;
+      if (conversation.pendingUserTurn !== undefined) tx.interruptForPrompt(conversation.pendingUserTurn);
     }
     trace.queue(conversation.lastQueued);
     // The host only holds this signal once the provider has confirmed the turn.
-    if (request.event === "UserPromptSubmit" && canClaim && turnSignal?.aborted === false) trace.confirmedStart();
+    if (request.event === "UserPromptSubmit" && canClaim && typeof captureScope === "object" && !captureScope.signal.aborted) trace.confirmedStart();
     conversation.lastQueued = trace;
-    const run = conversation.chain
-      .catch(() => undefined)
-      .then(async (): Promise<NativeReviewVerdict> => {
-        trace.admit();
-        if (disposed || conversation.closed) return { action: "allow" };
-        if (lostBoundary() || (steeringCut !== undefined
-          && (conversation.state.reviewWindow?.activeExchange !== steeringExchange || !exactCaptureScope(captureScope)))) {
-          skippedBoundary = true;
-          return { action: "allow" };
-        }
-        deferredStop?.admit();
-        if (controller.signal.aborted && !(successor && attempt.input?.interrupted)) {
-          // This request's own deadline (or a hang-up) was answered from
-          // `deadlineAnswer` or by the broker, and the provider already moved on.
-          // The slot still records the turn, in request order: a prompt that never
-          // armed marks its window so no later prompt certifies this turn's work,
-          // and a Stop closes a window that had no baseline to review — otherwise
-          // the next prompt joins that dead window and runs unreviewed even though
-          // this turn already sent its Stop. An armed window is left alone, so a
-          // later settlement can still retry its review. Neither changes the reply
-          // the deadline already sent.
-          if (request.event === "UserPromptSubmit") {
-            attempt.started = abandonUnarmedPrompt(conversation, request);
-          } else {
-            const window = conversation.state.reviewWindow;
-            if (window?.baseline) attempt.started = cancelledReviewEnabled();
-            else if (window) await retireWindow(conversation);
-          }
-          return { action: "allow" };
-        }
-        let config: ReviewGateConfig | undefined;
-        try {
-          config = deps.readConfig();
-        } catch {
-          config = undefined;
-        }
-        if (config === undefined) {
-          // An unreadable configuration never blocks a user's turn — and it never
-          // carries a frozen window across the gap either. The window's baseline,
-          // its frozen configuration, and the checkpoint pins behind them belong
-          // to a settings document that no longer exists, and keeping them alive
-          // would let a later Stop review work that happened while the row was
-          // not configured at all. Retiring it releases those artifacts now; the
-          // turn's change is still unreviewed, and the next armed prompt captures
-          // a fresh baseline under whatever settings exist then.
-          if (conversation.state.reviewWindow) await retireWindow(conversation);
-          // #736 U19: this request found the lane's settings unreadable. Nothing is
-          // warned or recorded here — `finish` owns that, after its cancellation
-          // check — and the action is unchanged either way: an unreadable
-          // configuration never blocks.
-          configUnreadable = true;
-          trace.note("unavailable", "read-failed");
-          return { action: "allow" };
-        }
-        // Settings read successfully again, so this unreadable stretch is over for
-        // EVERY conversation and the next failure earns the warning again
-        // (#736 U19).
-        configUnreadableWarned.clear();
-        const primaryEnabled = primaryReviewEnabled(config);
-        if (!primaryEnabled) {
-          awaitingArm.length = 0;
-          // Off is off: no reviewer, no notice, and no window left holding
-          // checkpoint pins for a conversation nobody is reviewing. The
-          // release is deliberately not memoized for this path: the toggle
-          // can come back On, and the next window this conversation opens
-          // owns artifacts that still have to be releasable.
-          conversation.owedFailures.clear();
-          trace.note("skipped", "disabled");
-          if (conversation.state.reviewWindow) await retireWindow(conversation);
-          return { action: "allow" };
-        }
-        fallback = effectiveReviewEvidenceSettings(config).snapshotFailureFallback;
-        attempt.started = request.event === "UserPromptSubmit" || conversation.state.reviewWindow?.baseline !== undefined;
-        // Changes made outside this owner have no save signal. Apply them at
-        // the first hook that observes the new preference, even on a Stop.
-        const armed = conversation.state.reviewWindow;
-        if (armed?.baseline && configuredToolOnly(conversation, armed) !== effectiveReviewEvidenceSettings(config).primaryToolOnly) {
-          // If capture or release is cancelled before ordinary prompt arming,
-          // finish still records owned guidance, without authorizing a correction.
-          if (request.event === "UserPromptSubmit" && isUserGuidance(request)) {
-            commitPrompt = () => {
-              rememberUserRequest(conversation.state, request.prompt);
-              return undefined;
-            };
-          }
-          const messages = await applyEvidenceMethod(conversation, config, controller.signal, lostBoundary);
-          conversation.pendingMethodNotice = boundedUserMessage([conversation.pendingMethodNotice, ...messages]);
-          if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
-          commitPrompt = undefined;
-        }
-        if (successor && turnId) {
-          const confirmed = await deps.confirmQueuedReviewPrompt?.(conversation.sessionId, successor.previous, turnId,
-            successor.prompt).catch(() => false);
-          // A third message can interrupt this Stop during the identity read.
-          // Seal the confirmed batch before C's serialized prompt arm, without
-          // consuming the new pending successor or starting a reviewer.
-          const superseded = attempt.input?.interrupted && conversation.queuedClaude?.previous === turnId;
-          if (lostBoundary() || signal.aborted || disposed || conversation.closed
-            || (!superseded && (controller.signal.aborted || conversation.queuedClaude !== successor))
-            || conversation.state.reviewWindow !== successor.window || !exactCaptureScope(captureScope)) return { action: "allow" };
-          if (!superseded) conversation.queuedClaude = undefined;
-          if (confirmed) trace.confirmedSuccessor(successor.previous);
-          else {
-            trace.note("deferred", "identity-change");
-            // No interval owns these events. Keep the disclosure on the window
-            // itself; an interval-scoped gap would disappear before the next arm.
-            const loss = successor.observations.length
-              ? "Buffered tool observations were discarded because Claude's queued prompt could not be verified. Tools only cannot reconstruct those actions from workspace changes."
-              : undefined;
-            if (loss) recordToolEventObservability(successor.window.evidence, "Native review", { mode: "structured", description: loss });
-            return { action: "allow", userMessage: boundedUserMessage([
-              "review gate: queued prompt identity could not be confirmed; outstanding work remains pending.", loss]) };
-          }
-          const observations = conversation.observations;
-          const opening = observations.cut("UserPromptSubmit", turnId);
-          observations.openPrompt(opening, successor.window);
-          attachPeerMessages(conversation);
-          for (const event of successor.observations) {
-            if (event.turnId === turnId) observations.note(successor.window, event, false);
-          }
-          observationCut = observations.cut("Stop", turnId, request.stopHookActive);
-          if (superseded) observations.detachQueuedPredecessor(turnId, successor.window);
-          if (controller.signal.aborted) return { action: "allow" };
-        }
-        const delivery = conversation.state.pendingModelDeliveries[0];
-        if (delivery?.status === "uncertain" || delivery?.status === "dispatching") {
-          reconcileDeliveryReceipt(delivery, false);
-          // Keep the record through settlement and both saves. An interrupted
-          // hook must not silently consume a pending disclosure.
-        } else if (delivery?.status === "queued") {
-          const window = conversation.state.reviewWindow;
-          const context = delivery.reviewContext;
-          if (retryCut && prior === delivery && window && context?.windowId === window.id && delivery.action
-            && context.exchangeSequence === window.activeExchange?.sequence && exactCaptureScope(captureScope)) {
-            attempt.recorded = true;
-            let reason = delivery.message;
-            if (Buffer.byteLength(reason) > MAX_NATIVE_REVIEW_REASON_BYTES) {
-              // The original bundle was transient. Never dereference a saved
-              // path or send the provider a pointer to a deleted transmission.
-              const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-"));
-              conversation.state.ownedBundleDirs.add(dir);
-              await writeFile(join(dir, "implementing-model-transmission.md"), reason, { flag: "wx", mode: 0o600 });
-              reason = overflowReason(dir, delivery.action);
-            }
-            attempt.delivery = delivery;
-            return { action: "block", reason, userMessage: "review gate: recovered pending review feedback; original evidence paths may have expired" };
-          }
-          if (request.event === "UserPromptSubmit" || !window || window.id !== context?.windowId
-            || window.activeExchange?.sequence !== context.exchangeSequence) delivery.status = "cancelled";
-          conversation.recoveryNotice = boundedUserMessage([conversation.recoveryNotice,
-            "review gate: earlier feedback was not sent; this hook could not verify its original review and turn."]);
-        }
+    const { settled, reply } = tx.run(conversation.chain, async (): Promise<NativeReviewVerdict> => {
+      deferredStop?.admit();
+      if (tx.signal.aborted && !(successor && tx.interruptedByUser)) {
+        // This request's own deadline (or a hang-up) was answered by its
+        // transaction or by the broker, and the provider already moved on.
+        // The slot still records the turn, in request order: a prompt that never
+        // armed marks its window so no later prompt certifies this turn's work,
+        // and a Stop closes a window that had no baseline to review — otherwise
+        // the next prompt joins that dead window and runs unreviewed even though
+        // this turn already sent its Stop. An armed window is left alone, so a
+        // later settlement can still retry its review. Neither changes the reply
+        // the deadline already sent.
         if (request.event === "UserPromptSubmit") {
-          if (conversation.provisionalFallbackTurn !== undefined && captureScope === "provisional"
-            && observationCut.turnId !== undefined && observationCut.turnId !== conversation.provisionalFallbackTurn) {
-            // The provider may end a turn without Stop. A fresh prompt on
-            // the owned thread must not inherit the unconfirmed tool basis.
-            await retireWindow(conversation);
-            if (lostBoundary()) return { action: "allow" };
-            if (controller.signal.aborted) {
-              abandonUnarmedPrompt(conversation, request);
-              return { action: "allow" };
-            }
-          }
-          const options = config;
-          const recordPrompt = () => {
-            // Provider callbacks still arm review. They are neither human
-            // guidance in the bundle nor authorization to resume correction.
-            if (!isUserGuidance(request)) return undefined;
+          tx.begin(abandonUnarmedPrompt(conversation, request));
+        } else {
+          const window = conversation.state.reviewWindow;
+          if (window?.baseline) tx.begin(cancelledReviewEnabled());
+          else if (window) await retireWindow(conversation);
+        }
+        return { action: "allow" };
+      }
+      let config: ReviewGateConfig | undefined;
+      try {
+        config = deps.readConfig();
+      } catch {
+        config = undefined;
+      }
+      if (config === undefined) {
+        // An unreadable configuration never blocks a user's turn — and it never
+        // carries a frozen window across the gap either. The window's baseline,
+        // its frozen configuration, and the checkpoint pins behind them belong
+        // to a settings document that no longer exists, and keeping them alive
+        // would let a later Stop review work that happened while the row was
+        // not configured at all. Retiring it releases those artifacts now; the
+        // turn's change is still unreviewed, and the next armed prompt captures
+        // a fresh baseline under whatever settings exist then.
+        if (conversation.state.reviewWindow) await retireWindow(conversation);
+        // #736 U19: this request found the lane's settings unreadable. Nothing is
+        // warned or recorded here — the transaction owns that, after its cancellation
+        // check — and the action is unchanged either way: an unreadable
+        // configuration never blocks.
+        tx.stageUnreadableSettings();
+        trace.note("unavailable", "read-failed");
+        return { action: "allow" };
+      }
+      // Settings read successfully again, so this unreadable stretch is over for
+      // EVERY conversation and the next failure earns the warning again
+      // (#736 U19).
+      configUnreadableWarned.clear();
+      const primaryEnabled = primaryReviewEnabled(config);
+      if (!primaryEnabled) {
+        awaitingArm.length = 0;
+        // Off is off: no reviewer, no notice, and no window left holding
+        // checkpoint pins for a conversation nobody is reviewing. The
+        // release is deliberately not memoized for this path: the toggle
+        // can come back On, and the next window this conversation opens
+        // owns artifacts that still have to be releasable.
+        conversation.owedFailures.clear();
+        trace.note("skipped", "disabled");
+        if (conversation.state.reviewWindow) await retireWindow(conversation);
+        return { action: "allow" };
+      }
+      tx.begin(request.event === "UserPromptSubmit" || conversation.state.reviewWindow?.baseline !== undefined,
+        effectiveReviewEvidenceSettings(config).snapshotFailureFallback);
+      // Changes made outside this owner have no save signal. Apply them at
+      // the first hook that observes the new preference, even on a Stop.
+      const armed = conversation.state.reviewWindow;
+      if (armed?.baseline && configuredToolOnly(conversation, armed) !== effectiveReviewEvidenceSettings(config).primaryToolOnly) {
+        // If capture or release is cancelled before ordinary prompt arming,
+        // an owned finish still records guidance, without authorizing a correction.
+        if (request.event === "UserPromptSubmit" && isUserGuidance(request)) {
+          tx.stageGuidance(() => {
             rememberUserRequest(conversation.state, request.prompt);
-            // #736 U16: a hosted row has no slash commands, so the user's next
-            // prompt into a capped window is `/review-continue`. The follow-up is
-            // not re-sent: authorization is separate from feedback handoff.
-            // Only the notice travels, on an allow.
-            return continueCappedCorrection(conversation.state, options)?.notice;
-          };
-          // A guarded Codex arm can be replaced while awaiting publication.
-          // Commit its text and any capped continuation only on an owned finish.
-          if (conflictsWithLiveTurn !== undefined) commitPrompt = recordPrompt;
-          const continuation = commitPrompt === undefined ? recordPrompt() : undefined;
-          const blocked = await armConversation(conversation, config, controller.signal, observationCut, captureScope, lostBoundary,
-            (capture) => { pendingCaptureWindow = capture; },
-            (window, commit) => { pendingFallbackArm = { window, commit }; }, trace);
-          if ((exactCaptureScope(captureScope) || captureScope === "provisional"
-            || (pendingCaptureWindow === undefined && conversation.captureWindow === undefined && !primaryEvidencePolicy(config).toolOnly))
-            && (conversation.provisionalFallbackTurn === undefined || conversation.provisionalFallbackTurn === observationCut.turnId)
-            && activeExchangeHasBaseline(conversation.state)) {
-            armedPrompt = conversation.state.reviewWindow;
-          }
-          if (blocked === undefined) {
-            return continuation === undefined
-              ? { action: "allow" }
-              : { action: "allow", userMessage: boundedUserMessage([continuation]) };
-          }
-          return continuation === undefined
-            ? blocked
-            : { ...blocked, userMessage: boundedUserMessage([continuation, blocked.userMessage]) };
-        }
-        // Live deferrals and ordinary retries keep the provider's claim, as
-        // Pi does. Track exact-scope appends so revocation can undo only its own.
-        const window = conversation.state.reviewWindow;
-        if (window && request.lastAssistantMessage !== undefined) {
-          const index = window.evidence.finalAssistantSummaries.length;
-          rememberFinalAssistantSummaryText(window.evidence, request.lastAssistantMessage);
-          if ((typeof captureScope === "object" || conflictsWithBoundary !== undefined)
-            && window.evidence.finalAssistantSummaries.length > index) {
-            stopSummary = { window, index, exchangeCount: window.exchanges.length };
-          }
-        }
-        if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
-        if (controller.signal.aborted || lostBoundary()) return { action: "allow" };
-        return await settleConversation(conversation, request, config, controller.signal, reconciled, observationCut, captureScope,
-          conflictsWithBoundary === undefined && !conversation.storage ? undefined : lostBoundary, (window, exchange) => { response = { window, exchange }; },
-          () => { latchAtDelivery = true; }, window => { skippedRebase = window; }, attempt);
-      })
-      .then(finish)
-      .catch((error: unknown) => {
-        // Never throw at the broker: an unreviewed turn is always the
-        // provider's to continue.
-        const notice = automaticReviewFailureNotice({ kind: "failure", phase, error, recorded: attempt.recorded, snapshotFailureFallback: fallback,
-          ...(phase === "prompt" ? { retryAt: "a later turn" as const } : {}) });
-        if (!isProvenCancellation(controller.signal, error)) attempt.failure = notice;
-        return finish({ action: "allow", userMessage: boundedUserMessage([notice]) });
-      }).then(async (verdict): Promise<NativeReviewVerdict> => {
-        if (!conversation.storage || conversation.closed) return verdict;
-        const saved = await persist(conversation);
-        const delivery = attempt.delivery;
-        // Publish the claim before exposing feedback to the broker. Both saves
-        // yield, so apply the same cancellation and identity fences after both.
-        if (delivery && verdict.action === "block" && saved && !controller.signal.aborted && !lostBoundary() && !conversation.closed) {
-          beginDeliveryAttempt(delivery);
-          const claimed = await persist(conversation);
-          if (!claimed || controller.signal.aborted || lostBoundary() || conversation.closed || disposed || reported
-            || (typeof captureScope === "object" && !exactCaptureScope(captureScope))) {
-            delivery.status = "queued";
-            delivery.dispatchStartedAt = undefined;
-            if (claimed && !await persist(conversation, conversation.closed)) conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
-          }
-        }
-        if (conversation.closed || disposed || reported) return { action: "allow" };
-        if (lostBoundary() && !identityLost) return { action: "allow" };
-        if (signal.aborted) {
-          if (attempt.started && !conversation.owedFailures.has("disconnected") && !attempt.failure) {
-            oweFailure(conversation, "disconnected", automaticReviewFailureNotice({ kind: "disconnected", phase }));
-          }
-          return { action: "allow" };
-        }
-        if (identityLost) return { action: "allow", userMessage: attempt.failure ?? (attempt.recorded
-          ? "review gate: conversation identity was lost after recording the review; feedback was not delivered on this hook"
-          : automaticReviewFailureNotice({ kind: "interrupted", phase })) };
-        if (controller.signal.aborted) return verdict.action === "allow" ? verdict : { action: "allow" };
-        if (delivery && verdict.action === "block" && typeof captureScope === "object" && !exactCaptureScope(captureScope)) return { action: "allow" };
-        const pending = conversation.state.pendingModelDeliveries;
-        if (pending.some(d => d.status === "uncertain")) {
-          verdict = { ...verdict, userMessage: boundedUserMessage([
-            "review gate: earlier feedback handoff is uncertain; it will not be replayed. Check the prior review before continuing.", verdict.userMessage]) };
-          conversation.state.pendingModelDeliveries = pending.filter(d => d.status !== "uncertain");
-          saveActivity(conversation);
-        }
-        if (delivery && verdict.action === "block") {
-          if (delivery.status !== "dispatching") return { action: "allow", userMessage: boundedUserMessage([
-            reviewStateSaveNotice(conversation.saveError), "Review feedback was not sent.", verdict.userMessage]) };
-          trackNativeReviewHandoff(verdict, outcome => {
-            trace.handoff(outcome);
-            if (conversation.state.pendingModelDeliveries[0] !== delivery) return;
-            if (outcome === "not-written") delivery.status = "queued";
-            else reconcileDeliveryReceipt(delivery, outcome === "handed-off");
-            if (delivery.status === "delivered") delivery.message = "";
-            saveActivity(conversation);
+            return undefined;
           });
         }
-        return saved ? verdict : { ...verdict, userMessage: boundedUserMessage([
-          reviewStateSaveNotice(conversation.saveError), verdict.userMessage]) };
-      });
-
+        const messages = await applyEvidenceMethod(conversation, config, tx.signal, () => tx.lostBoundary());
+        conversation.pendingMethodNotice = boundedUserMessage([conversation.pendingMethodNotice, ...messages]);
+        if (tx.signal.aborted || tx.lostBoundary()) return { action: "allow" };
+        tx.dropGuidance();
+      }
+      if (successor && turnId) {
+        const confirmed = await deps.confirmQueuedReviewPrompt?.(conversation.sessionId, successor.previous, turnId,
+          successor.prompt).catch(() => false);
+        // A third message can interrupt this Stop during the identity read.
+        // Seal the confirmed batch before C's serialized prompt arm, without
+        // consuming the new pending successor or starting a reviewer.
+        const superseded = tx.interruptedByUser && conversation.queuedClaude?.previous === turnId;
+        if (tx.lostBoundary() || signal.aborted || disposed || conversation.closed
+          || (!superseded && (tx.signal.aborted || conversation.queuedClaude !== successor))
+          || conversation.state.reviewWindow !== successor.window || !exactCaptureScope(captureScope)) return { action: "allow" };
+        if (!superseded) conversation.queuedClaude = undefined;
+        if (confirmed) trace.confirmedSuccessor(successor.previous);
+        else {
+          trace.note("deferred", "identity-change");
+          // No interval owns these events. Keep the disclosure on the window
+          // itself; an interval-scoped gap would disappear before the next arm.
+          const loss = successor.observations.length
+            ? "Buffered tool observations were discarded because Claude's queued prompt could not be verified. Tools only cannot reconstruct those actions from workspace changes."
+            : undefined;
+          if (loss) recordToolEventObservability(successor.window.evidence, "Native review", { mode: "structured", description: loss });
+          return { action: "allow", userMessage: boundedUserMessage([
+            "review gate: queued prompt identity could not be confirmed; outstanding work remains pending.", loss]) };
+        }
+        const observations = conversation.observations;
+        const opening = observations.cut("UserPromptSubmit", turnId);
+        observations.openPrompt(opening, successor.window);
+        attachPeerMessages(conversation);
+        for (const event of successor.observations) {
+          if (event.turnId === turnId) observations.note(successor.window, event, false);
+        }
+        tx.rebind(observations.cut("Stop", turnId, request.stopHookActive));
+        if (superseded) observations.detachQueuedPredecessor(turnId, successor.window);
+        if (tx.signal.aborted) return { action: "allow" };
+      }
+      const delivery = conversation.state.pendingModelDeliveries[0];
+      if (delivery?.status === "uncertain" || delivery?.status === "dispatching") {
+        reconcileDeliveryReceipt(delivery, false);
+        // Keep the record through settlement and both saves. An interrupted
+        // hook must not silently consume a pending disclosure.
+      } else if (delivery?.status === "queued") {
+        const window = conversation.state.reviewWindow;
+        const context = delivery.reviewContext;
+        if (retryCut && prior === delivery && window && context?.windowId === window.id && delivery.action
+          && context.exchangeSequence === window.activeExchange?.sequence && exactCaptureScope(captureScope)) {
+          tx.recordVerdict();
+          let reason = delivery.message;
+          if (Buffer.byteLength(reason) > MAX_NATIVE_REVIEW_REASON_BYTES) {
+            // The original bundle was transient. Never dereference a saved
+            // path or send the provider a pointer to a deleted transmission.
+            const dir = await mkdtemp(join(tmpdir(), "pi-review-gate-"));
+            conversation.state.ownedBundleDirs.add(dir);
+            await writeFile(join(dir, "implementing-model-transmission.md"), reason, { flag: "wx", mode: 0o600 });
+            reason = overflowReason(dir, delivery.action);
+          }
+          tx.claim(delivery);
+          return { action: "block", reason, userMessage: "review gate: recovered pending review feedback; original evidence paths may have expired" };
+        }
+        if (request.event === "UserPromptSubmit" || !window || window.id !== context?.windowId
+          || window.activeExchange?.sequence !== context.exchangeSequence) delivery.status = "cancelled";
+        conversation.recoveryNotice = boundedUserMessage([conversation.recoveryNotice,
+          "review gate: earlier feedback was not sent; this hook could not verify its original review and turn."]);
+      }
+      if (request.event === "UserPromptSubmit") {
+        if (conversation.provisionalFallbackTurn !== undefined && captureScope === "provisional"
+          && tx.cut.turnId !== undefined && tx.cut.turnId !== conversation.provisionalFallbackTurn) {
+          // The provider may end a turn without Stop. A fresh prompt on
+          // the owned thread must not inherit the unconfirmed tool basis.
+          await retireWindow(conversation);
+          if (tx.lostBoundary()) return { action: "allow" };
+          if (tx.signal.aborted) {
+            abandonUnarmedPrompt(conversation, request);
+            return { action: "allow" };
+          }
+        }
+        const options = config;
+        const recordPrompt = () => {
+          // Provider callbacks still arm review. They are neither human
+          // guidance in the bundle nor authorization to resume correction.
+          if (!isUserGuidance(request)) return undefined;
+          rememberUserRequest(conversation.state, request.prompt);
+          // #736 U16: a hosted row has no slash commands, so the user's next
+          // prompt into a capped window is `/review-continue`. The follow-up is
+          // not re-sent: authorization is separate from feedback handoff.
+          // Only the notice travels, on an allow.
+          return continueCappedCorrection(conversation.state, options)?.notice;
+        };
+        // A guarded Codex arm can be replaced while awaiting publication.
+        // Commit its text and any capped continuation only on an owned finish.
+        if (conflictsWithLiveTurn !== undefined) tx.stageGuidance(recordPrompt);
+        const continuation = conflictsWithLiveTurn === undefined ? recordPrompt() : undefined;
+        const blocked = await armConversation(conversation, config, captureScope, tx);
+        if ((exactCaptureScope(captureScope) || captureScope === "provisional"
+          || (captureScope === undefined && conversation.captureWindow === undefined && !primaryEvidencePolicy(config).toolOnly))
+          && (conversation.provisionalFallbackTurn === undefined || conversation.provisionalFallbackTurn === tx.cut.turnId)
+          && activeExchangeHasBaseline(conversation.state)) {
+          tx.stageArmedWindow(conversation.state.reviewWindow);
+        }
+        if (blocked === undefined) {
+          return continuation === undefined
+            ? { action: "allow" }
+            : { action: "allow", userMessage: boundedUserMessage([continuation]) };
+        }
+        return continuation === undefined
+          ? blocked
+          : { ...blocked, userMessage: boundedUserMessage([continuation, blocked.userMessage]) };
+      }
+      const window = conversation.state.reviewWindow;
+      if (window && request.lastAssistantMessage !== undefined) tx.appendClaim(window, request.lastAssistantMessage);
+      if (conversation.storage && !await persist(conversation)) conversation.recoveryNotice = reviewStateSaveNotice(conversation.saveError);
+      if (tx.signal.aborted || tx.lostBoundary()) return { action: "allow" };
+      return await settleConversation(conversation, request, config, captureScope,
+        conflictsWithBoundary !== undefined || conversation.storage !== undefined, tx);
+    }, () => steeringCut === undefined
+      || (conversation.state.reviewWindow?.activeExchange === steeringExchange && exactCaptureScope(captureScope)));
     // The chain carries the settled verdict so a second request for this
-    // conversation cannot observe half-applied window state, and so a
-    // deadline-cancelled request's late work can never overlap the window a later
-    // request is using. The CALLER is answered separately: `deadlineAnswer` wins
-    // the race the moment the host's own deadline fires, which is what keeps a
-    // stalled stage from holding the provider's hook past that deadline.
-    conversation.chain = run;
-    const forget = (): void => {
-      if (conversation.lastQueued === trace) conversation.lastQueued = undefined;
-      if (conversation.interruptForPrompt === interruptForPrompt) conversation.interruptForPrompt = undefined;
-      clearDeadline();
-      signal.removeEventListener("abort", relayAbort);
-      turnSignal?.removeEventListener("abort", revokeScope);
-      controller.signal.removeEventListener("abort", abandonObservationPrompt);
-      inFlight.delete(controller);
-      conversation.controllers.delete(controller);
-    };
-    void run.then(forget, forget);
-    return deadlineAnswer === undefined ? run : Promise.race([run, deadlineAnswer]);
+    // conversation cannot observe half-applied window state. The CALLER gets the
+    // transaction's reply, which its own deadline may answer first.
+    conversation.chain = settled;
+    return reply;
   }
 
   /** Identity and record verification happen before the first synchronous turn
@@ -3754,7 +3382,7 @@ export function createNativeReviewCoordinator(
         const conversation = conversations.get(sessionId);
         if (!conversation || conversation.closed || disposed) return;
         logAcceptedSteer(deps, sessionId, turnId);
-        if (conversation.interruptForPrompt) conversation.interruptForPrompt(turnId);
+        if (conversation.assessment) conversation.assessment.interruptForPrompt(turnId);
         else if (conversation.observations.armedTurn() === turnId) conversation.pendingUserTurn = turnId;
       }
     },

@@ -3040,6 +3040,13 @@
       "reason": "The renamed lane guard case runs on Windows; it lists and calls the managed tools in process and starts no executor.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^guarded Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Models are offered; an action outside the scope stays unavailable$"] }]
     },
+    "tests/ownership-continuity.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Claude conversation continuity and successor selection.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/session-host-native-mcp-lane-instances.test.ts": {
       "triage": "a",
       "reason": "The unpinned continuation uses the real Windows transcript reader in an instance-level flow. The paired route-less case checks that the successor cannot inherit the managed owner. The #790 cases check tool access across /resume and /branch.",

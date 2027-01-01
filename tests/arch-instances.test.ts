@@ -884,7 +884,7 @@ test("launch cleanup reads only the settlement phase before it releases a child'
     const prompt = (): Promise<boolean> => { released.push("prompt"); return Promise.resolve(true); };
     const run: NativeProviderLaunchRun = {
       reviewRequested: false, retired: true, abandoned: false, artifactsReleased: false,
-      mcpLane: { revoked: true, claudeContinuity: { monitoringDaemon: true, forks: new Map() } },
+      mcpLane: { revoked: true }, backgroundJobMayOutliveClient: () => true,
       lease: { root: null, cleanup: hook },
     };
     launches.releaseSettled({

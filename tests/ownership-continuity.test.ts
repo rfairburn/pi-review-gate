@@ -35,11 +35,7 @@ import {
 } from "../src/session-host/native-claude-inbox-announcement";
 import type { NativeHookEvent } from "../src/session-host/native-hook-protocol";
 import type { NativeMcpToolEndpoint } from "../src/session-host/native-mcp-stdio";
-import {
-  NativeProviderLaunchOwner,
-  type NativeProviderLaunchRow,
-  type NativeProviderLaunchRun,
-} from "../src/session-host/native-provider-launch";
+import { NativeLaunchArtifacts, NativeLeaseCleanups } from "../src/session-host/native-launch-artifacts";
 import { selectWindowsClaudeDaemonInboxAnnouncement } from "../src/session-host/native-windows-claude-daemon-inbox-announcement";
 import { disposeInstanceManager } from "./helpers/dispose-instance-manager";
 import { shareWindowsAclHelper } from "./helpers/shared-windows-acl-helper";
@@ -677,33 +673,37 @@ test("continuity: the route carries only the current provider's inbox, and a lat
 /* ------------------------------------------------------- launch files */
 
 test("launch files: an attached client's exit asks live whether a background job may outlive it", () => {
-  const unexpected = (): never => assert.fail("release asks the manager nothing else");
-  const launches = new NativeProviderLaunchOwner<NativeProviderLaunchRow, NativeProviderLaunchRun>({
-    isStopping: unexpected, isDisposed: unexpected, isCurrentRow: unexpected, shutdownNotice: unexpected,
-    refusesOpaqueDescriptor: unexpected, retireRun: unexpected, rootToolEvidence: unexpected,
-    onBackendReady: unexpected, onBackendSettled: unexpected,
-  }, undefined);
   let cleaned = 0;
   let asked = 0;
   let mayOutlive = true;
   let phase: InstanceProcessPhase = "live";
-  const run = (): NativeProviderLaunchRun => ({
-    reviewRequested: false, retired: true, abandoned: false, artifactsReleased: false,
-    backgroundJobMayOutliveClient: () => { asked += 1; return mayOutlive; },
-    lease: { root: null, cleanup: () => { cleaned += 1; return new Promise(() => undefined); } },
-  });
-  const row: NativeProviderLaunchRow = { id: "row", workspace: "", process: { phase: () => phase }, claudeAttachRouting: {} };
-  const kept = run();
-  launches.releaseSettled(row, kept);
+  const launch = (routed: boolean): NativeLaunchArtifacts => {
+    const artifacts = new NativeLaunchArtifacts({
+      process: { phase: () => phase }, backendUnsettled: () => false, daemonRouted: () => routed,
+    }, new NativeLeaseCleanups());
+    artifacts.expect({
+      retired: () => true,
+      backgroundJobMayOutliveClient: () => { asked += 1; return mayOutlive; },
+      holdStartupCatalog: () => assert.fail("no catalog was staged"),
+    }, { mcp: false, review: false });
+    artifacts.adopt({ nativeHook: { observation: "prepared", lease: {
+      root: null, cleanup: () => { cleaned += 1; return new Promise(() => undefined); },
+    } } });
+    return artifacts;
+  };
+  const kept = launch(true);
+  kept.release();
   assert.deepEqual([asked, cleaned], [0, 0], "a live client keeps its files without the question");
   phase = "exited";
-  launches.releaseSettled(row, kept);
-  assert.deepEqual([asked, cleaned, kept.artifactsReleased], [1, 0, false]);
+  kept.release();
+  assert.deepEqual([asked, cleaned], [1, 0]);
   mayOutlive = false;
-  launches.releaseSettled(row, kept);
-  assert.deepEqual([asked, cleaned, kept.artifactsReleased], [2, 1, true], "the next attempt reads a fresh answer");
+  kept.release();
+  assert.deepEqual([asked, cleaned], [2, 1], "the next attempt reads a fresh answer");
+  kept.release();
+  assert.deepEqual([asked, cleaned], [2, 1], "released files are never released again");
   mayOutlive = true;
-  launches.releaseSettled({ ...row, claudeAttachRouting: undefined }, run());
+  launch(false).release();
   assert.deepEqual([asked, cleaned], [2, 2], "an unrouted launch has no such job");
 });
 

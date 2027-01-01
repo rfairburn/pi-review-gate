@@ -3,17 +3,15 @@ import { prepareWorkspaceClone } from "./workspace-clone";
 import { cloneFailureNotice, parseWorkspaceCreation, type CloneFailureReason, type WorkspaceCreation, type WorkspaceClone } from "./workspace-creation";
 import { readNativeCallbackDelivery, type NativeCallbackDeliveryState } from "./native-callback-delivery-state";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { IPty } from "@lydell/node-pty";
 import { logApplicationEvent, type ApplicationEvent } from "./application-events";
 import { observeClaudeAttachmentStatus, type ClaudeAttachmentForegroundStatus } from "./native-claude-attachment-status";
 import type { NativeClaudeAttachWindowsDaemonInbox } from "./native-claude-attach-routing-store";
 
-import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, isWorkspaceDirectoryMissing, resolveWorkspaceDirectory } from "./profiles";
+import { NativeAgentRegistry, PreparedProfile, ProfilePreparer, isWorkspaceDirectoryMissing } from "./profiles";
 import {
   NODE_OPTIONS_RESTORE_ENV,
   SESSION_HOST_BOOTSTRAP_ENV,
@@ -22,7 +20,6 @@ import {
   prepareNativeLaunch,
 } from "./launch";
 import {
-  MAX_NATIVE_CLI_ARGS,
   PI_SESSION_NAME_UNAVAILABLE_LABEL,
   PI_SESSION_STARTING_LABEL,
   isNativeCliBackend,
@@ -141,10 +138,7 @@ import type {
 	StatusRenameResult,
 	StatusShutdownResult,
 } from "./broker";
-import type {
-	NativeHookArtifactLease,
-	NativeHookLaunchOutcome,
-} from "./native-hook-launch-prep";
+import type { NativeHookLaunchOutcome } from "./native-hook-launch-prep";
 import { NATIVE_HOOK_TIMEOUT_SECONDS } from "./native-hook-launch-prep";
 import { nativeHookMonotonicMs } from "./native-hook-protocol";
 import type {
@@ -165,45 +159,43 @@ import type {
 } from "./native-review-hook-protocol";
 import type { NativeReviewCaptureScope } from "./native-review-coordinator";
 import type { ParentReviewHost } from "../execution/parent-checkpoint-ledger";
-import {
-	prepareNativeReviewCheckpoint,
-	removeNativeReviewDirectory,
-	type PreparedNativeReviewCheckpoint,
-} from "./native-review-checkpoint";
+import type { PreparedNativeReviewCheckpoint } from "./native-review-checkpoint";
 import {
 	NativeReviewEvidenceOwner,
 	type NativeReviewRun,
 	type NativeReviewRunScope,
 } from "./native-review-evidence-owner";
-import type {
-	NativeReviewHookArtifactLease,
-	NativeReviewHookLaunchOutcome,
-} from "./native-review-hook-launch-prep";
-import { sessionHostStateDir } from "./roster-store";
+import type { NativeReviewHookLaunchOutcome } from "./native-review-hook-launch-prep";
 import {
 	NATIVE_CLI_DEFAULT_TARGET_IDS,
 	type NativeClaudeDaemonRestoreError,
 	type NativeCliNativeMcpOption,
 	type NativeCodexOwnedLaunchPlan,
-	type NativeCodexOwnedTuiConnection,
 } from "./native-cli-launch";
 import {
-	NativeProviderLaunchOwner,
-	ownedCodexBackendKnownEnded,
-	ownsUnsettledCodexBackend,
-	ownsUsableCodexBackend,
-	readNativeCodexOwnedPlan,
+	NativeLeaseCleanups,
 	readNativeHookLaunchOutcome,
 	readNativeMcpLaunchOutcome,
-	requireProvidedDescriptor,
-	takeOwnedTuiConnection,
+} from "./native-launch-artifacts";
+import {
+	ownedCodexBackendKnownEnded,
+	readNativeCodexOwnedPlan,
 	type OwnedNativeCodexBackendResource,
-	type OwnedNativeInitialPrompt,
+} from "./native-launch-codex-backend";
+import {
+	NativeProviderLaunch,
+	type NativeChildSpawn,
+	type NativeBackendSettlementSteps,
+	type NativeLaunchAdmission,
+	type NativeLaunchFailure,
+	type NativeLaunchObservation,
+	type NativeLaunchRow,
+	type NativeLaunchServices,
+	type NativeLaunchTarget,
 } from "./native-provider-launch";
 import { InstanceProcess, type InstanceProcessEvents, type InstanceProcessExitSteps } from "./instance-process";
 import {
 	isValidNativeMcpServerName,
-	type NativeMcpArtifactLease,
 	type NativeMcpLaunchOutcome,
 } from "./native-mcp-launch-prep";
 import { encodeNativeMcpServerFrame, parseNativeMcpBootstrap } from "./native-mcp-protocol";
@@ -2461,8 +2453,12 @@ interface ManagedInstance {
 	 * created with. Immutable for the row; owner-private.
 	 */
 	nativeResumeConversationId?: string;
-	claudeAttachLaunchId?: string;
-	claudeAttachRouting?: NativeClaudeHostedRoute;
+	/**
+	 * Native CLI rows only: the one launch of this row incarnation. It alone owns what that
+	 * launch acquired beside the PTY: its staged files, its accepted daemon route, and its
+	 * owned Codex backend, which keeps this row live while it is unsettled.
+	 */
+	nativeLaunch?: NativeProviderLaunch;
 	claudeAttachMcpProved?: true;
 	claudeDaemonForeground?: ClaudeAttachmentForegroundStatus;
 	/**
@@ -2483,17 +2479,6 @@ interface ManagedInstance {
 	 * then can an explicit `null` withdraw it.
 	 */
 	nativeConversationLive?: boolean;
-	/**
-	 * Native CLI rows only: this launch's owned file-backed startup prompt (issue
-	 * #493). Created synchronously by this manager before the provider runs, so it
-	 * is never hidden inside a pending provider promise. Its files stay until no
-	 * child of this launch can still read them: the launch was abandoned before any
-	 * child existed, or the child actually exited (and any required owned reader
-	 * positively settled) and no owned Codex backend of this launch is unsettled.
-	 */
-	nativeInitialPrompt?: OwnedNativeInitialPrompt;
-	/** This fresh named Codex launch may have created a provider thread, even after settlement. */
-	nativeNamedStartupMayHaveCreatedThread?: true;
 	/**
 	 * Native CLI rows only: the one actual provider conversation title this row's own
 	 * live source positively proved for its CURRENT proved conversation. EPHEMERAL in
@@ -2650,58 +2635,15 @@ interface ManagedInstance {
 	 * The owner-side OPTIONAL native status source of THIS row's current provider
 	 * child (issue #277 native status owner slice): the broker registration issued
 	 * before the child existed, the host's per-run observer, the one status capture
-	 * minted after the spawn, and the private artifacts the launch preparation staged
-	 * for them. Absence means this host armed no status source (or this launch
+	 * minted after the spawn. Absence means this host armed no status source (or this launch
 	 * declined to arm one): the row keeps every existing native behavior, and its
 	 * provider fields stay truthfully unknown. It is replaced only together with the
 	 * row's process incarnation, and retired by stop, removal, exit, spawn failure,
 	 * or manager disposal.
 	 */
 	nativeStatusRun?: OwnedNativeStatusRun;
-	/**
-	 * The ONE owned Codex backend resource of THIS row's current provider child
-	 * (issue #277 owning-manager slice): the lease this manager retains from the
-	 * moment its factory answers until that backend's own positive settlement.
-	 *
-	 * It is ownership of a second process, not a second observation: the row's
-	 * `hasLiveProcess`, its removability, and this run's staged private files all
-	 * stay closed while it is unsettled, and no other row can reach it. Absence means
-	 * this launch carried no owned plan, which is every existing row.
-	 */
-	nativeCodexBackend?: OwnedNativeCodexBackendResource;
-	/**
-	 * Per-row owned-backend generation: the value minted for this row's next owned
-	 * backend, consumed once per backend. A row owns one backend per process
-	 * incarnation, so today this advances at most once per row; it exists so an
-	 * identity never depends on a row id alone.
-	 */
-	nativeCodexBackendGeneration?: number;
-	/**
-	 * True from the instant a native CLI row exists until its launch settles, i.e. while
-	 * no process of this launch can have been created yet. It is what makes that window
-	 * stoppable for an owned-capable Codex row, and it is cleared on every launch path so
-	 * a settled row is never "cancellable" again.
-	 */
-	nativeCliLaunchPending?: boolean;
 	cloneController?: AbortController;
 	cloneFailure?: CloneFailureReason;
-	/**
-	 * The row-level cancellation notification a confirmed Stop publishes while this row's
-	 * launch is still awaiting its provider. The launch races it, exactly as it races the
-	 * manager's shutdown notice, so a stopped row is answered immediately and a provider
-	 * that answers later can create nothing.
-	 */
-	launchCancel?: Promise<void>;
-	resolveLaunchCancel?: () => void;
-	/**
-	 * #953: this row's own bounded startup-restore wait, present only for the one
-	 * automatic roster restoration whose owner opted in. The launch's per-row race
-	 * is not itself a signal the provider's POSIX inventory read can carry, so the
-	 * wait owns its cancellation explicitly: a row-level cancellation or a host
-	 * shutdown aborts this controller, which stops any further probe and guarantees
-	 * a canceled or expired row can never produce a spawn, whatever the race.
-	 */
-	nativeRestoreWait?: { readonly onWaiting: () => void; readonly onConfigBackoff?: () => void; readonly controller: AbortController };
 	/** Spawn admission closes while an idle preflight or confirmed Stop is unresolved. */
 	stopAdmissionClosed: boolean;
 }
@@ -2728,8 +2670,6 @@ interface OwnedNativeStatusRun {
 	claudeStatusLinePrepared?: true;
 	/** The one daemon status monitor of this run has started. */
 	monitoringClaudeDaemon?: true;
-	/** A monitored daemon job, or a successor still undecided: the launch owner keeps its files for either. */
-	readonly backgroundJobMayOutliveClient: () => boolean;
 	/** Raw observer census; never overwritten by the daemon's row projection. */
 	claudeHookPendingInput?: boolean | null;
 	/**
@@ -2773,22 +2713,10 @@ interface OwnedNativeStatusRun {
 	captureIncarnation?: Buffer;
 	captureGeneration?: number;
 	/**
-	 * The private artifacts this launch's hook preparation staged, retained until this
-	 * run's own settlement. Absent means nothing was staged (or it was already
-	 * released), which is also the case for every declined or unprepared launch.
-	 */
-	lease?: NativeHookArtifactLease;
-	/**
 	 * This run's OPTIONAL native MCP lane (#682), armed with the run before the spawn.
 	 * Its callbacks retire with the run; it never outlives it.
 	 */
 	mcpLane?: OwnedNativeMcpLane;
-	/**
-	 * The private artifacts this launch's MCP preparation staged. Same ownership and
-	 * release rule as {@linkcode OwnedNativeStatusRun.lease}: retained until this run's
-	 * own settlement (or abandonment), released at most once with it.
-	 */
-	mcpLease?: NativeMcpArtifactLease;
 	/**
 	 * This run's OPTIONAL native Claude inbox slot (#682), armed with the run before
 	 * the spawn. It is revoked with the run's callbacks and never outlives them.
@@ -2800,46 +2728,12 @@ interface OwnedNativeStatusRun {
 	 * ./native-review-evidence-owner; this run only reports lifecycle edges to it.
 	 */
 	review?: NativeReviewRun;
-	/**
-	 * The private artifacts THIS launch's review-hook preparation staged. Same
-	 * ownership and release rule as {@linkcode OwnedNativeStatusRun.lease} and
-	 * {@linkcode OwnedNativeStatusRun.mcpLease}: retained until this run's own
-	 * settlement (or abandonment), released at most once with them.
-	 */
-	reviewLease?: NativeReviewHookArtifactLease;
-	/**
-	 * True once THIS launch actually carried the review option to the provider (#736).
-	 *
-	 * This is a fact about the LAUNCH, not about the lane: a Stop or a shutdown clears
-	 * {@linkcode OwnedNativeStatusRun.review}'s lane long before an outstanding provider
-	 * answers, and the plugin directory that preparation already staged is still this
-	 * launch's to own. Adoption therefore asks this question, never "is the lane still
-	 * live?", so a late fulfillment can never strand its staged files.
-	 */
-	reviewRequested: boolean;
-	/**
-	 * The required reader settlement of this run's exact PTY handle, when that handle
-	 * is a real Windows ConPTY child whose reader this manager owns. A staged artifact
-	 * the child was told to read stays while such a reader is still draining, and a
-	 * confirmation that never arrives preserves it rather than pretending.
-	 */
-	readerSettlement?: OwnedConptyReaderSettlement;
-	/**
-	 * True once this launch is known to be abandoned: NO child of it can ever exist,
-	 * which is the only condition under which staged private files may be released
-	 * without waiting for a settlement. Retirement of the OBSERVATION SOURCE is not
-	 * abandonment — a run whose observer or registration was released can still own a
-	 * child that is reading those files.
-	 */
-	abandoned: boolean;
 	/** True once this run's static applicability declaration has been published. */
 	supportPublished: boolean;
 	/** True once this run is retired: no callback, observer, or capture may act. */
 	retired: boolean;
 	/** True once this run's status capture has been minted. */
 	activated: boolean;
-	/** True once this run's staged artifacts were released (or none existed). */
-	artifactsReleased: boolean;
 }
 
 /**
@@ -3262,7 +3156,7 @@ async function captureClaudeInboxEndpoint(socketPath: string): Promise<ClaudeInb
  * historical evidence only — never exit, reader, settlement, or liveness proof.
  */
 function ownedForceEscalationAttempted(record: ManagedInstance): boolean {
-	return record.process.forceAttempted || ownedCodexBackendForceEscalationAttempted(record.nativeCodexBackend);
+	return record.process.forceAttempted || ownedCodexBackendForceEscalationAttempted(record.nativeLaunch?.backend);
 }
 
 /** The backend half of {@linkcode ownedForceEscalationAttempted}: this exact resource's lease bit. */
@@ -3815,69 +3709,6 @@ function validateNativeCliTarget(value: unknown): string {
 	return value;
 }
 
-/**
- * Validate and canonicalize the workspace one native CLI row was explicitly
- * given. This is the whole setup an ordinary provider child needs: an existing
- * directory, canonically resolved so the descriptor cwd is
- * cwd-independent. No Pi agent directory, config, profile, or skill work happens
- * here or anywhere else on this path.
- *
- * The resolution IS the host's shared Pi workspace resolution
- * ({@linkcode resolveWorkspaceDirectory}): a leading bare `~`/`~/` expands
- * against the home directory, a relative spelling resolves against this
- * process's working directory, and the result is the canonical real path. A
- * native row therefore accepts exactly the spellings a Pi row accepts, because
- * both rows go through the one resolver — this adds no second rule, and it
- * never asks a shell to expand anything. No environment-variable or
- * `~otheruser` form is expanded here any more than it is for Pi.
- */
-function canonicalNativeWorkspace(workspace: string, createWorkspace = false): string {
-	return resolveWorkspaceDirectory(workspace, "the native CLI workspace", { createWorkspace });
-}
-
-/**
- * Validate one native CLI launch descriptor the provider composed, against this
- * row's own selected canonical workspace, and return a private copy. The
- * descriptor is the full interactive launch: one executable plus its argv and
- * environment, applied verbatim at spawn. Requiring the cwd to be exactly the
- * selected workspace is what keeps one row = one workspace true for a child the
- * manager did not compose; anything else about the provider's argv or environment
- * is the provider's own decision.
- */
-function validatedNativeCliDescriptor(value: unknown, workspace: string): NativeLaunchDescriptor {
-	if (!isPlainRecord(value)) {
-		throw new Error("session-host: the native CLI launch provider returned no launch descriptor");
-	}
-	const file = value.file;
-	if (typeof file !== "string" || file.length === 0 || /[\u0000-\u001f\u007f-\u009f]/.test(file)) {
-		throw new Error("session-host: the native CLI launch descriptor must name exactly one executable file");
-	}
-	const args = value.args;
-	if (!Array.isArray(args) || args.length > MAX_NATIVE_CLI_ARGS
-		|| args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
-		throw new Error(`session-host: the native CLI launch descriptor requires at most ${MAX_NATIVE_CLI_ARGS} string arguments`);
-	}
-	// A batch child's Windows command line reaches the pinned public spawn
-	// verbatim, so it is validated as one printable non-empty string and never
-	// silently dropped: a descriptor that carries an unusable one is refused
-	// rather than spawned as a bare interpreter with no command.
-	const commandLine = value.commandLine;
-	if (commandLine !== undefined
-		&& (typeof commandLine !== "string" || commandLine.length === 0 || /[\u0000-\u001f\u007f]/.test(commandLine))) {
-		throw new Error("session-host: the native CLI launch descriptor's Windows command line must be one printable non-empty string");
-	}
-	const env = value.env;
-	if (!isPlainRecord(env)
-		|| Object.values(env).some((entry) => entry !== undefined && typeof entry !== "string")) {
-		throw new Error("session-host: the native CLI launch descriptor requires an environment of string values");
-	}
-	const cwd = value.cwd;
-	if (typeof cwd !== "string" || !isAbsolute(cwd) || realpathSync(cwd) !== workspace) {
-		throw new Error("session-host: the native CLI launch descriptor does not target this row's selected workspace");
-	}
-	return { file, args: [...args], ...(commandLine === undefined ? {} : { commandLine }), env: { ...env } as NodeJS.ProcessEnv, cwd };
-}
-
 /** A fresh child environment with this host's own capability tokens removed. */
 function nativeCliChildEnv(descriptorEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env = { ...descriptorEnv };
@@ -3894,6 +3725,11 @@ function isNativeCliRow(record: ManagedInstance): boolean {
 function ownsProcessHandle(record: ManagedInstance): boolean {
 	const phase = record.process.phase();
 	return phase === "live" || phase === "exited";
+}
+
+/** Whether this row's launch owns a backend whose own settlement is not proven yet. */
+function ownsUnsettledCodexBackend(record: ManagedInstance): boolean {
+	return record.nativeLaunch?.ownsUnsettledBackend() === true;
 }
 
 /**
@@ -3973,8 +3809,6 @@ export class InstanceManager {
 	readonly #sessionMessaging?: InstanceManagerOptions["sessionMessaging"];
 	readonly #getSidebarTitleColumns?: () => number;
 	readonly #ptyFactory: PtyFactory;
-	readonly #nativeCliLaunch?: NativeCliLaunch;
-	readonly #claudeAttachSlot?: (rowId: string) => string | undefined;
 	/** The OPTIONAL owner-side native hook registrar, or absent for every existing host. */
 	readonly #nativeHookRegistrar?: NativeHookSourceRegistrar;
 	/** The OPTIONAL owner-side per-run status observer factory, paired with the registrar. */
@@ -3996,7 +3830,6 @@ export class InstanceManager {
 	readonly #nativeClaudeInbox: boolean;
 	/** #682: the inbox opt-in is scoped to runs whose own MCP lane is kept. */
 	readonly #nativeClaudeInboxRequiresMcpLane: boolean;
-	readonly #ownedCodexBackendFactory?: OwnedCodexBackendFactory;
 	readonly #codexNameEdits = new WeakMap<NativeCodexNameEdit, OwnedCodexNameScope>();
 	readonly #codexNameEditsInFlight = new WeakSet<ManagedInstance>();
 	/** #682 (Codex callback): the trusted host's opt-in; requires the lane and the owned factory. */
@@ -4029,8 +3862,8 @@ export class InstanceManager {
 	 * row can never make an unconfirmed required release disappear.
 	 */
 	readonly #ownedConptyReaders = new Set<OwnedConptyReaderSettlement>();
-	/** Owns what a native provider launch acquires beside its PTY, until it settles. */
-	readonly #providerLaunch: NativeProviderLaunchOwner<ManagedInstance, OwnedNativeStatusRun>;
+	/** What this host gives every row's native launch. Each launch owns its own state. */
+	readonly #nativeLaunchServices: NativeLaunchServices;
 	/** The only writer of which saved Pi conversation each Pi row owns or reserves. */
 	readonly #piConversations = new PiConversationOwnership((rowId) => {
 		return this.#records.get(rowId)?.process.phase() === "live";
@@ -4133,8 +3966,6 @@ export class InstanceManager {
 		if (options.nativeCliLaunch !== undefined && typeof options.nativeCliLaunch !== "function") {
 			throw new Error("session-host: nativeCliLaunch must be a function or absent");
 		}
-		this.#nativeCliLaunch = options.nativeCliLaunch;
-		this.#claudeAttachSlot = options.claudeAttachSlot;
 		// The optional native status source is ONE feature with two halves: a
 		// registrar with no reader, or a reader with no source, is a wiring mistake
 		// that would either stage private artifacts for nothing or leave a hosted row
@@ -4260,14 +4091,13 @@ export class InstanceManager {
 			&& typeof options.ownedCodexBackendFactory !== "function") {
 			throw new Error("session-host: ownedCodexBackendFactory must be a function or absent");
 		}
-		this.#ownedCodexBackendFactory = options.ownedCodexBackendFactory;
 		// #682 (Codex callback): an explicit opt-in that needs the lane (the only way
 		// managed work exists for a native row) and the owned backend it writes to.
 		const codexCallback: unknown = options.nativeCodexCallback;
 		if (codexCallback !== undefined && typeof codexCallback !== "boolean") {
 			throw new Error("session-host: nativeCodexCallback must be a boolean or absent");
 		}
-		if (codexCallback === true && (this.#nativeMcpLane === undefined || this.#ownedCodexBackendFactory === undefined)) {
+		if (codexCallback === true && (this.#nativeMcpLane === undefined || options.ownedCodexBackendFactory === undefined)) {
 			throw new Error("session-host: nativeCodexCallback requires nativeMcpLane and ownedCodexBackendFactory");
 		}
 		this.#nativeCodexCallback = codexCallback === true;
@@ -4286,17 +4116,14 @@ export class InstanceManager {
 			isViewableRow: (sessionId) => isViewableRow(this.#records.get(sessionId)),
 			recomputeGeometry: (sessionId) => this.#recomputeViewerGeometry(sessionId),
 		});
-		this.#providerLaunch = new NativeProviderLaunchOwner<ManagedInstance, OwnedNativeStatusRun>({
-			isStopping: () => this.#stopping,
-			isDisposed: () => this.#disposed,
-			isCurrentRow: (record) => this.#records.get(record.id) === record,
-			shutdownNotice: () => this.#awaitShutdownNotice(),
-			refusesOpaqueDescriptor: () => this.#shutdownPlatform === "win32",
-			retireRun: (run) => this.#retireNativeStatusRun(run),
-			rootToolEvidence: (_record, run, binding) => run?.review?.codexToolEvidence(binding),
-			onBackendReady: (record, resource, ready) => this.#onOwnedCodexBackendReady(record, resource, ready),
-			onBackendSettled: (record, resource) => this.#onOwnedCodexBackendSettled(record, resource),
-		}, this.#ownedCodexBackendFactory);
+		this.#nativeLaunchServices = Object.freeze({
+			provider: options.nativeCliLaunch,
+			backendFactory: options.ownedCodexBackendFactory,
+			claudeAttachSlot: options.claudeAttachSlot,
+			env: this.#env,
+			platform: this.#shutdownPlatform,
+			leaseCleanups: new NativeLeaseCleanups(),
+		});
 		// #682: subscribed last, so a constructor that refused its options never
 		// leaves a live subscription behind. A transition only redraws the exact
 		// row whose CURRENT run it names; the value is re-read by list().
@@ -4607,8 +4434,7 @@ export class InstanceManager {
 		// A removed row retires its OPTIONAL native status source too: its broker
 		// callbacks stop now, and its staged private files are released at the end of this
 		// teardown, once this row's own settlement gate below can be evaluated.
-		const statusRun = record.nativeStatusRun;
-		this.#retireNativeStatusRun(statusRun);
+		this.#retireNativeStatusRun(record.nativeStatusRun);
 		this.#releaseRegistration(record);
 		record.process.release();
 		try {
@@ -4621,8 +4447,8 @@ export class InstanceManager {
 		record.profile = undefined;
 		// Removability already required a settled owned backend; this is the idempotent
 		// latch, so a resource can never outlive the row that owns it.
-		this.#providerLaunch.retireBackend(record.nativeCodexBackend);
-		this.#providerLaunch.releaseSettled(record, statusRun);
+		record.nativeLaunch?.retireBackend();
+		record.nativeLaunch?.releaseFiles();
 		this.#safeChanged(record.id);
 	}
 
@@ -4644,13 +4470,13 @@ export class InstanceManager {
 			// launch races — which is what makes a later provider answer create neither a
 			// backend nor a TUI. Without that intent retained here, a stopped row would
 			// simply launch when its provider finally returned.
-			if (record.cloneController || this.#pendingOwnedCodexPreparation(record)) {
+			if (record.cloneController || record.nativeLaunch?.cancellableBeforeChild()) {
 				if (options?.confirmed !== true) return { status: "confirmation-required", forced: false };
 				record.stopAdmissionClosed = true;
 				this.#closeStartupInput(record, true);
 				this.#retireNativeStatusRun(record.nativeStatusRun);
 				record.cloneController?.abort();
-				this.#providerLaunch.cancel(record);
+				record.nativeLaunch?.cancel();
 				return { status: "unconfirmed", forced: ownedForceEscalationAttempted(record) };
 			}
 			return { status: "unavailable", forced: ownedForceEscalationAttempted(record) };
@@ -4782,7 +4608,7 @@ export class InstanceManager {
 		// gets a configured native launch target either: an explicit operator choice
 		// that cannot apply is refused rather than silently ignored.
 		if (isNativeCliBackend(backend)) {
-			if (this.#nativeCliLaunch === undefined) {
+			if (this.#nativeLaunchServices.provider === undefined) {
 				throw new Error("session-host: this host has no native CLI launch provider, so the requested backend cannot start");
 			}
 			if (profile !== undefined) {
@@ -4863,7 +4689,6 @@ export class InstanceManager {
 						: { nativeResumeConversationId, nativeConversationId: nativeResumeConversationId }),
 					nativeConversationConfirmed: false,
 					nativeConversationLive: false,
-					...(claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId }),
 				}
 				: {}),
 			busy: null,
@@ -4877,9 +4702,6 @@ export class InstanceManager {
 			activityRefreshEpisodeOpen: false,
 			statusRevision: 0,
 			nativeStatusObserverGeneration: 0,
-			// A native CLI row's launch is in preparation from the moment this row exists,
-			// so a confirmed Stop can cancel it before any child of it is created.
-			nativeCliLaunchPending: isNativeCliBackend(options.backend),
 			...(clone ? { cloneController: new AbortController() } : {}),
 			activity: [],
 			cols: this.#cols,
@@ -4887,12 +4709,6 @@ export class InstanceManager {
 			geometryRevision: 0,
 			lastInputOrdinal: 0,
 			startupInputOpen: false,
-			// #953: only the one opted-in restoration carries a wait, and its
-			// controller is created with the row so no later step can miss it.
-			...(claudeRestoreWait === undefined
-				? {}
-				: { nativeRestoreWait: { onWaiting: claudeRestoreWait.onWaiting,
-					onConfigBackoff: claudeRestoreWait.onConfigBackoff, controller: new AbortController() } }),
 			launchSettled: false,
 			profileReleased: false,
 			profileReleaseSettled: false,
@@ -4905,6 +4721,14 @@ export class InstanceManager {
 				? NO_PI_CONVERSATION
 				: this.#piConversations.enroll(id, savedSession),
 		};
+		if (isNativeCliBackend(backend)) {
+			// In preparation from the moment this row exists, so a confirmed Stop or a shutdown
+			// can cancel it before any child of it is created.
+			record.nativeLaunch = this.#openNativeLaunch(record, {
+				rowId: id, backend, resumeConversationId: nativeResumeConversationId,
+				attachLaunchId: claudeAttachLaunchId, restoreWait: claudeRestoreWait,
+			});
+		}
 		this.#records.set(id, record);
 		this.#logSession(record, {
 			event: "session.create", current: "starting", outcome: "started",
@@ -5805,11 +5629,6 @@ export class InstanceManager {
 			retired: false,
 			activated: false,
 			supportPublished: false,
-			artifactsReleased: false,
-			abandoned: false,
-			reviewRequested: false,
-			backgroundJobMayOutliveClient: () => run.monitoringClaudeDaemon === true
-				|| run.mcpLane?.claudeContinuity?.undecided === true,
 		};
 		// Published before the source exists so every routing guard below has one
 		// authority for "this run is still this row's current one".
@@ -5971,7 +5790,7 @@ export class InstanceManager {
 		this.#publishNativeStatusSupport(run);
 		// And it is offered this run's owned-backend facts now, once, only while the run,
 		// its backend, and its capture are all still the current ones.
-		this.#deliverOwnedCodexBackendObservation(record, run, record.nativeCodexBackend);
+		this.#deliverOwnedCodexBackendObservation(record, run);
 	}
 
 	/**
@@ -6215,7 +6034,7 @@ export class InstanceManager {
 		// is emitted), but its MCP lane ends here (#682) when the observer publishes.
 		const lane = run.mcpLane;
 		const resource = lane?.ownedBackend;
-		if (lane !== undefined && resource !== undefined && record.nativeCodexBackend === resource
+		if (lane !== undefined && resource !== undefined && record.nativeLaunch?.backend === resource
 			&& nativeMcpCodexRootWithdrawn(resource)) {
 			this.#revokeNativeMcpLane(lane);
 		}
@@ -6287,7 +6106,7 @@ export class InstanceManager {
 		if (!isNativeConversationId(conversationId)) {
 			return false;
 		}
-		const namedStartupId = record.nativeCodexBackend?.observationSource?.namedStartupConversationId;
+		const namedStartupId = record.nativeLaunch?.backend?.observationSource?.namedStartupConversationId;
 		if (namedStartupId !== undefined && record.nativeConversationConfirmed !== true && conversationId !== namedStartupId
 			&& !this.#nativeCodexExactResumeSuccessorIdentity(record, run, conversationId)) {
 			this.#logIdentityRejection(record, conversationId);
@@ -6323,7 +6142,7 @@ export class InstanceManager {
 		run.mcpLane?.claudeContinuity?.dispatchAccepted(conversationId);
 		if (record.nativeConversationId === conversationId) {
 			this.#logIdentity(record, conversationId, held, firstProof && conversationId === expected);
-			if (firstProof && record.claudeAttachRouting?.attached !== true) this.#safeChanged(record.id);
+			if (firstProof && record.nativeLaunch?.route?.attached !== true) this.#safeChanged(record.id);
 			return true;
 		}
 		// A genuine rebind to another conversation: whatever title the previous one
@@ -6574,7 +6393,7 @@ export class InstanceManager {
 		if (this.#codexNameEditsInFlight.has(record)) return "refused";
 		this.#codexNameEditsInFlight.add(record);
 		const controller = new AbortController();
-		const signal = AbortSignal.any([controller.signal, resource.controller.signal]);
+		const signal = AbortSignal.any([controller.signal, resource.signal]);
 		const timeoutMs = NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS;
 		const deadline = performance.now() + timeoutMs;
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -6604,7 +6423,7 @@ export class InstanceManager {
 	#readOwnedCodexNameScope(record: ManagedInstance | undefined): OwnedCodexNameScope | undefined {
 		const run = record?.nativeStatusRun;
 		const observer = run?.observer;
-		const resource = record?.nativeCodexBackend;
+		const resource = record?.nativeLaunch?.backend;
 		const source = resource?.observationSource;
 		const facts = source?.tuiRootFacts;
 		if (record === undefined || record.backend !== "codex" || run?.backend !== "codex"
@@ -6628,7 +6447,7 @@ export class InstanceManager {
 				|| record.nativeStatusRun !== run || run.observer !== observer || run.retired || !run.activated
 				|| run.capture === undefined || record.nativeCliIncarnation !== run.captureIncarnation
 				|| record.nativeStatusObserverGeneration !== run.captureGeneration || !this.#nativeCliInputAdmissible(record)
-				|| record.nativeCodexBackend !== resource || !resource.ready || resource.retired || resource.settled) return undefined;
+				|| record.nativeLaunch?.backend !== resource || !resource.ready || resource.retired || resource.settled) return undefined;
 			return { record, run, observer, resource, threadId, connectionId, selection, proof };
 		} catch {
 			return undefined;
@@ -6653,10 +6472,11 @@ export class InstanceManager {
 		if (record === undefined || !isNativeCliBackend(record.backend) || record.nativeCliTarget === undefined) {
 			return undefined;
 		}
+		const attachLaunchId = record.nativeLaunch?.attachLaunchId;
 		return Object.freeze({
 			targetId: record.nativeCliTarget,
 			...(record.nativeConversationId === undefined ? {} : { conversationId: record.nativeConversationId }),
-			...(record.claudeAttachLaunchId === undefined ? {} : { claudeAttachLaunchId: record.claudeAttachLaunchId }),
+			...(attachLaunchId === undefined ? {} : { claudeAttachLaunchId: attachLaunchId }),
 		});
 	}
 
@@ -6672,7 +6492,7 @@ export class InstanceManager {
 	hasProvedNativeConversation(instanceId: string): boolean {
 		const record = this.#records.get(instanceId);
 		return record !== undefined && isNativeCliBackend(record.backend) && record.nativeConversationConfirmed === true
-			&& (record.claudeAttachRouting?.attached !== true || record.claudeAttachMcpProved === true);
+			&& (record.nativeLaunch?.route?.attached !== true || record.claudeAttachMcpProved === true);
 	}
 
 	/**
@@ -6724,7 +6544,7 @@ export class InstanceManager {
 
 	/** Owner-only SessionSpawn outcome evidence: settlement cannot undo a possible native thread creation. */
 	mayHaveCreatedNamedCodexThread(instanceId: string): boolean {
-		return this.#records.get(instanceId)?.nativeNamedStartupMayHaveCreatedThread === true;
+		return this.#records.get(instanceId)?.nativeLaunch?.mayHaveCreatedNamedThread === true;
 	}
 
 	/**
@@ -7453,7 +7273,6 @@ export class InstanceManager {
 	#activateNativeStatusRun(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun | undefined,
-		ownedBackend?: OwnedNativeCodexBackendResource,
 	): void {
 		if (run === undefined || run.retired || record.nativeStatusRun !== run) {
 			return;
@@ -7477,7 +7296,7 @@ export class InstanceManager {
 		// first moment an owned backend's facts can be qualified, and it comes before any
 		// baseline claim: a source that can state "started idle" must first know whether the
 		// backend behind this row is genuinely this host's own.
-		this.#deliverOwnedCodexBackendObservation(record, run, ownedBackend ?? record.nativeCodexBackend);
+		this.#deliverOwnedCodexBackendObservation(record, run);
 		// The child exists, this run's capture is bound to this exact handle and
 		// incarnation, and nothing has been typed into the row: that is the only
 		// moment a source may state its launch-time baseline, and the only fact the
@@ -7487,7 +7306,7 @@ export class InstanceManager {
 		try {
 			// A new attach client tells us nothing about the already-running job's
 			// foreground state or its background membership.
-			if (record.claudeAttachRouting?.attached !== true) run.observer?.observeOwnedStartup?.();
+			if (record.nativeLaunch?.route?.attached !== true) run.observer?.observeOwnedStartup?.();
 		} catch {
 			// An observer's own baseline claim is contained: the run stays live.
 		}
@@ -7572,7 +7391,7 @@ export class InstanceManager {
 						&& run.captureIncarnation === record.nativeCliIncarnation,
 					provedConversationId: record.nativeConversationLive === true && this.hasProvedNativeConversation(record.id)
 						? record.nativeConversationId : undefined,
-					codexBackendGeneration: record.nativeCodexBackendGeneration,
+					codexBackendGeneration: record.nativeLaunch?.backendGenerations,
 				});
 			},
 			managedConversation: () => {
@@ -7582,7 +7401,7 @@ export class InstanceManager {
 					conversationId: scope.conversationId, providerId: lane?.claudeContinuity?.providerId, runScope: scope.runScope,
 				});
 			},
-			codexBackend: () => record.nativeCodexBackend,
+			codexBackend: () => record.nativeLaunch?.backend,
 			codexWorkspaceProved: (resource, threadId, connectionId, selection) =>
 				this.#codexRecoveredWorkspaceProved(run, resource, threadId, connectionId, selection, false),
 		};
@@ -7730,7 +7549,7 @@ export class InstanceManager {
 			current: () => this.#nativeMcpLaneRunFencesHold(record, run, lane),
 			runOwned: () => !run.retired && record.nativeStatusRun === run,
 			identity: () => ({ conversationId: record.nativeConversationId, live: record.nativeConversationLive === true }),
-			route: () => record.claudeAttachRouting,
+			route: () => record.nativeLaunch?.route,
 			scope: () => lane.scope,
 			retireCalls: () => {
 				if (lane.scope !== undefined) {
@@ -7750,16 +7569,16 @@ export class InstanceManager {
 			promote: (step) => {
 				if (step.kind === "hook") this.#routeNativeHookEvent(record, run, step.event);
 				else if (step.kind === "settled") {
-					if (record.claudeAttachRouting !== undefined) this.#observeNativeClaudeDaemon(record, run, record.claudeAttachRouting);
+					const route = record.nativeLaunch?.route;
+					if (route !== undefined) this.#observeNativeClaudeDaemon(record, run, route);
 				} else if (run.claudeInbox !== undefined) {
 					if (step.kind === "inbox") this.#acceptClaudeInboxAnnouncement(record, run, run.claudeInbox, step.candidate);
 					else this.#acceptWindowsClaudeDaemonInbox(record, run, run.claudeInbox, step.candidate, true);
 				}
 			},
 			routeSaved: (route) => {
-				if (record.claudeAttachRouting !== route || run.retired || this.#records.get(record.id) !== record) return;
-				record.claudeAttachLaunchId = record.claudeAttachRouting.launchId;
-				this.#safeChanged(record.id);
+				if (run.retired || this.#records.get(record.id) !== record) return;
+				if (record.nativeLaunch?.routeSaved(route) === true) this.#safeChanged(record.id);
 			},
 		};
 	}
@@ -7869,7 +7688,7 @@ export class InstanceManager {
 			if (lane.requiresOwnedBackend) {
 				// A Codex conversation is carried by this run's owned backend: bind only
 				// while that exact backend is ready and running, and pin it.
-				const resource = record.nativeCodexBackend;
+				const resource = record.nativeLaunch?.backend;
 				if (resource === undefined || !nativeMcpOwnedBackendLive(resource) || nativeMcpCodexRootWithdrawn(resource)) {
 					this.#revokeNativeMcpLane(lane);
 					return;
@@ -7984,7 +7803,7 @@ export class InstanceManager {
 		run: OwnedNativeStatusRun,
 		conversationId: string,
 	): boolean {
-		const resource = record.nativeCodexBackend;
+		const resource = record.nativeLaunch?.backend;
 		if (run.backend !== "codex" || record.backend !== "codex" || resource === undefined
 			|| !nativeMcpOwnedBackendLive(resource) || nativeMcpCodexRootWithdrawn(resource)) {
 			return false;
@@ -8035,7 +7854,7 @@ export class InstanceManager {
 		}
 		if (lane.requiresOwnedBackend) {
 			const resource = lane.ownedBackend;
-			if (resource === undefined || record.nativeCodexBackend !== resource
+			if (resource === undefined || record.nativeLaunch?.backend !== resource
 				|| !nativeMcpOwnedBackendLive(resource) || nativeMcpCodexRootWithdrawn(resource)) {
 				return false;
 			}
@@ -8175,7 +7994,7 @@ export class InstanceManager {
 			|| record.nativeStatusRun !== run || record.backend !== "codex" || this.#records.get(record.id) !== record) {
 			return undefined;
 		}
-		const resource = record.nativeCodexBackend;
+		const resource = record.nativeLaunch?.backend;
 		if (resource === undefined || !nativeMcpOwnedBackendLive(resource)) return undefined;
 		const reader = this.#codexCallbackFacts.get(resource);
 		const source = resource.observationSource?.tuiRootFacts;
@@ -8330,7 +8149,7 @@ export class InstanceManager {
 		const scope = this.#nativeMcpLaneCurrentScope(record, run, lane);
 		const resource = lane.ownedBackend;
 		if (scope === undefined || scope.successor !== undefined || scope.connection !== undefined
-			|| resource === undefined || record.nativeCodexBackend !== resource
+			|| resource === undefined || record.nativeLaunch?.backend !== resource
 			|| this.#codexHandshakeVersion(run, lane) !== undefined) {
 			return undefined;
 		}
@@ -8473,7 +8292,7 @@ export class InstanceManager {
 		if (scope === undefined) {
 			throw new Error("session-host: the native MCP lane has no current proved conversation");
 		}
-		if (restoreAttachedClaude && (record.claudeAttachRouting?.attached !== true || run.backend !== "claude"
+		if (restoreAttachedClaude && (record.nativeLaunch?.route?.attached !== true || run.backend !== "claude"
 			|| !record.claudeAttachMcpProved || this.#nativeMcpLiveConnection(lane) === undefined || call !== undefined)) {
 			throw new Error("session-host: no verified Claude attachment to recover");
 		}
@@ -9139,7 +8958,7 @@ export class InstanceManager {
 		candidate: WindowsClaudeDaemonInboxAnnouncementCandidate,
 		persist: boolean,
 	): void {
-		if (record.claudeAttachRouting?.windowsManaged !== true) return;
+		if (record.nativeLaunch?.route?.windowsManaged !== true) return;
 		const announced = readWindowsClaudeDaemonInboxAnnouncement(candidate);
 		const version = inbox.version;
 		if (announced === undefined || version === undefined || !this.#claudeInboxRunCurrent(record, run, inbox)) return;
@@ -9660,7 +9479,7 @@ export class InstanceManager {
 		if (!this.#nativeMcpLaneRunFencesHold(record, run, lane)) {
 			const resource = lane.ownedBackend;
 			if (resource !== undefined && nativeMcpCodexRootWithdrawn(resource)) return { reason: "root-withdrawn" };
-			if (resource === undefined || record.nativeCodexBackend !== resource || !nativeMcpOwnedBackendLive(resource)) {
+			if (resource === undefined || record.nativeLaunch?.backend !== resource || !nativeMcpOwnedBackendLive(resource)) {
 				return { reason: "backend-not-live" };
 			}
 			return { reason: "run-not-current" };
@@ -9724,7 +9543,7 @@ export class InstanceManager {
 				// #1060: the user continuing a stopped conversation is a row change, so
 				// the owner re-reads its callback state at once. Nothing is sent.
 				facts.onCallbackStopCleared?.(() => {
-					if (this.#records.get(record.id) === record && record.nativeCodexBackend === resource) this.#safeChanged(record.id);
+					if (this.#records.get(record.id) === record && record.nativeLaunch?.backend === resource) this.#safeChanged(record.id);
 				});
 			}
 		} catch {
@@ -9733,60 +9552,58 @@ export class InstanceManager {
 	}
 
 	/**
-	 * This row's owned backend positively settled; the launch owner set `settled` just
-	 * before this. It never claims anything about the TUI: a backend that settled while
-	 * its row's PTY is still live leaves that row live, and the row's own exit stays the
-	 * only witness of the TUI's end.
-	 *
-	 * Settlement also retires the resource: a lease that has finished is not a capability
-	 * this manager may still build a TUI on, so a readiness answer that arrives afterwards
-	 * is refused by the same fence every other stale continuation is.
+	 * This row's part of its owned backend's positive settlement; the launch runs it once, in
+	 * order. It never claims anything about the TUI: a backend that settled while its row's
+	 * PTY is still live leaves that row live, and the row's own exit stays the only witness of
+	 * the TUI's end.
 	 */
-	#onOwnedCodexBackendSettled(record: ManagedInstance, resource: OwnedNativeCodexBackendResource): void {
-		// #903: a settled backend is no longer a capability this row can prove a live name
-		// scope on, so any peer selection token minted for it is withdrawn here, BEFORE the
-		// ordinary notice this path already sends carries the row's new shape.
-		if (record.nativeNameSelectionScope?.resource === resource) {
-			this.#nativeNameSelectionToken(record, undefined);
-		}
-		this.#providerLaunch.retireBackend(resource);
-		// A Codex MCP lane carried by this backend ends with it (#682). The row's
-		// retained status identity is untouched; only the lane is revoked.
-		const lane = record.nativeStatusRun?.mcpLane;
-		if (lane !== undefined && lane.requiresOwnedBackend
-			&& (lane.ownedBackend ?? record.nativeCodexBackend) === resource) {
-			this.#revokeNativeMcpLane(lane);
-		}
-		// The backend is one of the children this launch was told to give its hook files
-		// to, so its settlement is what can finally make that release safe.
-		this.#providerLaunch.releaseSettled(record, record.nativeStatusRun);
-		if (this.#records.get(record.id) === record) {
-			if (this.#disposed && record.nativeCodexBackend === resource
-				&& record.process.phase() !== "live") {
-				// Disposal deliberately preserved this row's registration and terminal surface
-				// while either of its two processes was unsettled. A TUI that already exited can
-				// never come back to finish that teardown, so this settlement — the last
-				// outstanding proof — completes the deferred per-row cleanup instead of retaining
-				// a terminal surface, its buffers, and its subscriptions for the rest of the
-				// process. A still-live TUI is left entirely alone: its own exit owns that.
-				this.#releaseRegistration(record);
-				try {
-					record.surface?.dispose();
-				} catch {
-					// Contained, exactly as on the late PTY-exit path.
+	#backendSettlementSteps(record: ManagedInstance): NativeBackendSettlementSteps {
+		return {
+			withdraw: (resource) => {
+				// #903: a settled backend is no longer a capability this row can prove a live name
+				// scope on, so any peer selection token minted for it is withdrawn here, BEFORE the
+				// ordinary notice below carries the row's new shape.
+				if (record.nativeNameSelectionScope?.resource === resource) {
+					this.#nativeNameSelectionToken(record, undefined);
 				}
-				record.surface = undefined;
-			}
-			this.#safeChanged(record.id);
-		}
+			},
+			endLane: (resource) => {
+				// A Codex MCP lane carried by this backend ends with it (#682). The row's
+				// retained status identity is untouched; only the lane is revoked.
+				const lane = record.nativeStatusRun?.mcpLane;
+				if (lane !== undefined && lane.requiresOwnedBackend
+					&& (lane.ownedBackend ?? resource) === resource) {
+					this.#revokeNativeMcpLane(lane);
+				}
+			},
+			report: () => {
+				if (this.#records.get(record.id) !== record) return;
+				if (this.#disposed && record.process.phase() !== "live") {
+					// Disposal deliberately preserved this row's registration and terminal surface
+					// while either of its two processes was unsettled. A TUI that already exited can
+					// never come back to finish that teardown, so this settlement — the last
+					// outstanding proof — completes the deferred per-row cleanup instead of retaining
+					// a terminal surface, its buffers, and its subscriptions for the rest of the
+					// process. A still-live TUI is left entirely alone: its own exit owns that.
+					this.#releaseRegistration(record);
+					try {
+						record.surface?.dispose();
+					} catch {
+						// Contained, exactly as on the late PTY-exit path.
+					}
+					record.surface = undefined;
+				}
+				this.#safeChanged(record.id);
+			},
+		};
 	}
 
 	/**
 	 * Offer this run's backend facts to this run's own observer, once.
 	 *
 	 * Every fence is re-proved at delivery: the run is this row's current, unretired,
-	 * activated run with its capture bound to the live handle; the backend is this row's
-	 * current, unretired, ready resource; and the delivery has not happened before. A
+	 * activated run with its capture bound to the live handle; and the launch still has a
+	 * ready, unretired backend it has not handed out before. A
 	 * source that arrives late is offered the same single delivery only while all of that
 	 * is still true, so an old callback can never adopt a lease it did not run with.
 	 *
@@ -9796,11 +9613,7 @@ export class InstanceManager {
 	#deliverOwnedCodexBackendObservation(
 		record: ManagedInstance,
 		run: OwnedNativeStatusRun | undefined,
-		resource: OwnedNativeCodexBackendResource | undefined,
 	): void {
-		if (resource === undefined || resource.observationDelivered) {
-			return;
-		}
 		if (run === undefined || run.retired || record.nativeStatusRun !== run) {
 			return;
 		}
@@ -9823,15 +9636,6 @@ export class InstanceManager {
 			// #submitNativeCliStatus applies to real observations, applied without one.
 			return;
 		}
-		if (resource.retired || !resource.ready || record.nativeCodexBackend !== resource) {
-			return;
-		}
-		if (resource.settled || ownedCodexBackendKnownEnded(resource)) {
-			// A backend that was stopped, exited, or settled is not a live capability, however
-			// long this row's TUI keeps running. A source that arrives that late is offered
-			// nothing rather than the credentials of an endpoint that is already gone.
-			return;
-		}
 		if (this.#records.get(record.id) !== record) {
 			return;
 		}
@@ -9839,11 +9643,12 @@ export class InstanceManager {
 		if (observer === undefined || typeof observer.observeOwnedCodexBackend !== "function") {
 			return;
 		}
-		const source = resource.observationSource;
+		// Asked last: the launch hands it out once, and only for a backend that is still a
+		// live capability, however long this row's TUI keeps running.
+		const source = record.nativeLaunch?.takeBackendObservation();
 		if (source === undefined) {
 			return;
 		}
-		resource.observationDelivered = true;
 		try {
 			observer.observeOwnedCodexBackend(source);
 		} catch {
@@ -10196,7 +10001,7 @@ export class InstanceManager {
 			// An owned backend process goes the same way: its exact owned termination is
 			// requested now, and an unsettled one keeps its record, its files, and this row's
 			// liveness until it settles on its own.
-			this.#providerLaunch.retireBackend(record.nativeCodexBackend);
+			record.nativeLaunch?.retireBackend();
 			record.callbackDelivery = undefined;
 			record.callbackDeliveryScope = undefined;
 			this.#clearObservedStatus(record);
@@ -10228,7 +10033,7 @@ export class InstanceManager {
 		// #1055: every staged native status lease's cleanup this manager started settles
 		// before disposal reports done. A lease cleanup reports its own refusals, so a
 		// rejected one is contained here exactly as a review-lane disposal is.
-		await this.#providerLaunch.awaitLeaseCleanups();
+		await this.#nativeLaunchServices.leaseCleanups.settled();
 		// #666: finally, every owned Windows ConPTY reader whose handle exited must
 		// have positively settled. An unconfirmed release rejects disposal, which the
 		// host reports as a cleanup failure.
@@ -10237,7 +10042,7 @@ export class InstanceManager {
 		} finally {
 			// #1055: a lease cleanup gated on its reader's settlement starts only once
 			// that reader confirms, so wait again for any the confirmation released.
-			await this.#providerLaunch.awaitLeaseCleanups();
+			await this.#nativeLaunchServices.leaseCleanups.settled();
 		}
 	}
 
@@ -10300,26 +10105,12 @@ export class InstanceManager {
 		for (const record of this.#records.values()) {
 			try {
 				record.cloneController?.abort();
-				record.nativeRestoreWait?.controller.abort();
+				record.nativeLaunch?.endRestoreWait();
 			} catch {
 				// Contained: the shutdown notice below still ends every launch.
 			}
 		}
 		this.#shutdownNoticeResolve?.();
-	}
-
-	/**
-	 * Whether this row is an owned-capable Codex launch still in preparation: neither its
-	 * TUI nor its backend exists yet, so the only thing a Stop can act on is the launch
-	 * itself. "Owned-capable" is entirely this manager's own fact — it can honor an owned
-	 * plan, and this row's recorded backend is Codex — so no Pi, Claude, or ordinary
-	 * non-owned Codex row's answers change here, and no provider is consulted or asked
-	 * what it intends to return.
-	 */
-	#pendingOwnedCodexPreparation(record: ManagedInstance): boolean {
-		return record.nativeCliLaunchPending === true
-			&& this.#ownedCodexBackendFactory !== undefined
-			&& record.backend === "codex";
 	}
 
 	#sidebarTitleColumnsSnapshot(): number | undefined {
@@ -10357,8 +10148,7 @@ export class InstanceManager {
 	 * It is one synchronous stretch with no await, so ownership exists before any
 	 * child callback can fire. The caller owns the spawn itself; a throw here leaves
 	 * the child attached, which is exactly what the caller's failure path needs to
-	 * keep the process that already exists. `statusRun` is undefined for Pi; native
-	 * CLI reader and initial-prompt settlement remain on their native-only records.
+	 * keep the process that already exists.
 	 * `markAlive: false` keeps the row `starting` until its composer positively
 	 * establishes that child.
 	 *
@@ -10368,10 +10158,9 @@ export class InstanceManager {
 	#wirePty(
 		record: ManagedInstance,
 		pty: InstancePty,
-		statusRun: OwnedNativeStatusRun | undefined,
 		markAlive = true,
 	): boolean {
-		this.#adoptOwnedConptyReader(record, pty, statusRun);
+		this.#adoptOwnedConptyReader(record, pty);
 		record.process.attach(pty, this.#processEvents(record));
 		if (record.process.phase() === "released") {
 			// An exit observer may synchronously close the row while the exit listener is
@@ -10404,451 +10193,182 @@ export class InstanceManager {
 	 * they are dropped here instead of retaining a finished handle graph for the
 	 * manager's whole lifetime.
 	 */
-	#adoptOwnedConptyReader(
-		record: ManagedInstance,
-		pty: InstancePty,
-		statusRun: OwnedNativeStatusRun | undefined,
-	): void {
+	#adoptOwnedConptyReader(record: ManagedInstance, pty: InstancePty): void {
 		for (const settled of this.#ownedConptyReaders) {
 			if (settled.settled) this.#ownedConptyReaders.delete(settled);
 		}
 		const ownedReader = ownedConptyReaderRecord(pty);
 		if (ownedReader !== undefined) this.#ownedConptyReaders.add(ownedReader.settlement);
-		// This run's required reader is recorded HERE, before ANY callback that can
-		// report an exit is attached. A handle that reports an exit synchronously
-		// while its listener is being registered must reach the artifact-release
-		// decision with this run's settlement already known, never as though no
-		// reader were required at all.
-		if (statusRun !== undefined) {
-			statusRun.readerSettlement = ownedReader?.settlement;
-		}
-		if (record.nativeInitialPrompt !== undefined) {
-			record.nativeInitialPrompt.readerSettlement = ownedReader?.settlement;
-		}
+		// The native launch's required reader is recorded HERE, before ANY callback that can
+		// report an exit is attached. A handle that reports an exit synchronously while its
+		// listener is being registered must reach the file-release decision with this child's
+		// settlement already known, never as though no reader were required at all.
+		record.nativeLaunch?.attachReader(ownedReader?.settlement);
 	}
 
 	/**
-	 * Launch one native CLI row (issue 277 core slice): an ordinary interactive
-	 * provider child running in this row's explicitly selected workspace.
-	 *
-	 * What this path deliberately never does is the point of it: no setup admission
-	 * and no Pi agent-directory initialization, no Pi launch composition, no status
-	 * registration (so no bootstrap token exists for this child anywhere), no
-	 * startup payload, no preload/NODE_OPTIONS or title-columns environment, and no
-	 * Pi status source. The injected provider owns
-	 * the executable, argv, and provider-side environment sanitization; the manager
-	 * contributes nothing to the child's environment except the removal of its own
-	 * host capability tokens.
-	 *
-	 * Everything else is the same ownership machinery as a Pi row: the row is
-	 * already posted, the provider is resolved BEFORE the synchronous spawn stretch
-	 * and this manager's shutdown latch is rechecked after that await so a
-	 * concurrent stop never spawns, ownership of the exact PTY handle is recorded
-	 * before any child callback can fire, and that handle's own exit event remains
-	 * the only settlement witness.
+	 * Open this native row's one launch. What it may ask of this row is exactly what follows:
+	 * admission and publication stay here, and so do the status observer and its lanes.
 	 */
-	async #launchNativeCliInstance(
-			record: ManagedInstance,
-			options: { workspace: string; backend: NativeCliBackend; targetId?: string; initialRequest?: { title: string; prompt: string }; createWorkspace?: boolean },
-			checkClone?: () => void,
-		): Promise<void> {
-		// The OPTIONAL native status source of this launch, armed below before the provider
-		// runs. Declared outside the try so every failure path can retire it.
-		let statusRun: OwnedNativeStatusRun | undefined;
-		// The owned Codex backend of this launch, when its provider attached a plan. Also
-		// declared outside the try: a backend created before a later failure stays this
-		// manager's ownership until its own settlement, and every path below must request
-		// its exact owned termination rather than forget it.
-		let ownedBackend: OwnedNativeCodexBackendResource | undefined;
-		const namedStartupTitle = options.backend === "codex" ? options.initialRequest?.title : undefined;
-		const preparationError = namedStartupTitle === undefined ? "launchPreparation" : "codexNamedStartup";
-		let daemonRestoreError: NativeClaudeDaemonRestoreError["reason"] | undefined;
-		let refusedOwnedProfile = false;
-		try {
-			// 1. The selected workspace is the only setup fact this row needs: an
-			// existing absolute directory, canonicalized. No provider configuration,
-			// agent directory, profile, or skill work happens on this path. An opted-in
-			// row first ensures the directory exists through the same shared resolver.
-			checkClone?.();
-			const workspace = canonicalNativeWorkspace(options.workspace, options.createWorkspace === true);
-			record.workspace = workspace;
-			record.agentDir = this.#hostAgentDir();
-			this.#safeChanged(record.id);
-			// 1b. A fresh SessionSpawn startup request (issue #493): the exact prompt is
-			// staged in this manager's own private file BEFORE the provider runs, and the
-			// row owns the lease from this instant. The provider only ever sees the short
-			// generated instruction and the exact title. A staging refusal
-			// is an ordinary preparation failure: no child of this launch can exist.
-			let initialPrompt: NativeCliInitialPrompt | undefined;
-			if (options.initialRequest !== undefined) {
-				initialPrompt = this.#providerLaunch.stageInitialPrompt(record, options.initialRequest);
-			}
+	#openNativeLaunch(record: ManagedInstance, admission: NativeLaunchAdmission): NativeProviderLaunch {
+		const row: NativeLaunchRow = {
+			process: record.process,
+			closing: () => this.#stopping || this.#disposed,
+			shutdownNotice: () => this.#awaitShutdownNotice(),
+			current: () => this.#records.get(record.id) === record,
+			stopRequested: () => record.stopAdmissionClosed,
+			workspaceSelected: (workspace) => {
+				record.workspace = workspace;
+				record.agentDir = this.#hostAgentDir();
+				this.#safeChanged(record.id);
+				return record.agentDir;
+			},
+			armsReview: () => this.#nativeReviews?.canArm(admission.backend) === true,
+			observe: (review) => {
+				const run = this.#armNativeStatusRun(record, admission.backend, review);
+				return run === undefined ? undefined : this.#nativeLaunchObservation(record, run);
+			},
+			spawn: (target) => this.#spawnNativeChild(record, target),
+			launched: () => {
+				if (this.#records.get(record.id) === record) this.#safeChanged(record.id);
+			},
+			failed: (failure) => this.#nativeLaunchFailed(record, failure),
+			backendReady: (resource, ready) => this.#onOwnedCodexBackendReady(record, resource, ready),
+			backendSettlement: this.#backendSettlementSteps(record),
+		};
+		return new NativeProviderLaunch(admission, this.#nativeLaunchServices, row);
+	}
 
-			await yieldCheckpoint();
-			if (this.#stopping) {
-				throw new Error("shutting down; native CLI launch aborted before any child existed");
-			}
-
-			// 2. Resolve the provider's full interactive descriptor before the spawn
-			// stretch. The provider receives a fresh copy of this manager's environment
-			// snapshot (never mutated) plus the unchanged operator target selection.
-			//
-			// The provider lives outside this module and may take arbitrarily long, so
-			// its resolution is raced against this manager's shutdown notification:
-			// `shutdown()`/`dispose()` must reach the owned stop ladder for the
-			// manager's other children even when a provider never answers. The launch
-			// owner accounts for a late answer. Nothing below the race can spawn before
-			// #stopping is rechecked, and the spawn stretch itself never yields.
-			const launch = this.#nativeCliLaunch;
-			if (launch === undefined) {
-				// create() refused this combination already; a manager reconfigured after
-				// posting the row still never falls back to a Pi launch.
-				throw new Error("session-host: this host has no native CLI launch provider");
-			}
-			// The OPTIONAL owner-side native status source (issue #277 owner slice). It is
-			// armed HERE — before the provider runs, and therefore before any child of this
-			// launch can exist — so the broker bootstrap it issues is genuinely this
-			// launch's own and can be handed to the provider. A manager without the
-			// optional pair returns undefined and this request is exactly the request it
-			// always sent.
-			// #1055: this launch's review checkpoint directory — the one directory the
-			// review-lane arming creates per launch, always new for the row's own leaf —
-			// is prepared HERE, asynchronously, and only when this row would arm a
-			// review lane at all (the same preconditions the arming itself checks). On
-			// Windows that keeps the fixed PowerShell creator off the host's event loop:
-			// it runs as a spawned child awaited here, and the arming below stays the
-			// unchanged synchronous stretch it always was, now using this prepared
-			// directory instead of creating one. No child of this launch can exist
-			// before the arming: the provider still runs only after it.
-			const reviewWouldArm = this.#nativeReviews?.canArm(options.backend) === true;
-			const preparedReview = reviewWouldArm
-				? await prepareNativeReviewCheckpoint(record, options.backend)
-				: undefined;
-			try {
-				if (reviewWouldArm) {
-					// The preparation ran across an await: re-prove this launch's
-					// fences exactly as this path does elsewhere — whatever the
-					// preparation answered, because the await happened either way. A
-					// shutdown, a confirmed row Stop, or a replacement that landed
-					// during the preparation takes this launch before its provider is
-					// ever consulted, and never arms a stopped row's status source.
-					if (this.#stopping || this.#disposed) {
-						throw new Error("shutting down; native CLI launch aborted before any child existed");
-					}
-					if (record.stopAdmissionClosed || this.#records.get(record.id) !== record) {
-						throw new Error("session-host: the row was stopped before its native CLI child existed");
-					}
-				}
-				checkClone?.();
-				statusRun = this.#armNativeStatusRun(record, options.backend, preparedReview);
-			} finally {
-				// A prepared checkpoint is never leaked: whatever ended this stretch
-				// before the arming consumed it — a fence, a revoked clone authority
-				// in checkClone, or an arming that never reached the checkpoint — the
-				// directory goes back through the same identity-checked removal a
-				// retired lane uses. An arming that consumed it owns the removal: the
-				// armed lane retires it, a contained decline removes it, and a tracked
-				// retirement removes it only when disposal settles — never a second
-				// removal, and never earlier than that removal.
-				if (preparedReview !== undefined && preparedReview.consumed === false) {
-					removeNativeReviewDirectory(preparedReview.checkpoint);
-				}
-			}
-			const nativeHook = statusRun?.bootstrap === undefined
-				? undefined
-				: {
-					bootstrap: statusRun.bootstrap,
-					...(options.backend === "claude" && typeof statusRun.observer?.acceptClaudeStatusLine === "function"
+	/** One armed run as its launch uses it. The run and every lane on it stay this manager's. */
+	#nativeLaunchObservation(record: ManagedInstance, run: OwnedNativeStatusRun): NativeLaunchObservation {
+		return {
+			retired: () => run.retired,
+			// A monitored daemon job, or a successor still undecided: files stay for either.
+			backgroundJobMayOutliveClient: () => run.monitoringClaudeDaemon === true
+				|| run.mcpLane?.claudeContinuity?.undecided === true,
+			holdStartupCatalog: (withdraw) => {
+				const lane = run.mcpLane;
+				if (lane === undefined || lane.revoked) withdraw();
+				else lane.withdrawStartupCatalog = withdraw;
+			},
+			offer: (workspace) => {
+				const { backend, bootstrap } = run;
+				const nativeHook = bootstrap === undefined ? undefined : {
+					bootstrap,
+					...(backend === "claude" && typeof run.observer?.acceptClaudeStatusLine === "function"
 						? { claudeStatusLine: true } : {}),
 				};
-			// The OPTIONAL native MCP lane (#682) of this same run, armed in the same
-			// pre-spawn stretch. Without a lane owner (or without an armed status run) it
-			// is undefined and the request is exactly what it always was.
-			const nativeMcp = this.#armNativeMcpLane(record, statusRun, options.backend, workspace);
-			// The OPTIONAL automatic review lane (#736) of this same run, armed beside the
-			// status source above. Its broker bootstrap is the ONLY thing this request
-			// carries for it; a run with no lane (no owner, a Codex row in this slice, a
-			// factory that declined, or any contained failure) sends no field at all, and
-			// the provider composes exactly the launch it always did.
-			const nativeReview = statusRun?.review?.launchOption();
-			// A fact about THIS launch, recorded the moment its request is known to carry
-			// the review option — not a fact about the lane, which a Stop or a shutdown may
-			// clear before the provider ever answers. Lease adoption reads this.
-			if (statusRun !== undefined && nativeReview !== undefined) {
-				statusRun.reviewRequested = true;
-			}
-			// The OPTIONAL Claude inbox compatibility request (#682): only for a run whose
-			// inbox slot was armed beside a usable hook bootstrap; otherwise absent.
-			// A lane-scoped opt-in also needs this run's own MCP registration; without it
-			// nothing is requested, so the slot is revoked at the launch outcome.
-			const claudeInboxRequiresMcpLane = this.#claudeInboxRequiresMcpLane();
-			const claudeInboxCompatibility = statusRun?.claudeInbox !== undefined
-				&& !statusRun.claudeInbox.revoked
-				&& statusRun.bootstrap !== undefined
-				&& (!claudeInboxRequiresMcpLane || nativeMcp !== undefined);
-			const attachSlot = options.backend === "claude" && nativeMcp !== undefined && nativeHook !== undefined
-				&& this.#claudeAttachSlot !== undefined
-				? this.#claudeAttachSlot(record.id) : undefined;
-			const providerRequest: NativeCliLaunchRequest = {
-				workspace,
-				env: { ...this.#env, ...(checkClone ? { PWD: workspace } : {}) },
-				...(options.targetId === undefined ? {} : { targetId: options.targetId }),
-				...(nativeHook === undefined ? {} : { nativeHook }),
-				...(nativeMcp === undefined ? {} : { nativeMcp }),
-				...(nativeReview === undefined ? {} : { nativeReview }),
-				...(record.nativeResumeConversationId === undefined
-					? {}
-					: { resumeConversationId: record.nativeResumeConversationId }),
-				...(attachSlot === undefined ? {} : { claudeAttachRouting: { stateRoot: sessionHostStateDir(record.agentDir),
-					slotId: attachSlot, ...(record.claudeAttachLaunchId === undefined ? {} : { launchId: record.claudeAttachLaunchId }) } }),
-				// #953: the wait opt-in travels with the request it belongs to, and
-				// carries the owner's notices plus THIS row's cancellation signal.
-				...(record.nativeRestoreWait === undefined ? {} : { claudeRestoreWait: {
-					onWaiting: record.nativeRestoreWait.onWaiting,
-					onConfigBackoff: record.nativeRestoreWait.onConfigBackoff,
-					signal: record.nativeRestoreWait.controller.signal,
-				} }),
-				...(initialPrompt === undefined ? {} : { initialPrompt }),
-				...(claudeInboxCompatibility ? { claudeInboxCompatibility: true } : {}),
-				...(claudeInboxCompatibility && claudeInboxRequiresMcpLane
-					? { claudeInboxRequiresNativeMcp: true }
-					: {}),
-				// #682 (Codex callback): only beside this run's own registered MCP lane.
-				...(this.#nativeCodexCallback && options.backend === "codex" && nativeMcp !== undefined
-					? { codexCallbackCompatibility: true }
-					: {}),
-			};
-			// The provider is raced against this manager shutting down and THIS row being
-			// stopped by its operator (a confirmed Stop of a row that has produced no process
-			// yet has nothing else to act on, so the launch itself is what it cancels).
-			const outcome = await this.#providerLaunch.raceProvider(record, statusRun, () => {
-				checkClone?.();
-				return launch(options.backend, providerRequest);
+				// The OPTIONAL native MCP lane (#682), then the OPTIONAL automatic review lane
+				// (#736): each is armed in this same pre-spawn stretch or contributes nothing.
+				const nativeMcp = this.#armNativeMcpLane(record, run, backend, workspace);
+				const nativeReview = run.review?.launchOption();
+				const continuity = run.mcpLane?.claudeContinuity;
+				return {
+					...(nativeHook === undefined ? {} : { nativeHook }),
+					...(nativeMcp === undefined ? {} : { nativeMcp }),
+					...(nativeReview === undefined ? {} : { nativeReview }),
+					...(run.claudeInbox === undefined || run.claudeInbox.revoked || run.bootstrap === undefined
+						? {} : { claudeInbox: { requiresMcpLane: this.#claudeInboxRequiresMcpLane() } }),
+					codexCallback: this.#nativeCodexCallback,
+					codexReconnectRecovery: run.mcpLane?.codexContinuity === true,
+					...(continuity === undefined ? {} : {
+						rememberRouteOwner: (conversationId: string, ownerConversationId: string) =>
+							continuity.rememberOwner(conversationId, ownerConversationId),
+					}),
+				};
+			},
+			providerAnswered: (descriptor, route, reviewRequested) => {
+				// The OBSERVATION SOURCE only: the spawn descriptor is unaffected either way, and
+				// the staged files were already adopted by the launch.
+				if (route?.attached !== true) {
+					this.#applyNativeHookOutcome(run, descriptor);
+					// #736: an explicit refusal or an absent outcome drops only the review lane.
+					run.review?.launchOutcome(descriptor, reviewRequested);
+					this.#applyNativeMcpOutcome(run, descriptor);
+				} else {
+					// The exact existing job still owns its original configuration; the
+					// verified route re-arms the same lanes without staging attach argv flags.
+					if (route.statusLinePrepared === true) run.claudeStatusLinePrepared = true;
+					if (route.reviewPrepared === true) run.review?.claudeAttachPrepared(reviewRequested);
+				}
+				this.#applyClaudeInboxOutcome(run, descriptor);
+				this.#applyCodexCallbackOutcome(run, descriptor);
+			},
+			rootToolEvidence: (binding) => run.review?.codexToolEvidence(binding),
+			withdrawInbox: () => this.#revokeClaudeInbox(run.claudeInbox),
+			activate: (route) => {
+				this.#activateNativeStatusRun(record, run);
+				if (route?.attached === true && run.activated && !run.retired) {
+					this.#activateNativeClaudeAttachment(record, run, route);
+				}
+			},
+			retire: () => this.#retireNativeStatusRun(run),
+		};
+	}
+
+	/**
+	 * Spawn and wire one native CLI child, in one synchronous stretch. This manager
+	 * contributes nothing to the child's environment except the removal of its own host
+	 * capability tokens.
+	 */
+	#spawnNativeChild(record: ManagedInstance, target: NativeLaunchTarget): NativeChildSpawn {
+		let pty: InstancePty | undefined;
+		try {
+			// The private fact of the process about to exist, minted in the same
+			// synchronous stretch as the spawn: a row never owns a live provider child
+			// whose input scope key does not exist yet, and a replacement child never
+			// inherits its predecessor's. Nothing derived from it is ever published.
+			record.nativeCliIncarnation = randomBytes(NATIVE_CLI_INCARNATION_BYTES);
+			pty = this.#ptyFactory({
+				file: target.file,
+				args: target.args,
+				...(target.commandLine === undefined ? {} : { commandLine: target.commandLine }),
+				env: nativeCliChildEnv(target.env),
+				cwd: target.cwd,
+				cols: record.cols,
+				rows: record.rows,
 			});
-			// The provider ran across an await: a stop that began meanwhile takes this
-			// launch, so no child is ever created after the host began shutting down,
-			// and a provider that answers later can never resurrect this creation.
-			if (this.#stopping || this.#disposed) {
-				throw new Error("shutting down; native CLI launch aborted before any child existed");
-			}
-			if (outcome.kind === "failed") {
-				daemonRestoreError = outcome.daemonRestoreError;
-				refusedOwnedProfile = outcome.refusedOwnedProfile;
-			}
-			const provided = requireProvidedDescriptor(outcome);
-			const descriptor = validatedNativeCliDescriptor(provided, workspace);
-			const claudeRoute = provided.claudeAttachRouting;
-			if (options.backend === "claude" && claudeRoute !== undefined && attachSlot !== undefined) {
-				if (!isNativeConversationId(claudeRoute.conversationId) || !/^[0-9a-f]{32}$/u.test(claudeRoute.launchId)
-					|| (record.nativeResumeConversationId !== undefined && record.nativeResumeConversationId !== claudeRoute.conversationId)
-					|| (claudeRoute.attached && (record.claudeAttachLaunchId !== claudeRoute.launchId || statusRun?.mcpLane?.claudeContinuity === undefined))) {
-					throw new Error("session-host: Claude daemon route does not match the admitted exact conversation");
-				}
-				record.claudeAttachRouting = claudeRoute;
-				if (claudeRoute.ownerConversationId !== undefined) {
-					statusRun?.mcpLane?.claudeContinuity?.rememberOwner(claudeRoute.conversationId, claudeRoute.ownerConversationId);
-				}
-			}
-			// What the provider made of the bootstrap it was handed, for the OBSERVATION
-			// SOURCE only. The spawn descriptor above is unaffected either way, and the
-			// staged files this fulfillment carried were already adopted above.
-			if (record.claudeAttachRouting?.attached !== true) {
-				this.#applyNativeHookOutcome(statusRun, provided);
-				// #736: an explicit refusal or an absent outcome drops only the review lane.
-				statusRun?.review?.launchOutcome(provided, statusRun.reviewRequested);
-				this.#applyNativeMcpOutcome(statusRun, provided);
-			} else if (statusRun !== undefined) {
-				// The exact existing job still owns its original configuration; the
-				// verified route re-arms the same lanes without staging attach argv flags.
-				if (record.claudeAttachRouting.statusLinePrepared === true) statusRun.claudeStatusLinePrepared = true;
-				if (record.claudeAttachRouting.reviewPrepared === true) statusRun.review?.claudeAttachPrepared(statusRun.reviewRequested);
-			}
-			this.#applyClaudeInboxOutcome(statusRun, provided);
-			this.#applyCodexCallbackOutcome(statusRun, provided);
+			return this.#wirePty(record, pty) ? "wired" : "detached";
+		} catch {
+			return pty ? "unwired" : "none";
+		}
+	}
 
-			// 2b. The OWNED Codex backend (issue #277 owning-manager slice). Only a provider
-			// constructed in owned mode attaches a plan, and only such a launch enters here:
-			// the lease is created and RETAINED ON THE RECORD SYNCHRONOUSLY before anything
-			// is awaited, so a backend child that exists is a child this manager owns from
-			// its first instruction — never one hidden inside an unresolved promise. The TUI
-			// is then rendered from THAT lease's connection, so the interactive client and
-			// the backend are the same resolved target and endpoint, and a launch that never
-			// became ready never spawns a TUI at all.
-			const ownedPlanReading = readNativeCodexOwnedPlan(provided);
-			if (ownedPlanReading.state === "malformed") {
-				// A provider that attached an owned Codex plan this manager cannot consume is
-				// refused HERE, before the backend factory and before the pinned spawn. The
-				// alternative is the one outcome this path exists to prevent: quietly spawning
-				// the standalone descriptor as if the caller had never asked for an owned
-				// backend. The malformed value is never inspected further, echoed, or stored,
-				// and the fixed lane below carries no field, path, or message of theirs; no
-				// capability, endpoint, or observation source can exist for this row.
-				throw new Error("session-host: the owned Codex backend plan is unusable");
-			}
-			const ownedPlan = ownedPlanReading.state === "plan" ? ownedPlanReading.plan : undefined;
-			if (namedStartupTitle !== undefined && ownedPlan === undefined) {
-				throw new Error("session-host: a named Codex startup requires an owned backend");
-			}
-			let ownedConnection: NativeCodexOwnedTuiConnection | undefined;
-			if (ownedPlan !== undefined) {
-				// The last look before a process of this launch can exist. The race above
-				// already answers a Stop that arrived during preparation; this re-checks the
-				// row's own admission, because a Stop that wins by a microtask must still not
-				// end up with a backend and a TUI behind it.
-				if (record.stopAdmissionClosed) {
-					throw new Error("session-host: the row was stopped before its native CLI child existed");
-				}
-				checkClone?.();
-				ownedBackend = this.#providerLaunch.createBackend(record, ownedPlan, statusRun, namedStartupTitle);
-				const ready = await this.#providerLaunch.awaitBackendReady(record, ownedBackend, namedStartupTitle !== undefined);
-				// THE final fence, re-proved on THIS caller's continuation and not on the
-				// helper's: returning from an await is itself a gap in which a confirmed row
-				// Stop, a removal, a manager shutdown, or this backend's own exit can land — and
-				// a row Stop sets none of the manager-wide flags. Everything below is a
-				// synchronous stretch, so re-reading the exact resource here is what guarantees
-				// that no TUI, and no read of its private connection material, follows a backend
-				// this manager no longer owns.
-				if (this.#stopping || this.#disposed || record.stopAdmissionClosed
-					|| this.#records.get(record.id) !== record
-					|| !ownsUsableCodexBackend(record, ownedBackend)) {
-					// Retirement (if anything about this row is still outstanding) was requested
-					// by whoever changed the answer, and an unsettled backend stays owned by this
-					// row's record until its own settlement proves it gone.
-					this.#providerLaunch.retireBackend(ownedBackend);
-					throw new Error("session-host: the owned Codex backend is no longer available for TUI startup");
-				}
-				// Read the private connection material once, in the same synchronous stretch
-				// that spawns from it.
-				ownedConnection = takeOwnedTuiConnection(ownedBackend, ready, namedStartupTitle !== undefined);
-			}
-
-			// 3. Synchronous spawn stretch: nothing yields until the handlers and the
-			// terminal surface are attached, so ownership is recorded before any child
-			// callback can fire. The descriptor is applied verbatim.
-			let pty: InstancePty | undefined;
-			try {
-				// An owned launch spawns what its OWN lease renders, never the standalone
-				// descriptor: same canonical executable, same workspace, the lease's private
-				// connection arguments in real option position, and the lease's fresh child
-				// environment. A plan that renders anything unusable is refused here, before
-				// the pinned spawn, exactly as a provider descriptor would be.
-				const launchTarget = ownedPlan === undefined || ownedConnection === undefined
-					? descriptor
-					: validatedNativeCliDescriptor(ownedPlan.renderTui(ownedConnection), workspace);
-				// #911/#912: native Windows Claude has ONE callback path, the managed
-				// route this launch's provider published (an ordinary ConPTY child whose
-				// authenticated hook announces the exact daemon pipe). Every other Windows
-				// row keeps the ordinary direct spawn with no inbox transport, so its
-				// verified receipt never becomes a sender.
-				const windowsManaged = this.#shutdownPlatform === "win32" && record.claudeAttachRouting?.windowsManaged === true;
-				if (this.#shutdownPlatform === "win32" && !windowsManaged) {
-					this.#revokeClaudeInbox(statusRun?.claudeInbox);
-				}
-				// The pre-spawn fence is re-proved immediately before the spawn; a
-				// shutdown/disposal or closed admission discovered now creates nothing.
-				if (namedStartupTitle !== undefined
-					&& (ownedBackend === undefined || !ownsUsableCodexBackend(record, ownedBackend))) {
-					throw new Error("session-host: the owned Codex backend closed before named TUI spawn");
-				}
-				if (this.#stopping || this.#disposed || record.stopAdmissionClosed
-					|| this.#records.get(record.id) !== record) {
-					throw new Error("session-host: native CLI launch admission closed before spawn");
-				}
-				// The private fact of the process about to exist, minted in the same
-				// synchronous stretch as the spawn: a row never owns a live provider child
-				// whose input scope key does not exist yet, and a replacement child never
-				// inherits its predecessor's. Nothing derived from it is ever published.
-				checkClone?.();
-				record.nativeCliIncarnation = randomBytes(NATIVE_CLI_INCARNATION_BYTES);
-				pty = this.#ptyFactory({
-					file: launchTarget.file,
-					args: launchTarget.args,
-					...(launchTarget.commandLine === undefined ? {} : { commandLine: launchTarget.commandLine }),
-					env: nativeCliChildEnv(checkClone ? { ...launchTarget.env, PWD: workspace } : launchTarget.env),
-					cwd: checkClone ? workspace : launchTarget.cwd,
-					cols: record.cols,
-					rows: record.rows,
-				});
-				if (!this.#wirePty(record, pty, statusRun)) {
-					return;
-				}
-			} catch {
-				// Whatever happened in this stretch, no TUI of this launch is running: an owned
-				// backend created by it gets its exact owned termination requested now, and its
-				// record stays until that backend's own settlement proves it gone.
-				this.#providerLaunch.retireBackend(ownedBackend);
-				if (pty) {
-					// A child of this launch exists, so its staged files stay: the owned stop
-					// below reaches the real exit, and that exit is what releases them.
-					this.#retireNativeStatusRun(statusRun);
-					// The child exists but could not be wired: keep ownership and initiate a
-					// bounded graceful owned stop rather than leaving an untracked process.
-					record.error = publicInstanceError("ptySetup");
-					record.lifecycle = "error";
-					this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
-					record.process.retainExitOnly();
-					this.#safeChanged(record.id);
-					if (record.process.phase() !== "live") {
-						this.#releaseRegistration(record);
-						this.#releaseProfile(record);
-					} else {
-						void this.#gracefulStop(record, DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_SHUTDOWN_KILL_MS).catch(() => {});
-					}
-					return;
-				}
-				// Failed spawn before any child exists: nothing was ever acquired. Any
-				// file this launch staged has no child that could ever read it, so it goes now
-				// — and the launch is marked abandoned so a provider that answers LATER has
-				// its own staged files released by the same decision. An owned backend child of
-				// THIS launch is outside that decision: its unsettled record keeps those files,
-				// and only its own settlement releases them.
-				this.#providerLaunch.abandon(record, statusRun);
-				record.error = publicInstanceError(namedStartupTitle === undefined ? "ptySetup" : preparationError);
-				record.lifecycle = "error";
-				this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
+	/** Publish this row's launch failure. The launch already settled everything it owned. */
+	#nativeLaunchFailed(record: ManagedInstance, failure: NativeLaunchFailure): void {
+		if (failure.stage === "wiring") {
+			// The child exists but could not be wired: keep ownership and initiate a
+			// bounded graceful owned stop rather than leaving an untracked process.
+			record.error = publicInstanceError("ptySetup");
+			record.lifecycle = "error";
+			this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
+			record.process.retainExitOnly();
+			this.#safeChanged(record.id);
+			if (record.process.phase() !== "live") {
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
-				this.#safeChanged(record.id);
-				return;
+			} else {
+				void this.#gracefulStop(record, DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_SHUTDOWN_KILL_MS).catch(() => {});
 			}
-			// The child exists and is fully wired: bind this run's optional status source
-			// to the exact live handle and incarnation now, in the same synchronous stretch
-			// as the spawn, so no observation can ever land on a row this run is not it.
-			this.#activateNativeStatusRun(record, statusRun, ownedBackend);
-			const hostedClaude = record.claudeAttachRouting;
-			if (statusRun !== undefined && hostedClaude?.attached === true && statusRun.activated && !statusRun.retired) {
-				this.#activateNativeClaudeAttachment(record, statusRun, hostedClaude);
-			}
-			if (this.#records.get(record.id) === record) {
-				this.#safeChanged(record.id);
-			}
-		} catch {
-			// Pre-spawn failure or a stop-aborted launch: no child ever existed, and a
-			// native row owns no registration, profile admission, startup payload, or
-			// saved-session reservation, so the row simply reports the bounded error.
-			// Marking this launch abandoned also covers a provider that fulfills after we
-			// stopped waiting for it: its staged files are released on arrival rather than
-			// stranded, and shutdown still never waits on it.
-			//
-			// A backend this launch already created is not covered by that decision: it is
-			// asked for its exact owned termination here, and its unsettled record keeps the
-			// row's resources and its liveness until that backend's own settlement arrives.
-			this.#providerLaunch.retireBackend(ownedBackend);
-			this.#providerLaunch.abandon(record, statusRun);
-			record.claudeRestoreProblem = daemonRestoreError;
-			record.error = publicInstanceError(preparationError);
-			record.lifecycle = "error";
-			this.#logLaunchFailure(record, daemonRestoreError !== undefined ? LOGGED_RESTORE_REASONS[daemonRestoreError]
-				: refusedOwnedProfile ? "unsupported" : LOGGED_ERROR_REASONS[preparationError]);
-			this.#releaseRegistration(record);
-			this.#releaseProfile(record);
-			this.#safeChanged(record.id);
-		} finally {
-			// Every path ends this row's preparation window, so a row that has settled — as a
-			// live child or as an error row — can never be "cancelled" again by a later Stop;
-			// those rows are answered by the process truth they actually hold.
-			record.nativeCliLaunchPending = false;
+			return;
 		}
+		// A native row owns no registration, profile admission, startup payload, or
+		// saved-session reservation, so it simply reports the bounded error.
+		if (failure.stage === "spawn") {
+			record.error = publicInstanceError(failure.namedStartup ? "codexNamedStartup" : "ptySetup");
+			record.lifecycle = "error";
+			this.#logLaunchFailure(record, LOGGED_ERROR_REASONS.ptySetup);
+		} else {
+			const code = failure.namedStartup ? "codexNamedStartup" : "launchPreparation";
+			record.claudeRestoreProblem = failure.restoreProblem;
+			record.error = publicInstanceError(code);
+			record.lifecycle = "error";
+			this.#logLaunchFailure(record, failure.restoreProblem !== undefined ? LOGGED_RESTORE_REASONS[failure.restoreProblem]
+				: failure.refusedOwnedProfile ? "unsupported" : LOGGED_ERROR_REASONS[code]);
+		}
+		this.#releaseRegistration(record);
+		this.#releaseProfile(record);
+		this.#safeChanged(record.id);
 	}
 
 	#activateNativeClaudeAttachment(record: ManagedInstance, run: OwnedNativeStatusRun, route: NativeClaudeHostedRoute): void {
@@ -10970,7 +10490,7 @@ export class InstanceManager {
 				record.error = cloneFailureNotice(reason);
 				record.lifecycle = "error";
 				this.#logLaunchFailure(record, LOGGED_CLONE_REASONS[reason]);
-				record.nativeCliLaunchPending = false;
+				record.nativeLaunch?.forgo();
 				this.#releaseRegistration(record);
 				this.#releaseProfile(record);
 				this.#safeChanged(record.id);
@@ -11003,18 +10523,17 @@ export class InstanceManager {
 				}
 			};
 		}
-		const nativeBackend = isNativeCliBackend(record.backend) ? record.backend : undefined;
-		if (nativeBackend !== undefined) {
+		if (record.nativeLaunch !== undefined) {
 			// One dispatch point, chosen from the row's own recorded backend: a native
 			// CLI row never reaches the Pi setup, descriptor, registration, or framing
 			// path below, and a Pi row's launch is unchanged.
-			await this.#launchNativeCliInstance(record, {
+			await record.nativeLaunch.run({
 				workspace: options.workspace,
-				backend: nativeBackend,
 				...(options.nativeCliTarget === undefined ? {} : { targetId: options.nativeCliTarget }),
 				...(options.initialRequest === undefined ? {} : { initialRequest: options.initialRequest }),
 				...(options.createWorkspace === true ? { createWorkspace: true } : {}),
-			}, checkClone);
+				...(checkClone === undefined ? {} : { cloneFence: checkClone }),
+			});
 			return;
 		}
 		let stagedStartup: ReturnType<typeof stageSessionHostStartupRequest> | undefined;
@@ -11164,7 +10683,7 @@ export class InstanceManager {
 					cols: record.cols,
 					rows: record.rows,
 				});
-				if (!this.#wirePty(record, pty, undefined)) {
+				if (!this.#wirePty(record, pty)) {
 					return;
 				}
 			} catch {
@@ -11293,8 +10812,6 @@ export class InstanceManager {
 
 	/** What this manager does about one row's child exit; the process owner runs it once, in order. */
 	#processExitSteps(record: ManagedInstance): InstanceProcessExitSteps {
-		// The run that observed this child, as it was when the exit was observed.
-		let statusRun: OwnedNativeStatusRun | undefined;
 		return {
 			withdraw: () => {
 				// This process incarnation is over. Its private scope key goes with it, so no
@@ -11305,13 +10822,12 @@ export class InstanceManager {
 				// its broker callbacks are released, its capture generation is retired, and its
 				// observer is disposed. Its staged private files are released further below, because
 				// THIS genuine exit — not this bookkeeping — is what makes that cleanup safe.
-				statusRun = record.nativeStatusRun;
-				this.#retireNativeStatusRun(statusRun);
+				this.#retireNativeStatusRun(record.nativeStatusRun);
 				// The TUI client is gone, so nothing will talk to this row's owned backend again:
 				// its exact owned termination is requested now. This exit is NOT that backend's
 				// proof — the unsettled record keeps the row live, keeps it unremovable, and keeps
 				// its staged files until the lease itself settles.
-				this.#providerLaunch.retireBackend(record.nativeCodexBackend);
+				record.nativeLaunch?.retireBackend();
 				// The routing convention belonged to that process incarnation and goes with it:
 				// a replacement child starts with no known recipient at all.
 				record.lastInputController = undefined;
@@ -11341,7 +10857,7 @@ export class InstanceManager {
 				// The exact child that was told to read this run's staged private files is now
 				// known to have exited, so they may be released — still only once a required owned
 				// reader has positively settled, and never under an unsettled one.
-				this.#providerLaunch.releaseSettled(record, statusRun);
+				record.nativeLaunch?.releaseFiles();
 				this.#piConversations.releaseReservation(record.id);
 			},
 			report: () => {
@@ -11644,7 +11160,6 @@ export class InstanceManager {
 	 * a child that never settled.
 	 */
 	#gracefulStop(record: ManagedInstance, graceMs: number, killMs: number, alreadyRequested = false): Promise<boolean> {
-		const backend = record.nativeCodexBackend;
 		return record.process.stop({
 			graceMs,
 			killMs,
@@ -11663,8 +11178,7 @@ export class InstanceManager {
 					// is asked for its exact owned termination alongside the PTY ladder, and its
 					// record stays unsettled — and this row stays live — until that backend
 					// settles itself.
-					this.#providerLaunch.retireBackend(backend);
-					return this.#awaitOwnedCodexBackendSettled(backend, graceMs + killMs);
+					return record.nativeLaunch?.stopBackend(graceMs + killMs) ?? Promise.resolve(true);
 				},
 			},
 		});
@@ -11689,36 +11203,6 @@ export class InstanceManager {
 		);
 	}
 
-	/**
-	 * Bounded observation of one owned backend's OWN settlement, as part of a stop.
-	 *
-	 * Retirement asks for the exact owned termination; this gives that request a window
-	 * inside the stop budget that already exists, so a backend that does exit is honestly
-	 * reported as settled, while one whose child or readers never finish is reported as
-	 * remaining — with this manager still owning it, still refusing removal, and still
-	 * keeping its files. Nothing here ever claims a settlement a timeout produced.
-	 */
-	async #awaitOwnedCodexBackendSettled(
-		resource: OwnedNativeCodexBackendResource | undefined,
-		budgetMs: number,
-	): Promise<boolean> {
-		if (resource === undefined || resource.settled) {
-			return true;
-		}
-		let timer: NodeJS.Timeout | undefined;
-		const window = new Promise<"timeout">((resolve) => {
-			timer = setTimeout(() => resolve("timeout"), budgetMs);
-		});
-		await Promise.race([
-			// Settlement is already observed for its own sake; this second, bounded view of
-			// the same promise exists only so a stop can report the truth it produced.
-			Promise.resolve(resource.lease.settlement).then(() => undefined, () => undefined),
-			window,
-		]);
-		if (timer) clearTimeout(timer);
-		return resource.settled;
-	}
-
 	/** Bounded stopping pass over owned children, sharing any existing stop ladder. */
 	async #stopOwnedProcesses(graceMs: number, killMs: number): Promise<ShutdownResult> {
 		const targets = [...this.#records.values()].filter(ownsLiveWork);
@@ -11736,7 +11220,7 @@ export class InstanceManager {
 		// no longer a stop target. Reporting only: targets and remaining are unchanged.
 		const forcedIds = outcomes.filter((outcome) => outcome.forced).map((outcome) => outcome.id);
 		for (const record of this.#records.values()) {
-			if (!forcedIds.includes(record.id) && ownedCodexBackendForceEscalationAttempted(record.nativeCodexBackend)) {
+			if (!forcedIds.includes(record.id) && ownedCodexBackendForceEscalationAttempted(record.nativeLaunch?.backend)) {
 				forcedIds.push(record.id);
 			}
 		}

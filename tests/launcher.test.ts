@@ -1896,6 +1896,7 @@ async function makeInstalledBinFixture(
     "application-input.cjs",
     "application-build.cjs",
     "managed-generations.cjs",
+    "setup-process.cjs",
   ]) {
     await writeFile(join(scripts, name), await readFile(resolve("scripts", name)));
   }

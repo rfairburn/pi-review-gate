@@ -17,6 +17,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test, { afterEach } from "node:test";
 import { __test as brokerTest, createStatusBroker as createStatusBrokerImpl, type StatusBroker, type StatusBrokerOptions } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import type { NativeReviewStatusBroker } from "../src/session-host/broker";
 import { decodeNativeHookAck, encodeNativeHookFrame, type NativeHookBootstrap } from "../src/session-host/native-hook-protocol";
 import { decodeNativeMcpServerFrame, encodeNativeMcpHello, type NativeMcpBootstrap } from "../src/session-host/native-mcp-protocol";
@@ -242,7 +243,7 @@ function trackReplacementServer(server: net.Server): net.Server {
 }
 
 async function createStatusBroker(options?: StatusBrokerOptions): Promise<StatusBroker> {
-  brokerTest.setSocketPathLimitForTests(4096);
+  endpointTest.setSocketPathLimitForTests(4096);
   const broker = await createStatusBrokerImpl(options);
   brokers.add(broker);
   if (!WINDOWS_PIPE_ADDRESS.test(broker.socketPath)) {
@@ -304,10 +305,10 @@ afterEach(async () => {
     }
   }
   brokerTest.setSpawnTimeoutForTests(undefined);
-  brokerTest.setSocketPathLimitForTests(undefined);
-  brokerTest.setPlatformForTests(undefined);
-  brokerTest.setCreateServerForTests(undefined);
-  brokerTest.setWindowsPipeTimeoutsForTests(undefined, undefined);
+  endpointTest.setSocketPathLimitForTests(undefined);
+  endpointTest.setPlatformForTests(undefined);
+  endpointTest.setCreateServerForTests(undefined);
+  endpointTest.setWindowsPipeTimeoutsForTests(undefined, undefined);
   const unexpectedErrors = [
     ...[...clients.values()].flatMap((state) => {
       const errors = state.errors.filter((error) => !state.expectedErrors.has(error));
@@ -588,8 +589,8 @@ test("Windows transport uses a fresh local pipe and disposes only its own listen
       return server;
     },
   });
-  brokerTest.setPlatformForTests("win32");
-  brokerTest.setCreateServerForTests(() => server);
+  endpointTest.setPlatformForTests("win32");
+  endpointTest.setCreateServerForTests(() => server);
 
   await withFilesystemCallSpy(async (filesystemCalls) => {
     // A relative socketRoot would fail on POSIX. Windows must not consult it or
@@ -637,8 +638,8 @@ test("Windows named-pipe listen collision refuses adoption and never closes a fo
       return server;
     },
   });
-  brokerTest.setPlatformForTests("win32");
-  brokerTest.setCreateServerForTests(() => server);
+  endpointTest.setPlatformForTests("win32");
+  endpointTest.setCreateServerForTests(() => server);
 
   await withFilesystemCallSpy(async (filesystemCalls) => {
     await assert.rejects(
@@ -665,8 +666,8 @@ test("Windows pipe disposal reports a listen-handle close failure", async () => 
       return server;
     },
   });
-  brokerTest.setPlatformForTests("win32");
-  brokerTest.setCreateServerForTests(() => server);
+  endpointTest.setPlatformForTests("win32");
+  endpointTest.setCreateServerForTests(() => server);
 
   const broker = await createStatusBrokerImpl();
   await assert.rejects(broker.dispose(), /listen handle could not be closed \(code EIO\)/);
@@ -682,9 +683,9 @@ test("Windows named-pipe listen timeout is bounded and does not claim an endpoin
       return server;
     },
   });
-  brokerTest.setPlatformForTests("win32");
-  brokerTest.setCreateServerForTests(() => server);
-  brokerTest.setWindowsPipeTimeoutsForTests(20, 20);
+  endpointTest.setPlatformForTests("win32");
+  endpointTest.setCreateServerForTests(() => server);
+  endpointTest.setWindowsPipeTimeoutsForTests(20, 20);
 
   await assert.rejects(
     createStatusBrokerImpl(),
@@ -713,9 +714,9 @@ test("late Windows pipe listen success is fenced and its owned handle is closed"
       return server;
     },
   });
-  brokerTest.setPlatformForTests("win32");
-  brokerTest.setCreateServerForTests(() => server);
-  brokerTest.setWindowsPipeTimeoutsForTests(20, 50);
+  endpointTest.setPlatformForTests("win32");
+  endpointTest.setCreateServerForTests(() => server);
+  endpointTest.setWindowsPipeTimeoutsForTests(20, 50);
 
   await assert.rejects(createStatusBrokerImpl(), /listen timed out after 20ms/);
   assert.equal(typeof listenCallback, "function");
@@ -742,9 +743,9 @@ test("Windows pipe close timeout stays rejected when its callback arrives late",
       return server;
     },
   });
-  brokerTest.setPlatformForTests("win32");
-  brokerTest.setCreateServerForTests(() => server);
-  brokerTest.setWindowsPipeTimeoutsForTests(50, 20);
+  endpointTest.setPlatformForTests("win32");
+  endpointTest.setCreateServerForTests(() => server);
+  endpointTest.setWindowsPipeTimeoutsForTests(50, 20);
 
   const broker = await createStatusBrokerImpl();
   const disposal = broker.dispose();
@@ -1862,7 +1863,7 @@ test("invalid socket roots fail clearly without adopting or unlinking anything",
   const deepRoot = path.join(root, "x".repeat(110));
   fs.mkdirSync(deepRoot);
   ownDirectory(deepRoot);
-  brokerTest.setSocketPathLimitForTests(undefined);
+  endpointTest.setSocketPathLimitForTests(undefined);
   await assert.rejects(
     createStatusBrokerImpl({ socketRoot: deepRoot }),
     /Unix-socket limit/,

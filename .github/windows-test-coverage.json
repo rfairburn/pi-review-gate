@@ -2045,6 +2045,13 @@
       "reason": "Sidebar host application logging: writer coverage on Windows.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
+    "tests/ownership-endpoint.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Local status listener and payload namespace lifetimes.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/session-host-broker.test.ts": {
       "triage": "a",
       "reason": "Real named-pipe case at L746 (skip !== win32); the setPlatformForTests(\"win32\") cases are mocked.",

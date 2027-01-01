@@ -31,11 +31,11 @@ import { inspect } from "node:util";
 import test, { afterEach, describe } from "node:test";
 
 import {
-  __test as brokerTest,
   createStatusBroker,
   type NativeHookSourceHandlers,
   type NativeHookStatusBroker,
 } from "../src/session-host/broker";
+import { __test as endpointTest } from "../src/session-host/local-endpoint";
 import {
   readClaudeInboxAnnouncement,
   type ClaudeInboxAnnouncementCandidate,
@@ -84,7 +84,7 @@ describe("Windows Claude daemon inbox announcement", () => {
   const roots = new Set<string>();
 
   async function makeBroker(): Promise<NativeHookStatusBroker> {
-    brokerTest.setSocketPathLimitForTests(4096);
+    endpointTest.setSocketPathLimitForTests(4096);
     const root = fs.mkdtempSync(path.join(process.cwd(), ".prg-win-daemon-"));
     roots.add(root);
     const broker = await createStatusBroker({ socketRoot: root });
@@ -93,7 +93,7 @@ describe("Windows Claude daemon inbox announcement", () => {
   }
 
   afterEach(async () => {
-    brokerTest.setSocketPathLimitForTests(undefined);
+    endpointTest.setSocketPathLimitForTests(undefined);
     for (const broker of brokers) {
       try {
         await broker.dispose();

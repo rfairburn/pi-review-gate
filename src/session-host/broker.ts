@@ -2,12 +2,9 @@
  * Authenticated bounded local status broker for independently owned native
  * instances (issue #323 POSIX and Windows IPC alpha).
  *
- * Each POSIX broker owns one private freshly-created Unix-socket transport
- * (mkdtemp directory, mode 0700; own socket file, mode 0600) beneath a
- * canonical caller-supplied socket root directory or the OS temp directory.
- * Windows brokers instead own one freshly generated public-Node named-pipe
- * endpoint; Windows default ACLs are used because the public Node API does
- * not expose a restrictive security descriptor or local-only option.
+ * Each broker listens on one private freshly-created local endpoint, which
+ * owns the address, the server, and their platform-specific cleanup (see
+ * ./local-endpoint). The broker owns everything about the sockets it accepts.
  * Independently owned native instances register themselves BEFORE their PTY
  * is spawned and receive a per-registration cryptorandom token to present in
  * the protocol hello frame (see ./protocol). The broker then accepts a
@@ -200,21 +197,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import {
-  chmodSync,
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  renameSync,
-  rmdirSync,
-  statSync,
-  unlinkSync,
-  mkdtempSync,
-  realpathSync,
-} from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
-import os from "node:os";
-import { isAbsolute, join } from "node:path";
+import type { Socket } from "node:net";
 import { receiveApplicationEvent } from "./application-events";
 import {
   ACTIVITY_CENSUS_CAPABILITY,
@@ -277,10 +260,10 @@ import {
 import {
   discardSessionHostPayload,
   decodeSessionHostPayloadJsonString,
-  encodeSessionHostPayloadDirectoryIdentity,
   readSessionHostPayload,
-  type SessionHostPayloadDirectoryIdentity,
 } from "./payload";
+import { prepareLocalEndpoint, type LocalEndpoint } from "./local-endpoint";
+import type { PayloadNamespace } from "./payload-namespace";
 import {
   decodeNativeHookFrame,
   encodeNativeHookFrame,
@@ -817,8 +800,6 @@ const SPAWN_TIMEOUT_MS = 60_000;
 const CLONE_SPAWN_TIMEOUT_MS = 375_000;
 /** Broker-side deadline for one discovery answer; below the reporter's own caller deadline. */
 const HOSTS_TIMEOUT_MS = 5000;
-const WINDOWS_PIPE_LISTEN_TIMEOUT_MS = 5000;
-const WINDOWS_PIPE_CLOSE_TIMEOUT_MS = 5000;
 const MAX_PENDING_RENAMES = 4;
 const MAX_PENDING_SHUTDOWNS = 1;
 const MAX_PENDING_SPAWNS = 2;
@@ -947,27 +928,6 @@ const MAX_NATIVE_REVIEW_REQUESTS = 8;
 export const MAX_PRE_AUTH_FRAME_BYTES = MAX_STATUS_FRAME_BYTES;
 
 /**
- * Conservative cap on a POSIX broker socket path in UTF-8 bytes. macOS
- * Unix-socket addressing (sun_path 104 bytes including the terminating NUL)
- * only fits ~100 real path characters even though Linux allows 107; the
- * protocol's 2048-character bootstrap bound is never treated as an actual
- * socket limit here, and over-long roots fail with a clear diagnostic instead.
- */
-const MAX_SOCKET_PATH_BYTES = 103;
-
-/** Private temp directory name prefix for the broker transport (kept short: macOS sun_path is tiny). */
-const TRANSPORT_DIR_PREFIX = "prg-st-";
-
-/** Own socket filename inside the private transport directory (short: macOS sun_path is tiny). */
-const SOCKET_FILENAME = "s.sock";
-
-/** Per-registration private payload namespace beneath the broker's private parent. */
-const PAYLOAD_DIR_PREFIX = "pl-";
-
-/** Cryptorandom namespace for one public-Node Windows local named pipe. */
-const WINDOWS_PIPE_PREFIX = "\\\\.\\pipe\\prg-st-";
-
-/**
  * Fixture token used ONLY to reuse the shared bootstrap validator's id
  * (and other shape) checks; it never authenticates or leaves the process.
  */
@@ -1032,8 +992,7 @@ interface RegistrationRecord {
   active: ConnectionState | undefined;
   handlers: StatusBrokerStatusHandlers;
   /** Private namespace created by this broker for exactly this registration. */
-  payloadDir: string;
-  payloadDirIdentity: SessionHostPayloadDirectoryIdentity;
+  readonly payloadNamespace: PayloadNamespace;
 }
 
 /** A single native hook source's broker-side state; separate from every Pi registration record. */
@@ -1385,12 +1344,6 @@ function classifyActivityResult(
   return "complete";
 }
 
-/** Test-only override allows root-bound fixtures to express the same local path relatively. */
-let socketPathLimitForTests: number | undefined;
-let brokerPlatformForTests: NodeJS.Platform | undefined;
-let createServerForTests: (() => Server) | undefined;
-let windowsPipeListenTimeoutForTests: number | undefined;
-let windowsPipeCloseTimeoutForTests: number | undefined;
 let spawnTimeoutMsForTests: number | undefined;
 let cloneSpawnTimeoutMsForTests: number | undefined;
 let hostsTimeoutMsForTests: number | undefined;
@@ -1402,24 +1355,11 @@ let nativeMcpInFlightLimitForTests: number | undefined;
 let nativeReviewInFlightLimitForTests: number | undefined;
 let authDeadlineMsForTests: number | undefined;
 
-/** Narrow seams for protocol policy tests and root-bound socket fixtures. */
+/** Narrow seams for protocol policy tests; the endpoint has its own in ./local-endpoint. */
 export const __test = Object.freeze({
   classifyRenameAck,
   classifyShutdownAck,
   classifyActivityResult,
-  setSocketPathLimitForTests(limit: number | undefined): void {
-    socketPathLimitForTests = limit;
-  },
-  setPlatformForTests(platform: NodeJS.Platform | undefined): void {
-    brokerPlatformForTests = platform;
-  },
-  setCreateServerForTests(factory: (() => Server) | undefined): void {
-    createServerForTests = factory;
-  },
-  setWindowsPipeTimeoutsForTests(listenMs: number | undefined, closeMs: number | undefined): void {
-    windowsPipeListenTimeoutForTests = listenMs;
-    windowsPipeCloseTimeoutForTests = closeMs;
-  },
   setSpawnTimeoutForTests(timeoutMs: number | undefined): void {
     spawnTimeoutMsForTests = timeoutMs;
   },
@@ -1464,130 +1404,12 @@ export const __test = Object.freeze({
   },
 });
 
-type BrokerTransport =
-  | { kind: "unix"; socketPath: string; transportDir: string; transportIdentity: OwnedPathIdentity }
-  | { kind: "pipe"; socketPath: string };
-
-/**
- * Canonicalizes the optional socket root: it must be an absolute, existing,
- * real directory. No creation, no adoption, no fallback ambiguity.
- */
-function canonicalSocketRoot(socketRoot: string): string {
-  if (!isAbsolute(socketRoot)) {
-    throw new Error(
-      `pi-review-gate: the session-host status socket root must be an absolute path: ${socketRoot}`,
-    );
-  }
-  let stats;
-  try {
-    stats = statSync(socketRoot);
-  } catch (error) {
-    throw new Error(
-      `pi-review-gate: the session-host status socket root must already exist as a directory: ${socketRoot} (${error instanceof Error ? error.message : String(error)})`,
-    );
-  }
-  if (!stats.isDirectory()) {
-    throw new Error(
-      `pi-review-gate: the session-host status socket root must be a directory: ${socketRoot}`,
-    );
-  }
-  return realpathSync(socketRoot);
-}
-
-interface OwnedPathIdentity {
-  dev: number;
-  ino: number;
-}
-
-interface QuarantinedSocketPath {
-  path: string;
-  directory: string;
-  directoryIdentity: OwnedPathIdentity;
-  identity: OwnedPathIdentity;
-  ownedSocket: boolean;
-  directoryEntry: boolean;
-}
-
-interface SocketPathTeardown {
-  guardIdentity: OwnedPathIdentity | undefined;
-  quarantined: QuarantinedSocketPath[];
-}
-
-/** Best-effort removal of the exact socket inode created by this broker. */
-function removeOwnSocketFile(socketPath: string, identity: OwnedPathIdentity | undefined): void {
-  if (!identity) return;
-  try {
-    const stats = lstatSync(socketPath);
-    if (stats.isSocket() && stats.dev === identity.dev && stats.ino === identity.ino) {
-      unlinkSync(socketPath);
-    }
-  } catch {
-    // Already absent (or raced): the cleanup goal is already satisfied.
-  }
-}
-
-/** Removes this broker's exact directory inode only when empty. */
-function removeOwnEmptyDirectory(dir: string, identity: OwnedPathIdentity): void {
-  try {
-    const stats = lstatSync(dir);
-    if (stats.isDirectory() && stats.dev === identity.dev && stats.ino === identity.ino) {
-      rmdirSync(dir);
-    }
-  } catch {
-    // ENOTEMPTY, a replacement, or an already absent directory stays untouched.
-  }
-}
-
-interface OwnedPayloadNamespace {
-  readonly path: string;
-  readonly identity: SessionHostPayloadDirectoryIdentity;
-}
-
-/** Payload namespace cleanup uses the same exact identities as reads and startup handoff. */
-function removeOwnEmptyPayloadDirectory(dir: string, identity: SessionHostPayloadDirectoryIdentity): void {
-  try {
-    const stats = lstatSync(dir, { bigint: true });
-    if (stats.isDirectory() && !stats.isSymbolicLink()
-      && stats.dev.toString() === identity.dev && stats.ino.toString() === identity.ino) {
-      rmdirSync(dir);
-    }
-  } catch {
-    // A changed, nonempty, unsafe, or missing namespace is never removed.
-  }
-}
-
-/**
- * Creates one fresh private payload namespace beneath a canonical private
- * parent. POSIX re-asserts mode 0700; Windows uses the OS temp directory and
- * the existing default-ACL caveat (no custom ACL claim).
- */
-function createOwnedPayloadNamespace(parent: string): OwnedPayloadNamespace {
-  let created: string | undefined;
-  let identity: SessionHostPayloadDirectoryIdentity | undefined;
-  try {
-    created = mkdtempSync(join(realpathSync(parent), PAYLOAD_DIR_PREFIX));
-    const stats = lstatSync(created, { bigint: true });
-    if (!stats.isDirectory()) throw new Error("payload namespace is not a directory");
-    identity = encodeSessionHostPayloadDirectoryIdentity(stats);
-    chmodSync(created, 0o700);
-    return { path: created, identity };
-  } catch (error) {
-    if (created !== undefined && identity !== undefined) removeOwnEmptyPayloadDirectory(created, identity);
-    throw error;
-  }
-}
-
 class LocalStatusBroker implements NativeReviewStatusBroker {
 
   readonly socketPath: string;
   readonly generation: string;
 
-  #transport: BrokerTransport;
-  #socketIdentity: OwnedPathIdentity | undefined;
-  #server: Server | undefined;
-  #listenSucceeded = false;
-  #listenHandleClosed = false;
-  #latePipeCloseStarted = false;
+  readonly #endpoint: LocalEndpoint;
   #registrations = new Map<string, RegistrationRecord>();
   #nativeSources = new Map<string, NativeHookSourceRecord>();
   #nativeDeliveries = 0;
@@ -1603,127 +1425,15 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   #disposed = false;
   #disposal: Promise<void> | undefined;
 
-  constructor(transport: BrokerTransport) {
-    this.#transport = transport;
-    this.socketPath = transport.socketPath;
+  constructor(endpoint: LocalEndpoint) {
+    this.#endpoint = endpoint;
+    this.socketPath = endpoint.address;
     this.generation = randomUUID();
   }
 
-  /** Binds the endpoint; POSIX resolves after private socket permissions are verified. */
-  async listen(): Promise<void> {
-    const server = createServerForTests?.() ?? createServer();
-    this.#server = server;
-    // A persistent error handler keeps server/listen failures controlled:
-    // status-metadata failures must never affect the native PTY processes.
-    server.on("error", () => {
-      // Controlled: surfaced through listen/promise paths only, never thrown
-      // into the native process, and nothing about it is logged.
-    });
-    server.on("close", () => {
-      this.#listenHandleClosed = true;
-    });
-    if (this.#transport.kind === "pipe") {
-      // Install the owner before listening so a late success after the bounded
-      // listen deadline can be closed without admitting untracked clients.
-      server.on("connection", (socket) => this.#trackConnection(socket));
-      await this.#listenWindowsPipe(server);
-      return;
-    }
-    await new Promise<void>((resolve, reject) => {
-      const onceError = (error: NodeJS.ErrnoException) => {
-        reject(new Error(`pi-review-gate: the session-host status broker could not listen (code ${error.code ?? "unknown"})`));
-      };
-      server.once("error", onceError);
-      server.listen(this.socketPath, () => {
-        server.off("error", onceError);
-        try {
-          // The fresh private directory must contain only our socket; a
-          // pre-existing entry at this path is an anomaly and is never adopted
-          // or unlinked.
-          const stats = lstatSync(this.socketPath);
-          if (!stats.isSocket()) {
-            throw new Error(
-              "pi-review-gate: the session-host status broker did not create its own stream socket",
-            );
-          }
-          this.#socketIdentity = { dev: stats.dev, ino: stats.ino };
-          chmodSync(this.socketPath, 0o600);
-          this.#listenSucceeded = true;
-          resolve();
-        } catch (error) {
-          reject(
-            error instanceof Error
-              ? error
-              : new Error("pi-review-gate: the session-host status broker socket could not be prepared"),
-          );
-        }
-      });
-    });
-    server.on("connection", (socket) => this.#trackConnection(socket));
-  }
-
-  /** Bounded Windows listen; a late success is closed through this server handle only. */
-  async #listenWindowsPipe(server: Server): Promise<void> {
-    const timeoutMs = windowsPipeListenTimeoutForTests ?? WINDOWS_PIPE_LISTEN_TIMEOUT_MS;
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      let timer: NodeJS.Timeout;
-      const settleError = (error: NodeJS.ErrnoException) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        server.off("error", onceError);
-        reject(new Error(
-          `pi-review-gate: the session-host named-pipe broker could not listen (code ${error.code ?? "unknown"})`,
-        ));
-      };
-      const onceError = (error: NodeJS.ErrnoException) => settleError(error);
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        server.off("error", onceError);
-        if (server.listening) this.#closeLatePipeListenHandle(server);
-        reject(new Error(
-          `pi-review-gate: the session-host named-pipe broker listen timed out after ${timeoutMs}ms`,
-        ));
-      }, timeoutMs);
-      server.once("error", onceError);
-      try {
-        server.listen(this.socketPath, () => {
-          server.off("error", onceError);
-          if (settled) {
-            if (!this.#listenSucceeded) this.#closeLatePipeListenHandle(server);
-            return;
-          }
-          settled = true;
-          clearTimeout(timer);
-          this.#listenSucceeded = true;
-          resolve();
-        });
-      } catch (error) {
-        settleError(error instanceof Error ? error as NodeJS.ErrnoException : new Error("listen failed"));
-      }
-    });
-  }
-
-  /** Best-effort bounded close for a listen callback that arrived after its caller timed out. */
-  #closeLatePipeListenHandle(server: Server): void {
-    if (this.#latePipeCloseStarted || this.#listenHandleClosed) return;
-    this.#latePipeCloseStarted = true;
-    const timeoutMs = windowsPipeCloseTimeoutForTests ?? WINDOWS_PIPE_CLOSE_TIMEOUT_MS;
-    let settled = false;
-    const timer = setTimeout(() => { settled = true; }, timeoutMs);
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (!error) this.#listenHandleClosed = true;
-    };
-    try {
-      server.close(finish);
-    } catch (error) {
-      finish(error instanceof Error ? error : new Error("close failed"));
-    }
+  /** Binds the endpoint and adopts every socket it accepts. */
+  listen(): Promise<void> {
+    return this.#endpoint.listen((socket) => this.#trackConnection(socket));
   }
 
   register(
@@ -1785,9 +1495,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // handlers object can neither grant nor redirect messaging.
     const messaging = hasSessionMessagingHandlers(handlers) ? handlers.messaging : undefined;
     const token = randomBytes(32).toString("hex");
-    const payloadNamespace = createOwnedPayloadNamespace(
-      this.#transport.kind === "unix" ? this.#transport.transportDir : os.tmpdir(),
-    );
+    const payloadNamespace = this.#endpoint.createPayloadNamespace();
     const record: RegistrationRecord = {
       instanceId,
       token,
@@ -1819,8 +1527,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       shutdownResult: undefined,
       active: undefined,
       handlers,
-      payloadDir: payloadNamespace.path,
-      payloadDirIdentity: payloadNamespace.identity,
+      payloadNamespace,
     };
     this.#registrations.set(instanceId, record);
     const bootstrap: SessionHostBootstrap = {
@@ -2551,7 +2258,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       for (const pending of [...record.pendingSpawns.values()]) this.#settleSpawn(record, pending, "unknown");
       this.#abandonHostsRequests(record);
       this.#abandonPeerOperations(record);
-      this.#removePayloadNamespace(record);
+      record.payloadNamespace.remove();
       record.active = undefined;
     }
     // Settle every verified payload discard scheduled by release/rejection or
@@ -2559,7 +2266,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     if (this.#payloadCleanups.size > 0) {
       await Promise.allSettled([...this.#payloadCleanups]);
     }
-    for (const record of records) this.#removePayloadNamespace(record);
+    for (const record of records) record.payloadNamespace.remove();
     this.#registrations.clear();
     for (const conn of [...this.#connections]) {
       // Mark everything superseded so late close callbacks stay silent: an
@@ -2596,182 +2303,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // its slot until that promise settles, so a later turn cannot exceed the
     // lane bound while abandoned review work is still running.
     this.#unauthCount = 0;
-    if (this.#transport.kind === "pipe") {
-      // A failed listen never owns the named-pipe endpoint. In particular, a
-      // collision must not trigger cleanup or close a foreign server.
-      if (!this.#listenSucceeded || this.#listenHandleClosed) return;
-      const server = this.#server;
-      if (!server) {
-        throw new Error("pi-review-gate: the session-host named-pipe listen handle is unavailable during disposal");
-      }
-      const timeoutMs = windowsPipeCloseTimeoutForTests ?? WINDOWS_PIPE_CLOSE_TIMEOUT_MS;
-      return new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          reject(new Error(
-            `pi-review-gate: the session-host named-pipe listen handle close timed out after ${timeoutMs}ms`,
-          ));
-        }, timeoutMs);
-        const finish = (error?: unknown) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (!error || this.#listenHandleClosed) {
-            if (!error) this.#listenHandleClosed = true;
-            resolve();
-            return;
-          }
-          const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
-          reject(new Error(
-            `pi-review-gate: the session-host named-pipe listen handle could not be closed (code ${code ?? "unknown"})`,
-          ));
-        };
-        try {
-          server.close((error) => finish(error));
-        } catch (error) {
-          finish(error);
-        }
-      });
-    }
-    // Node/libuv unlinks the pathname used by server.listen() when close
-    // finishes. Move any current occupant aside and install a directory guard
-    // at that pathname first, so close cannot unlink an unknown replacement.
-    const pathTeardown = this.#stageSocketPathTeardown();
-    const server = this.#server;
-    return new Promise<void>((resolve) => {
-      if (server) {
-        try {
-          server.close((error) => {
-            // The error (if any) is a cleanup-only condition.
-            void error;
-            resolve();
-          });
-        } catch {
-          // No runtime close is in flight, so the guarded pathname is safe to restore.
-          resolve();
-        }
-      } else {
-        resolve();
-      }
-    }).then(() => {
-      this.#finishSocketPathTeardown(pathTeardown);
-      if (this.#transport.kind === "unix") {
-        removeOwnEmptyDirectory(this.#transport.transportDir, this.#transport.transportIdentity);
-      }
-    });
-  }
-
-  /**
-   * Stages the listen pathname so Node's automatic close-time unlink cannot
-   * target an entry that replaced our socket. The unknown occupant is moved
-   * only within our private directory and restored after server.close().
-   */
-  #stageSocketPathTeardown(): SocketPathTeardown {
-    if (this.#transport.kind !== "unix") {
-      throw new Error("pi-review-gate: named-pipe cleanup cannot use filesystem path teardown");
-    }
-    const transportDir = this.#transport.transportDir;
-    const quarantined: QuarantinedSocketPath[] = [];
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      let occupant: ReturnType<typeof lstatSync> | undefined;
-      try {
-        occupant = lstatSync(this.socketPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      if (occupant?.isDirectory()) {
-        // Node's close-time unlink cannot remove a directory, so preserve an
-        // unknown directory exactly where it is instead of quarantining it.
-        return { guardIdentity: undefined, quarantined };
-      }
-      const occupied = occupant !== undefined;
-
-      if (occupied) {
-        const quarantineDir = mkdtempSync(join(transportDir, ".dispose-"));
-        const quarantineDirStats = lstatSync(quarantineDir);
-        const quarantineDirIdentity = {
-          dev: quarantineDirStats.dev,
-          ino: quarantineDirStats.ino,
-        };
-        const quarantinePath = join(quarantineDir, "entry");
-        try {
-          renameSync(this.socketPath, quarantinePath);
-        } catch (error) {
-          removeOwnEmptyDirectory(quarantineDir, quarantineDirIdentity);
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-          throw error;
-        }
-        const stats = lstatSync(quarantinePath);
-        quarantined.push({
-          path: quarantinePath,
-          directory: quarantineDir,
-          directoryIdentity: quarantineDirIdentity,
-          identity: { dev: stats.dev, ino: stats.ino },
-          ownedSocket: stats.isSocket()
-            && this.#socketIdentity !== undefined
-            && stats.dev === this.#socketIdentity.dev
-            && stats.ino === this.#socketIdentity.ino,
-          directoryEntry: stats.isDirectory(),
-        });
-      }
-
-      try {
-        mkdirSync(this.socketPath, 0o700);
-        const guard = lstatSync(this.socketPath);
-        return {
-          guardIdentity: { dev: guard.dev, ino: guard.ino },
-          quarantined,
-        };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-        this.#restoreQuarantinedPaths(quarantined, false);
-        throw error;
-      }
-    }
-    this.#restoreQuarantinedPaths(quarantined, false);
-    throw new Error("pi-review-gate: could not safely stage the session-host socket path for cleanup");
-  }
-
-  /** Restores unknown occupants; the broker's own old socket is removed after close. */
-  #finishSocketPathTeardown(teardown: SocketPathTeardown): void {
-    if (teardown.guardIdentity) {
-      removeOwnEmptyDirectory(this.socketPath, teardown.guardIdentity);
-    }
-    this.#restoreQuarantinedPaths(teardown.quarantined, true);
-  }
-
-  #restoreQuarantinedPaths(quarantined: QuarantinedSocketPath[], removeOwnedSocket: boolean): void {
-    for (const entry of quarantined) {
-      if (removeOwnedSocket && entry.ownedSocket) {
-        removeOwnSocketFile(entry.path, entry.identity);
-      }
-    }
-    for (const entry of quarantined) {
-      if (removeOwnedSocket && entry.ownedSocket) continue;
-      // Portable directory rename has no no-replace operation. If a directory
-      // was observed only after the quarantine rename raced, leave it there.
-      if (entry.directoryEntry) continue;
-      try {
-        // link is atomic and fails if the destination already exists; unlike
-        // rename it can never replace a concurrent unknown entry.
-        linkSync(entry.path, this.socketPath);
-        const source = lstatSync(entry.path);
-        const destination = lstatSync(this.socketPath);
-        if (source.dev === entry.identity.dev
-          && source.ino === entry.identity.ino
-          && destination.dev === entry.identity.dev
-          && destination.ino === entry.identity.ino) {
-          unlinkSync(entry.path);
-        }
-      } catch {
-        // Preserve the entry in quarantine if linking is unsupported or raced.
-      }
-    }
-    for (const entry of quarantined) {
-      removeOwnEmptyDirectory(entry.directory, entry.directoryIdentity);
-    }
+    // The endpoint closes last: its server cannot finish while accepted sockets
+    // live, and its private directory cannot be removed around a namespace.
+    return this.#endpoint.close();
   }
 
   #trackConnection(socket: Socket): void {
@@ -4223,14 +3757,14 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // Dedupe and admission checks above ran before any read: an exact replay
     // of a completed or still-pending request never re-reads (or re-consumes)
     // the staged payload and never invokes the host callback twice.
-    const payloadDir = record.payloadDir;
+    const payloadDir = record.payloadNamespace.path;
     void (async () => {
       let prompt: string;
       try {
         if (typeof payloadDir !== "string" || payloadDir.length === 0) {
           throw new Error("payload namespace unavailable");
         }
-        const text = await readSessionHostPayload(payloadDir, request.payload, record.payloadDirIdentity);
+        const text = await readSessionHostPayload(payloadDir, request.payload, record.payloadNamespace.identity);
         // The helper consumed the exact verified file even if the staged JSON
         // value later proves invalid; teardown must not try to re-discard it.
         operation.consumed = true;
@@ -4241,7 +3775,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         // Missing, tampered, replaced, or undecodable payload: no child is
         // requested and the caller receives a truthful failed launch outcome.
         this.#settleSpawn(record, operation, "failed");
-        if (record.released || this.#disposed) this.#removePayloadNamespace(record);
+        if (record.released || this.#disposed) record.payloadNamespace.remove();
         return;
       }
       if (record.pendingSpawns.get(request.requestId) !== operation
@@ -4249,7 +3783,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         // Timed out/released while reading. A successful read consumed the
         // verified file; if this namespace is already released, retry its
         // empty-only cleanup now that the file is gone.
-        if (record.released || this.#disposed) this.#removePayloadNamespace(record);
+        if (record.released || this.#disposed) record.payloadNamespace.remove();
         return;
       }
       // Re-check immediately before invoking the host callback: a release or
@@ -4257,7 +3791,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       void Promise.resolve().then(async () => {
         if (record.pendingSpawns.get(request.requestId) !== operation
           || record.released || this.#disposed) {
-          if (record.released || this.#disposed) this.#removePayloadNamespace(record);
+          if (record.released || this.#disposed) record.payloadNamespace.remove();
           return;
         }
         let outcome: unknown;
@@ -4794,11 +4328,11 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
    * disposing, so an active registration keeps its capability.
    */
   #discardPayload(record: RegistrationRecord, payload: SessionHostPayloadRef): void {
-    const task = discardSessionHostPayload(record.payloadDir, payload, record.payloadDirIdentity)
+    const task = discardSessionHostPayload(record.payloadNamespace.path, payload, record.payloadNamespace.identity)
       .catch(() => undefined)
       .finally(() => {
         this.#payloadCleanups.delete(task);
-        if (record.released || this.#disposed) this.#removePayloadNamespace(record);
+        if (record.released || this.#disposed) record.payloadNamespace.remove();
       });
     this.#payloadCleanups.add(task);
   }
@@ -5124,14 +4658,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     for (const pending of [...record.pendingSpawns.values()]) this.#settleSpawn(record, pending, "unknown");
     this.#abandonHostsRequests(record);
     this.#abandonPeerOperations(record);
-    this.#removePayloadNamespace(record);
+    record.payloadNamespace.remove();
     record.active = undefined;
     this.#registrations.delete(record.instanceId);
-  }
-
-  /** Removes only this broker-created namespace, and only while it is empty and unchanged. */
-  #removePayloadNamespace(record: RegistrationRecord): void {
-    removeOwnEmptyPayloadDirectory(record.payloadDir, record.payloadDirIdentity);
   }
 }
 
@@ -5148,57 +4677,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
  * `NativeMcpStatusBroker`); every wider broker satisfies them.
  */
 export async function createStatusBroker(options: StatusBrokerOptions = {}): Promise<NativeReviewStatusBroker> {
-  const platform = brokerPlatformForTests ?? process.platform;
-  if (platform === "win32") {
-    const socketPath = `${WINDOWS_PIPE_PREFIX}${randomBytes(16).toString("hex")}`;
-    const broker = new LocalStatusBroker({ kind: "pipe", socketPath });
-    try {
-      await broker.listen();
-    } catch (error) {
-      await broker.dispose().catch(() => undefined);
-      throw error;
-    }
-    return broker;
-  }
-  const root = canonicalSocketRoot(options.socketRoot ?? os.tmpdir());
-  // mkdtempSync creates a unique directory with mode 0700; re-assert the
-  // private mode explicitly so the transport can never depend on a umask.
-  const transportDir = mkdtempSync(join(root, TRANSPORT_DIR_PREFIX));
-  const transportStats = lstatSync(transportDir);
-  const transportIdentity: OwnedPathIdentity = {
-    dev: transportStats.dev,
-    ino: transportStats.ino,
-  };
-  chmodSync(transportDir, 0o700);
-  const socketPath = join(transportDir, SOCKET_FILENAME);
-  // macOS Unix-socket path length (~100 bytes of usable sun_path) is the
-  // real limit, not the protocol's 2048-byte validation bound; fail clearly.
-  if (Buffer.byteLength(socketPath, "utf8") > (socketPathLimitForTests ?? MAX_SOCKET_PATH_BYTES)) {
-    removeOwnEmptyDirectory(transportDir, transportIdentity);
-    throw new Error(
-      `pi-review-gate: the session-host status socket path exceeds the ${MAX_SOCKET_PATH_BYTES}-byte OS Unix-socket limit; pass a shorter socketRoot`,
-    );
-  }
-  let preexisting = false;
-  try {
-    lstatSync(socketPath);
-    preexisting = true;
-  } catch {
-    // Expected: nothing exists yet in our fresh private directory.
-  }
-  if (preexisting) {
-    // An anomaly in a dir we just created: never adopt or unlink it.
-    removeOwnEmptyDirectory(transportDir, transportIdentity);
-    throw new Error(
-      `pi-review-gate: unexpected pre-existing entry at the session-host status socket path; refusing to adopt it`,
-    );
-  }
-  const broker = new LocalStatusBroker({
-    kind: "unix",
-    transportDir,
-    transportIdentity,
-    socketPath,
-  });
+  const broker = new LocalStatusBroker(prepareLocalEndpoint(options.socketRoot));
   try {
     await broker.listen();
   } catch (error) {

@@ -240,7 +240,11 @@ interface Wave {
  */
 async function stoppedWave(name: string, options: { checkpoint: boolean; later?: boolean; state?: "failed_critical" | "paused_recoverable" }): Promise<Wave> {
   const source = await mkdtemp(join(scratch, "s-"));
-  await createCommittedRepository(source, { "shared.txt": "base\n" });
+  await createCommittedRepository(source, {
+    // The landing assertions compare exact bytes, independent of Git's checkout defaults.
+    ".gitattributes": "*.txt text eol=lf\n",
+    "shared.txt": "base\n",
+  });
   const capture = await captureWaveBase({
     cwd: source, maxSnapshotBytes: 1_000_000, waveId: `w-${name}`, artifactDir: await mkdtemp(join(scratch, "a-")),
   });

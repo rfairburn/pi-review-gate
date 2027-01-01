@@ -924,6 +924,32 @@ test("a retired owner leaves no run, claim, or requested pass to the next one", 
   assert.deepEqual(h.titles(), ["running", "next owner"]);
 });
 
+test("a retired worker settling cannot free the current owner's only slot", async () => {
+  // Leave model capacity available so only the session limit holds the queue.
+  const h = dispatchWith({ maxWorkers: 1, resources: { a: 2 } });
+  const old = h.add("retired");
+  await h.dispatch.pump();
+  const retired = h.dispatch.run(old.taskId)!;
+  h.owner.epoch += 1;
+  h.dispatch.retire();
+  h.group.tasks.length = 0;
+
+  const current = h.add("current");
+  const queued = h.add("queued");
+  await h.dispatch.pump();
+  assert.deepEqual([current.state, queued.state], ["running", "queued"]);
+  await h.finish("retired");
+  await retired.settled;
+  assert.deepEqual(h.dispatch.runningTaskIds(), [current.taskId]);
+  assert.equal(h.dispatch.capacity().activeWorkers, 1);
+  assert.equal(queued.state, "queued");
+
+  await h.finish("current");
+  assert.deepEqual(h.dispatch.runningTaskIds(), [queued.taskId]);
+  await h.finish("queued");
+  assert.equal(h.dispatch.capacity().activeWorkers, 0);
+});
+
 test("changed resources reach waiting failovers and queued work, while a replaced pool starts empty", async () => {
   const h = dispatchWith({ maxWorkers: 4, resources: { a: 1, b: 1 } });
   h.add("first");

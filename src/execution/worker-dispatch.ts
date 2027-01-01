@@ -556,13 +556,17 @@ export class WorkerDispatch {
       // The worker owns normal lease release. This is idempotent and covers
       // failures before ownership was handed down.
       lease.release();
-      this.runs.delete(taskId);
+      // retire() already returned this slot if the run was forgotten. A new
+      // owner may even have registered another run for the same task ID.
+      const holdsSlot = this.runs.get(taskId) === run;
+      if (holdsSlot) this.runs.delete(taskId);
       work.runRemoved(request.task);
-      this.active = Math.max(0, this.active - 1);
+      if (holdsSlot) this.active = Math.max(0, this.active - 1);
       work.slotFreed();
       void this.pump();
     });
-    this.runs.set(taskId, new RegisteredRun(abort, startedAt, settled));
+    const run = new RegisteredRun(abort, startedAt, settled);
+    this.runs.set(taskId, run);
     work.runRegistered();
   }
 

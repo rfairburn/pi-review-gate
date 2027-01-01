@@ -177,6 +177,12 @@
  * pane placement, the native text field, and the keyboard fences, and its public
  * contract for Main.
  *
+ * `sidebar-roster-interaction` owns the whole left roster: its validated rows,
+ * the highlight, collapsed cards, an unfinished move, the scroll window and what
+ * was drawn in it, its notice, and the recovery requests its rows started. This
+ * controller keeps visibility and focus, the one request counter, every other
+ * pane, and the confirmations, and performs the transitions the roster asks for.
+ *
  * Stable DTO/API surface for future root-host phases: `SidebarItem`,
  * `SidebarAction`, `SidebarControllerOptions`, `SidebarMainOwnerKey`, and
  * `SidebarController` with the getters/setters documented below. Internal
@@ -224,29 +230,14 @@ import {
   type TextFieldMouseResult,
 } from "../text-field-mouse";
 import {
-  isNativeCategoryUnsupported,
-  observedForegroundAtRest,
-  NATIVE_STATUS_NOT_APPLICABLE_TEXT,
-  type NativeStatusSupportMap,
-} from "./native-status";
-import {
-  nativeCallbackDeliveryCardValue,
-  type NativeCallbackDeliveryState,
-} from "./native-callback-delivery-state";
-import {
-  isNativeCliBackend,
   isNativeDisplayName,
-  isSessionBackend,
   MAX_NATIVE_DISPLAY_NAME_CHARS,
-  PI_SESSION_NAME_UNAVAILABLE_LABEL,
-  PI_SESSION_STARTING_LABEL,
   projectNativeCliNewSessionTargets,
   sessionBackendDisplayLabel,
   type NativeCliBackend,
   type SessionBackend,
 } from "./session-backend";
 import { filterBySavedSearch } from "./saved-search";
-import { NO_MESSAGES_CAPTION } from "./saved-sessions";
 import {
   asHostKeyId,
   assertHostShortcutsDistinct,
@@ -256,10 +247,7 @@ import {
   type HostShortcutBindings,
 } from "./host-shortcuts";
 import type { LoggingSettings } from "./application-settings";
-import {
-  terminalDiagnosticsFailurePhrase,
-  type TerminalDiagnosticsWarningView,
-} from "./terminal-diagnostics";
+import type { TerminalDiagnosticsWarningView } from "./terminal-diagnostics";
 import {
   type PeerConsentPresentation,
   type PeerStorageRepairPresentation,
@@ -267,20 +255,10 @@ import {
   type PeerUiHost,
   type PeerUiSnapshot,
 } from "./peer-ui-protocol";
-import { isSavedRowRecovery, type SavedRowRecovery } from "./network/peer-recover";
-import { isNativeNameSelection, isOwnerCodexRenameRowStillCurrent } from "./network/peer-rename";
+import { isNativeNameSelection } from "./network/peer-rename";
 import { LoggingPane, type DisplayedLoggingPane } from "./sidebar-logging-pane";
-import {
-  ITEM_LABEL_INPUT_MAX_CODEPOINTS,
-  LIFECYCLE_VALUES,
-  callbackDeliveryOf,
-  copyCallbackDeliveryFields,
-  copyStatusSupportFields,
-  normalizeNativeCliTargets,
-  sanitizeCount,
-  type SidebarNativeCliTarget,
-} from "./sidebar-dto-fields";
-import { PEER_CONSENT_ALERT_ROWS, peerConsentAlertLines } from "./sidebar-peer-consent-review";
+import { normalizeNativeCliTargets, type SidebarNativeCliTarget } from "./sidebar-dto-fields";
+import { peerConsentAlertLines } from "./sidebar-peer-consent-review";
 import { PEER_LABEL_MAX_CODEPOINTS } from "./sidebar-peer-form-rules";
 import {
   PeerInteraction,
@@ -288,7 +266,7 @@ import {
   type PeerScene,
   type PeerTransition,
 } from "./sidebar-peer-interaction";
-import { copyPeerSnapshot, type SidebarPeerHost } from "./sidebar-peer-snapshot";
+import { copyPeerSnapshot } from "./sidebar-peer-snapshot";
 import { ThemePane, type DisplayedThemePane } from "./sidebar-theme-pane";
 import {
   blankLines,
@@ -302,11 +280,29 @@ import {
   type DisplayedSettingsRow,
   type SettingsPaneRow,
 } from "./sidebar-pane-support";
+import { cardBackgroundText, cardStatusText, cardTitle, remoteSessionStatusFacts } from "./sidebar-roster-card";
 import {
-  sidebarScrollbarGeometry,
-  sidebarScrollbarOffsetAt,
-  type SidebarScrollbarGeometry,
-} from "./sidebar-scrollbar";
+  RosterInteraction,
+  drawnRosterIdentity,
+  type PaneHit,
+  type RosterScene,
+  type RosterTarget,
+  type RosterTransition,
+} from "./sidebar-roster-interaction";
+import { isRemoteNativeNameTargetCurrent, isRemotePiNameTargetCurrent } from "./sidebar-roster-names";
+import { peerHostRosterRunId, requiresQuitConfirmation } from "./sidebar-roster-rows";
+import type {
+  SidebarFocus,
+  SidebarItem,
+  SidebarMainOwnerKey,
+  SidebarRemoteCloseRow,
+  SidebarRemoteEditRow,
+  SidebarRemoteNativeEditRow,
+  SidebarRosterAction,
+  SidebarScrollDirection,
+} from "./sidebar-roster-types";
+import { ROSTER_MIN_COLS, ROSTER_MIN_ROWS } from "./sidebar-roster-view";
+import type { DrawnRoster } from "./sidebar-roster-viewport";
 import { ShortcutPane } from "./sidebar-shortcut-pane";
 import {
   DEFAULT_SIDEBAR_THEME,
@@ -370,6 +366,28 @@ import type {
 import { countCodePoints, sanitizeBounded, sanitizeCellText } from "./sidebar-text";
 
 export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
+export { applicationStatus } from "./sidebar-roster-card";
+export {
+  REMOTE_EDIT_NOT_DRAWN_NOTICE,
+  REMOTE_EDIT_NO_NATIVE_NOTICE,
+  REMOTE_EDIT_NO_RUN_NOTICE,
+  REMOTE_EDIT_STALE_NOTICE,
+  REMOTE_EDIT_TARGET_CHANGED_NOTICE,
+  REMOTE_EDIT_UNSUPPORTED_NOTICE,
+  REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE,
+} from "./sidebar-roster-names";
+export { remoteRosterEntryKey } from "./sidebar-roster-rows";
+export type {
+  SidebarFocus,
+  SidebarItem,
+  SidebarMainOwnerKey,
+  SidebarRemoteCloseRow,
+  SidebarRemoteEditRow,
+  SidebarRemoteEntry,
+  SidebarRemoteNativeEditRow,
+  SidebarRemoteRosterRow,
+  SidebarScrollDirection,
+} from "./sidebar-roster-types";
 export {
   REMOTE_SAVED_DELETE_OFF_NOTICE,
   REMOTE_SAVED_DISCONNECTED_NOTICE,
@@ -387,147 +405,6 @@ export {
   type SidebarSavedQueryInput,
   type SidebarSavedRow,
 } from "./sidebar-saved-types";
-
-/** One roster row: a top-level snapshot of one host-owned instance. */
-export interface SidebarItem {
-  readonly id: string;
-  readonly label: string;
-  readonly workspace: string;
-  readonly agentDir: string;
-  readonly lifecycle: "starting" | "alive" | "exited" | "error";
-  /** True only while the host still owns the instance's native process handle. */
-  readonly hasLiveProcess?: boolean;
-  /**
-   * True only for a remembered conversation that owns no process and cannot be
-   * restarted (its row is a bounded placeholder, not a session). Such an entry
-   * is never activatable: Enter must not change focus or input ownership.
-   */
-  readonly unavailable?: boolean;
-  /**
-   * Which provider backend this row belongs to (issue #277). Absence means the
-   * review-gate-managed Pi child, exactly as for every row drawn before native
-   * CLI hosting; a value outside the closed backend set is dropped, never
-   * guessed. This is display identity ONLY: a native row never reports a Pi
-   * native conversation, and its agent/input/activity telemetry stays unknown.
-   */
-  readonly backend?: SessionBackend;
-  /**
-   * #912, #922: present (only ever `true`) exactly when Main itself marked this
-   * row, of any backend, as one whose exact saved conversation it can reopen in
-   * the same slot: a restore that settled unavailable, or a session that stopped.
-   * Main is the sole authority for that fact; the sidebar never infers it from a
-   * label, an activity phrase, a lifecycle, or its own failure notice. A value
-   * other than `true` is dropped, and an unflagged row keeps its own behavior.
-   */
-  readonly retryNativeRestore?: true;
-  /**
-   * #953: present (only ever `true`) exactly when Main is holding this row as
-   * the ONE automatic Claude restoration that is waiting for Claude to close the
-   * exact conversation it still reports open. It is a PRESENTATION fact only:
-   * the row stays the same managed row with the same launch owner, it is never
-   * `unavailable`, never an error, and never a claim that the old process is
-   * gone or that this host owns or runs anything. Main is the sole authority;
-   * the sidebar never infers waiting from a label, an activity phrase, or a
-   * lifecycle, and a value other than `true` is dropped.
-   */
-  readonly restoreWaiting?: true;
-  /** true/false when observed; null means unknown (never rendered as false). */
-  readonly busy: boolean | null;
-  readonly pendingInput: boolean | null;
-  readonly inputSurface: boolean;
-  /** Generic top-level activity lines; at most 2 are rendered, sanitized. */
-  readonly activity: readonly string[];
-	/** Last validated canonical native conversation identity and display name. */
-	readonly nativeSession?: SessionHostNativeSession | null;
-  readonly exitCode?: number;
-  /**
-   * Observed OWNERSHIP count of unsettled background task work from
-   * protocol/backend telemetry: active/queued logical work plus every retained
-   * cleanup/recovery anchor. Only a nonnegative safe integer is accepted;
-   * anything else (including absence) is stored and rendered as unknown, never
-   * inferred as zero. This conservative channel gates stop/remove confirmation;
-   * it is never used for the displayed activity number.
-   */
-  readonly backgroundTasks?: number | null;
-  /** Observed ownership count of background shell jobs not yet confirmed settled. */
-  readonly backgroundShells?: number | null;
-  /**
-   * Observed ACTIVITY-INTENT count of admitted/running background task work.
-   * Same honesty rules as backgroundTasks: anything but a nonnegative safe
-   * integer is unknown, never zero. This is the number the card displays and
-   * the state behind the running/idle line; an absent value is unknown, never
-   * a fallback to the ownership count.
-   */
-  readonly activeTasks?: number | null;
-  /** Observed activity-intent count of starting/running background shells. */
-  readonly activeShells?: number | null;
-  /**
-   * The row's own declared per-category applicability (native status slice). Absence
-   * means no declaration, which is the unchanged legacy path: every unreported
-   * category renders `unknown`, exactly as before this field existed, and only a
-   * Pi row's observer could ever be silent in this way today. A POSITIVE
-   * `unsupported` category renders not-applicable instead, and is never read as 0,
-   * `false`, or idle anywhere — least of all by the stop/idle gate, which keeps
-   * reading the conservative ownership pair above.
-   */
-  readonly statusSupport?: NativeStatusSupportMap;
-  /**
-   * #822: present only while the row's managed-subtask callback channel is
-   * degraded or paused. The card shows it as one extra line under the background counts.
-   */
-  readonly callbackDelivery?: NativeCallbackDeliveryState;
-}
-
-/**
- * One remote roster row exactly as the coordinator projected it. This is the
- * SAME display DTO the Network pane renders, never a private owner view.
- */
-export type SidebarRemoteRosterRow = NonNullable<PeerUiHost["roster"]["rows"]>[number];
-
-/**
- * Structured identity and display facts of one remote card projected into the
- * LEFT roster. It is derived from the attached `PeerUiSnapshot` during entry
- * rebuild and is not another manager, authority, or cache: `hostId` and the
- * row are DTO values, `hostLabel` is the owner's sanitized friendly label, and
- * `hostRunId` is the exact opaque owner run the coordinator reported for this
- * host's projection — or `null` when an older DTO/fake carries none. Nothing
- * here is normalized, defaulted, or guessed.
- */
-export interface SidebarRemoteEntry {
-  readonly hostId: string;
-  readonly hostLabel: string;
-  readonly hostRunId: string | null;
-  readonly rosterState: "current" | "stale";
-  readonly row: SidebarRemoteRosterRow;
-  /**
-   * Display label of the machine this logical host is reached through (#788),
-   * copied from `PeerUiHost.relayLabel`. Absent means a direct host. Display
-   * only: never identity, a route choice, or authority.
-   */
-  readonly relayLabel?: string;
-  /**
-   * Copied from `PeerUiHost.roster.backendReported`, only when `false`: a row
-   * without a `backend` then has an unknown harness instead of being Pi. Display
-   * only: never identity or authority.
-   */
-  readonly backendReported?: boolean;
-}
-
-/**
- * Structured identity of the conversation Main is ACTUALLY displaying. It is
- * deliberately independent of the left-roster highlight: Main marks the real
- * content owner here, and a remote owner can never be mistaken for a local
- * item id (or vice versa). `hostRunId` is the exact observed owner run or
- * `null` when no run was observed.
- */
-export type SidebarMainOwnerKey =
-  | { readonly kind: "local"; readonly id: string }
-  | {
-      readonly kind: "remote";
-      readonly hostId: string;
-      readonly hostRunId: string | null;
-      readonly rowId: string;
-    };
 
 /** The exact local or negotiated remote host whose observation is displayed. */
 export type SidebarHostResourcesTarget =
@@ -552,55 +429,8 @@ interface HostResourcesView {
 
 /** Actions the sidebar asks the backend to perform. */
 export type SidebarAction =
+  | SidebarRosterAction
   | { readonly type: "forward"; readonly data: string }
-  | { readonly type: "select"; readonly id: string }
-  /**
-   * Ordinary Enter/normal left press on one projected remote roster card.
-   * `hostRunId` is the exact opaque owner run observed when that card was
-   * projected, or `null` when the DTO carried none. It is a display-selection
-   * intent for Main only: never a local select, resume, create, stop, remove,
-   * rename, quit, consent, connect, or trust change.
-   */
-  | {
-      readonly type: "select-remote";
-      readonly hostId: string;
-      readonly hostRunId: string | null;
-      readonly rowId: string;
-    }
-  /**
-   * One COMMITTED left-roster session reorder: the exact runtime identity of the
-   * moved card, the exact runtime identity of the destination card, and which
-   * side of that destination the moved card lands on. It is the only order
-   * action this module can emit, it is emitted exactly once per deliberate
-   * commit, and it names no select, activation, stop, removal, creation, quit,
-   * or lifecycle intent — the displayed Main owner, work/live status, and every
-   * session's ownership are untouched by a reorder.
-   *
-   * Identities are runtime keys (local item id, or owner host + exact owner run +
-   * owner row), never roster slots: the sidebar keeps no order store of its own,
-   * never re-derives a target from a row index, and Main owns revalidation,
-   * mapping to its canonical roster, and persistence.
-   */
-  | {
-      readonly type: "reorder-session";
-      readonly source: SidebarMainOwnerKey;
-      readonly target: SidebarMainOwnerKey;
-      readonly placement: "before" | "after";
-    }
-  | { readonly type: "remove"; readonly id: string }
-  /**
-   * Ordinary `d`/Delete on the remote card the left roster actually drew as its
-   * complete highlight. It names the owner's frozen run and row and nothing
-   * else: it is not a local stop/removal, not a confirmation, and not authority.
-   * Main independently proves that this exact row is the written highlight
-   * before it asks the owner anything.
-   */
-  | {
-      readonly type: "remote-close-request";
-      readonly hostId: string;
-      readonly hostRunId: string | null;
-      readonly rowId: string;
-    }
   /**
    * One deliberate confirmation of the frozen remote-close target, emitted
    * while that exact dialog frame is still current and written. `generation`
@@ -615,64 +445,6 @@ export type SidebarAction =
       readonly generation: number;
       readonly renderToken: number;
     }
-  /**
-   * Ordinary `E` on one remote card the last roster render drew whole, only
-   * while its owner currently reports rename support, the roster observation is
-   * current, and the row's native conversation tuple was observed. It names the
-   * exact owner target plus that native tuple and nothing else: it is never a
-   * local `edit`, never carries a local item id, and grants no authority. Main
-   * independently proves the written highlight before it opens the editor.
-   */
-  | {
-      readonly type: "edit-remote";
-      readonly hostId: string;
-      readonly hostRunId: string;
-      readonly rowId: string;
-      readonly nativeSessionId: string;
-      readonly nativeSessionEpoch: number;
-    }
-  | { readonly type: "resume-row"; readonly requestId: number; readonly id: string }
-  | { readonly type: "resume-row-cancel"; readonly requestId: number }
-  /**
-   * #912, #922: one deliberate Resume or Retry of the EXACT saved conversation
-   * Main itself flagged with `retryNativeRestore` after its row settled
-   * unavailable or stopped. It names only that row's id and this request id: it is never a
-   * `select`, never a Pi exited-row `resume-row`, never a create, stop, remove,
-   * or quit, and it asks for no focus or activation change. Main owns admission,
-   * the fresh exact-conversation proof, and whatever happens to the placeholder —
-   * the sidebar removes no row, changes no selection, and keeps the row
-   * highlighted while the request is outstanding.
-   */
-  | { readonly type: "retry-native-row"; readonly requestId: number; readonly id: string }
-  /**
-   * Retire one outstanding `retry-native-row` intent (navigation, hide, another
-   * activation, a vanished row, or shutdown). It is the retry family's OWN cancel
-   * so Main aborts exactly that request and can never mistake it for an exited-row
-   * `resume-row-cancel`: it cancels no launch, stops nothing, and removes no row.
-   */
-  | { readonly type: "retry-native-row-cancel"; readonly requestId: number }
-  /**
-   * #922: one deliberate Resume or Retry of a paired host's row that its owner
-   * says it can reopen. The owner performs it in that row's own slot; this side
-   * types nothing into any provider pane and changes no selection until it settles.
-   */
-  | {
-      readonly type: "recover-remote";
-      readonly requestId: number;
-      readonly hostId: string;
-      readonly hostRunId: string;
-      readonly rowId: string;
-    }
-  /**
-   * Stop an owned live session and remove its row. confirmed:false is a
-   * known-idle request the parent revalidates with fresh idle state;
-   * confirmed:true followed a deliberate confirmation of the frozen target.
-   */
-  | { readonly type: "stop-remove"; readonly id: string; readonly confirmed: boolean }
-  /** Detach only this sidebar's own content/input view (#474); never a stop, removal, or Quit. */
-  | { readonly type: "detach-view" }
-  | { readonly type: "edit"; readonly id: string; readonly nativeSession: SessionHostNativeSession }
-  | { readonly type: "edit-owned-codex"; readonly id: string }
   /**
    * One deliberate LOCAL New submission. `backend` and `nativeCliTarget` are
    * present only when the operator actually chose a native provider in the New
@@ -760,22 +532,6 @@ export type SidebarAction =
       readonly nativeSessionEpoch: number;
       readonly name: string;
     }
-  /**
-   * One deliberate `E` on a remote card whose owner row is a NATIVE CLI row. It
-   * names the drawn exact owner target and that row's OBSERVED backend, and
-   * deliberately NO native conversation tuple: a native row has none, so this
-   * intent can never be answered by a Pi conversation rename. Main independently
-   * proves the written highlight, and the owner revalidates its own row.
-   */
-  | {
-      readonly type: "edit-remote-native";
-      readonly hostId: string;
-      readonly hostRunId: string;
-      readonly rowId: string;
-      readonly backend: NativeCliBackend;
-      /** Present only for a proved, rename-capable Codex selection. */
-      readonly nativeNameSelection?: string;
-    }
   /** Rename the exact provider selection pinned by the written Codex Edit form. */
   | {
       readonly type: "rename-codex-remote";
@@ -790,12 +546,6 @@ export type SidebarAction =
       readonly name: string;
     }
   | { readonly type: "quit" }
-  /**
-   * Clear the host-owned terminal diagnostics warning the user actually saw
-   * (#428): warning events up to `throughCount`, and a persistence failure only
-   * when it was displayed. Never deletes, rotates, or resets the log.
-   */
-  | { readonly type: "terminal-diagnostics-clear"; readonly throughCount: number; readonly failureShown: boolean }
   | {
       readonly type: "host-shortcuts-save";
       readonly requestId: number;
@@ -1193,98 +943,6 @@ export interface SidebarMousePresentation {
   cancelReviewPointer(): void;
 }
 
-/**
- * One written left-roster highlight of a remote card, captured at render time.
- *
- * This is deliberately NOT the sidebar's activation identity, authorization
- * key, or content key: those embed the native conversation tuple, lifecycle,
- * labels, and stream identity, and a Close needs none of them. It carries only
- * the minimal owner target ({hostId, hostRunId, rowId}), the drawn row/geometry
- * of the complete highlighted card, its display labels, and the condensed local
- * preflight facts of that same drawn row.
- */
-export interface SidebarRemoteCloseRow {
-  /** Local saved-destination handle of the owner host. */
-  readonly hostId: string;
-  /** Exact observed owner run, or null when the projection carries none. */
-  readonly hostRunId: string | null;
-  /** Exact owner row id within that run. */
-  readonly rowId: string;
-  /** Pane row and complete card height this render actually drew. */
-  readonly row: number;
-  readonly height: number;
-  /** Pane geometry the card was drawn in. */
-  readonly cols: number;
-  readonly rows: number;
-  /** Focus domain of that render; only a roster-owned highlight can act. */
-  readonly focus: SidebarFocus;
-  /** Drawn lifecycle/process observation of this same row. */
-  readonly lifecycle: SidebarItem["lifecycle"];
-  readonly hasLiveProcess: boolean;
-  /** Existing complete-idle preflight over this same drawn row's facts. */
-  readonly idle: boolean;
-  /** Bounded display title of the drawn card (UI only, never identity). */
-  readonly title: string;
-  /** Bounded display friendly label of the owner host (UI only). */
-  readonly hostLabel: string;
-}
-
-/**
- * One completely drawn remote highlight eligible for a name edit, captured at
- * render time: the minimal owner target, the row's OBSERVED native conversation
- * tuple, and the drawn row/geometry. Nothing here is authority — the owner
- * revalidates its own row and tuple — and no local id is ever present.
- */
-export interface SidebarRemoteEditRow {
-  readonly hostId: string;
-  /** Exact observed owner run; empty/absent runs never produce this record. */
-  readonly hostRunId: string;
-  readonly rowId: string;
-  /** Observed native conversation tuple of that same drawn row. */
-  readonly nativeSessionId: string;
-  readonly nativeSessionEpoch: number;
-  /** Pane row and complete card height this render actually drew. */
-  readonly row: number;
-  readonly height: number;
-  /** Pane geometry the card was drawn in. */
-  readonly cols: number;
-  readonly rows: number;
-  /** Focus domain of that render; only a roster-owned highlight can act. */
-  readonly focus: SidebarFocus;
-  /** Drawn title of this same row (UI text only, never identity). */
-  readonly title: string;
-  /** Bounded owner host label (UI text only). */
-  readonly hostLabel: string;
-}
-
-/**
- * One completely drawn remote native Edit highlight: the owner target, observed
- * backend, Codex selection if applicable, and drawn geometry. It carries no Pi
- * conversation tuple and grants no owner authority.
- */
-export interface SidebarRemoteNativeEditRow {
-  readonly hostId: string;
-  /** Exact observed owner run; empty/absent runs never produce this record. */
-  readonly hostRunId: string;
-  readonly rowId: string;
-  /** Native backend this side OBSERVED on that same drawn row. */
-  readonly backend: NativeCliBackend;
-  /** Exact opaque selection of that drawn Codex row; absent for Claude. */
-  readonly nativeNameSelection?: string;
-  /** Pane row and complete card height this render actually drew. */
-  readonly row: number;
-  readonly height: number;
-  /** Pane geometry the card was drawn in. */
-  readonly cols: number;
-  readonly rows: number;
-  /** Focus domain of that render; only a roster-owned highlight can act. */
-  readonly focus: SidebarFocus;
-  /** Drawn title of this same row (UI text only, never identity). */
-  readonly title: string;
-  /** Bounded owner host label (UI text only). */
-  readonly hostLabel: string;
-}
-
 export interface SidebarFieldFactoryOptions {
   /**
    * `plain` is bounded OWNER text: the ordinary workspace field bound (the same
@@ -1337,11 +995,6 @@ export interface SidebarFieldFactoryResult {
     readonly externalEditor: string;
   };
 }
-
-export type SidebarFocus = "main" | "sidebar" | "form" | "confirm";
-
-/** One wheel notch: -1 reveals earlier entries, +1 reveals later ones. */
-export type SidebarScrollDirection = -1 | 1;
 
 /**
  * The no-completion provider installed on a plain owner-entry field. Text the
@@ -1400,280 +1053,6 @@ export const SIDEBAR_GENERATED_SGR_ALLOWLIST: ReadonlySet<string> = new Set([
   // parameter strings are allowed, never an arbitrary RGB triple.
   ...SIDEBAR_THEME_SGR_CODES,
 ]);
-
-interface SidebarEntry {
-  /** Internal key; real item ids are namespaced with "item:" to stay unique. */
-  readonly key: string;
-  readonly kind:
-    | "item"
-    | "remote"
-    | "saved"
-    | "new"
-    | "quit"
-    | "settings"
-    | "diagnostics";
-  readonly item?: SidebarItem;
-  /** Structured remote facts; present only for kind "remote". */
-  readonly remote?: SidebarRemoteEntry;
-  /** Warning snapshot rendered by a `diagnostics` entry (display and clear fence). */
-  readonly warning?: TerminalDiagnosticsWarningView;
-}
-
-/**
- * Stable composite key for one remote card: owner host id plus owner row id,
- * length-prefixed so two different (host, row) pairs can never share a key even
- * when either value contains separators. The structured `SidebarRemoteEntry`
- * fields remain the authority for what a card names; this key is only map,
- * expansion, and selection identity.
- */
-export function remoteRosterEntryKey(hostId: string, rowId: string): string {
-  return `${REMOTE_ENTRY_KEY_PREFIX}${hostId.length}:${hostId}:${rowId}`;
-}
-
-/** Exact native-session tuple/epoch identity, or null when none was observed. */
-function remoteNativeSessionIdentity(row: SidebarRemoteRosterRow): readonly [string, number] | null {
-  const native = row.nativeSession;
-  return native === null ? null : [native.sessionId, native.epoch];
-}
-
-/**
- * True when a captured remote card still names the same owner target: the same
- * host, the same exact (or absent) owner run, the same owner row id, the same
- * lifecycle/process observation, the same confirmed recovery offer, the same
- * native-session tuple/epoch, and the same current-vs-stale observation. Display-only facts (activity, counts,
- * error text) are not target identity.
- */
-function sameRemoteEntry(a: SidebarRemoteEntry, b: SidebarRemoteEntry): boolean {
-  return a.hostId === b.hostId
-    && a.hostRunId === b.hostRunId
-    && a.rosterState === b.rosterState
-    && a.hostLabel === b.hostLabel
-    && a.relayLabel === b.relayLabel
-    && a.row.id === b.row.id
-    && a.row.lifecycle === b.row.lifecycle
-    && a.row.hasLiveProcess === b.row.hasLiveProcess
-    && remoteRecoveryOffer(a) === remoteRecoveryOffer(b)
-    && JSON.stringify(remoteNativeSessionIdentity(a.row))
-      === JSON.stringify(remoteNativeSessionIdentity(b.row));
-}
-
-/**
- * #922: the recovery a paired card offers: exactly what its owner confirmed, only
- * on a current observation of one exact run and never on a row with a live process.
- */
-function remoteRecoveryOffer(remote: SidebarRemoteEntry): SavedRowRecovery | undefined {
-  return remote.rosterState === "current" && remote.hostRunId !== null && remote.row.hasLiveProcess !== true
-    && isSavedRowRecovery(remote.row.recovery) ? remote.row.recovery : undefined;
-}
-
-function remoteEntryActivationIdentity(entryKey: string, remote: SidebarRemoteEntry): readonly unknown[] {
-  return [entryKey, "remote", remote.hostId, remote.hostRunId, remote.rosterState,
-    remote.hostLabel, remote.relayLabel ?? null, remote.row.id, remote.row.lifecycle, remote.row.hasLiveProcess,
-    remoteRecoveryOffer(remote) ?? null,
-    remoteNativeSessionIdentity(remote.row)];
-}
-
-// updateItems rebuilds bounded DTO snapshots even when their content is
-// unchanged; a skipped frame may keep the prior emitted map active. Compare
-// the activation identity and safety state, not display/telemetry metadata.
-function sameSidebarEntry(a: SidebarEntry, b: SidebarEntry): boolean {
-  if (a.key !== b.key || a.kind !== b.kind) return false;
-  if (a.kind === "remote" || b.kind === "remote") {
-    return a.remote !== undefined && b.remote !== undefined && sameRemoteEntry(a.remote, b.remote);
-  }
-  if (a.item === undefined || b.item === undefined) return a.item === b.item;
-  return a.item.id === b.item.id
-    && a.item.lifecycle === b.item.lifecycle
-    && (a.item.unavailable === true) === (b.item.unavailable === true)
-    // #912: the dedicated Retry offer changes the drawn card, so what matters is
-    // the EFFECTIVE eligibility (flag AND backend AND state), not the raw flag:
-    // an offer that appeared or was withdrawn since the drawn frame is a
-    // different activation target, never the same one retargeted.
-    && offersNativeRowRetry(a.item) === offersNativeRowRetry(b.item)
-    && a.item.hasLiveProcess === b.item.hasLiveProcess
-    && (a.item.lifecycle !== "exited"
-      || (a.item.nativeSession?.sessionId === b.item.nativeSession?.sessionId
-        && a.item.nativeSession?.epoch === b.item.nativeSession?.epoch));
-}
-
-function sidebarActivationIdentity(entry: SidebarEntry): readonly unknown[] {
-  if (entry.kind === "remote" && entry.remote !== undefined) {
-    return remoteEntryActivationIdentity(entry.key, entry.remote);
-  }
-  const item = entry.item;
-  return item === undefined
-    ? [entry.key, entry.kind]
-    : [entry.key, entry.kind, item.id, item.lifecycle, item.unavailable === true,
-      offersNativeRowRetry(item),
-      item.hasLiveProcess, item.lifecycle === "exited"
-        ? [item.nativeSession?.sessionId ?? null, item.nativeSession?.epoch ?? null]
-        : null];
-}
-
-/**
- * Collision-safe identity of one left-roster session card as a canonical owner
- * key. Every part is length-prefixed, so a local item id, an owner host id, an
- * owner row id, and the exact owner run can never be confused with one another
- * (host `a` + row `bc` and host `ab` + row `c` are different identities, and one
- * local id cannot impersonate a remote pair). A different owner run is a
- * different identity: a reconnected owner's card is the same card only while its
- * run matches exactly, `null` included.
- */
-function sessionOrderKey(owner: SidebarMainOwnerKey): string {
-  if (owner.kind === "local") return `l${owner.id.length}:${owner.id}`;
-  const run = owner.hostRunId ?? "";
-  return `r${owner.hostId.length}:${owner.hostId}:${owner.rowId.length}:${owner.rowId}`
-    + `${owner.hostRunId === null ? "n" : "r"}${run.length}:${run}`;
-}
-
-/** The canonical owner key one session card names; undefined for a non-session row. */
-function ownerKeyForSessionEntry(entry: SidebarEntry | undefined): SidebarMainOwnerKey | undefined {
-  if (entry === undefined) return undefined;
-  if (entry.kind === "item" && entry.item !== undefined) return { kind: "local", id: entry.item.id };
-  if (entry.kind === "remote" && entry.remote !== undefined) {
-    return {
-      kind: "remote",
-      hostId: entry.remote.hostId,
-      hostRunId: entry.remote.hostRunId,
-      rowId: entry.remote.row.id,
-    };
-  }
-  return undefined;
-}
-
-/** True only for a left-roster SESSION card (a local row or a projected remote card). */
-function isSessionRosterEntry(entry: SidebarEntry | undefined): boolean {
-  return entry !== undefined && (entry.kind === "item" || entry.kind === "remote");
-}
-
-/**
- * The key of the LAST session card of one roster projection, or undefined when
- * it holds none. Host action, Network, and diagnostic rows never participate:
- * they keep their own relative order after every session card, so the end of
- * the session list is never the end of the drawn list.
- */
-function sessionListTailKey(entries: readonly SidebarEntry[]): string | undefined {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    if (isSessionRosterEntry(entries[index])) return entries[index].key;
-  }
-  return undefined;
-}
-
-/**
- * Validates one element of Main's read-only order view. Anything malformed is
- * ignored rather than guessed: a missing or wrong-typed part can never be
- * defaulted into an identity that reorders a real card.
- */
-function normalizeSessionOrderKey(value: unknown): SidebarMainOwnerKey | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const owner = value as Record<string, unknown>;
-  if (owner.kind === "local") {
-    return typeof owner.id === "string" && owner.id.length > 0
-      ? { kind: "local", id: owner.id }
-      : undefined;
-  }
-  if (owner.kind === "remote") {
-    if (typeof owner.hostId !== "string" || owner.hostId.length === 0) return undefined;
-    if (typeof owner.rowId !== "string" || owner.rowId.length === 0) return undefined;
-    if (owner.hostRunId !== null && typeof owner.hostRunId !== "string") return undefined;
-    return {
-      kind: "remote",
-      hostId: owner.hostId,
-      hostRunId: owner.hostRunId as string | null,
-      rowId: owner.rowId,
-    };
-  }
-  return undefined;
-}
-
-/**
- * One unfinished session move: the moved card, the destination card, and which
- * side of the destination the moved card lands on, plus the runtime identity
- * each side named when the move started. This is the ONLY move state the sidebar
- * keeps — no copy of the roster order, no second store, nothing persisted, and
- * no durable slot authorization. Any session membership or owner-run change
- * retires it; display-only changes (status, label, activity) deliberately do not.
- */
-interface SessionMoveState {
-  readonly via: "keyboard" | "pointer";
-  readonly sourceKey: string;
-  readonly sourceOrderKey: string;
-  /**
-   * Collision-safe signature of every session card's runtime identity when this
-   * move started. It is a transient membership/run baseline only: adding,
-   * removing, or replacing any session card (including an unrelated owner run)
-   * retires the unfinished move so a stale destination is never committed. It
-   * is never an order, a copy of Main's roster, or a second store.
-   */
-  readonly membershipBaseline: string;
-  targetKey: string | undefined;
-  targetOrderKey: string | undefined;
-  placement: "before" | "after" | undefined;
-  /**
-   * True only for a pointer drop in the blank end position of the session list:
-   * the destination is still the last session card and the placement is still
-   * `after`, so the committed action is unchanged, and this flag only selects
-   * the honest END marker instead of a destination-card marker. It is transient
-   * render state: no action, DTO, or stored order carries it.
-   */
-  endDrop: boolean;
-}
-
-/**
- * One in-flight session-card pointer interaction, frozen to the card the press
- * actually hit. Motion turns it into a drag (never a click), and the last
- * pointer row is what the edge-scroll seam uses. It names no action and grants
- * no authority beyond this interaction.
- */
-interface SessionPointerState {
-  readonly sourceKey: string;
-  readonly sourceOrderKey: string;
-  /** The same transient membership/run baseline as the move this press may start. */
-  readonly membershipBaseline: string;
-  dragging: boolean;
-  row: number;
-}
-
-interface DisplayedRosterRegion {
-  readonly row: number;
-  readonly height: number;
-  readonly entry: SidebarEntry;
-}
-
-interface DisplayedRoster {
-  readonly signature: string;
-  readonly heights: ReadonlyMap<string, number>;
-  readonly regions: ReadonlyMap<string, DisplayedRosterRegion>;
-  readonly cols: number;
-  readonly rows: number;
-  /** Entry rows the render actually had available between header and footer. */
-  readonly listRows: number;
-  readonly focus: SidebarFocus;
-  readonly selectedKey: string | undefined;
-  /** The selected entry's index in THIS render's projection, off-screen included. */
-  readonly selectedIndex: number;
-  /**
-   * The list window this render actually drew: the pane row the window starts
-   * at, its row budget, and the entry index it begins from. A session drag may
-   * only move the window of a map that still describes the window currently
-   * drawn, so a held, refused, or superseded frame can never scroll against
-   * geometry that was never written. `listRows` is the SAME available-row
-   * budget the render had between header and footer.
-   */
-  readonly listStart: number;
-  readonly listTop: number;
-  /**
-   * The scrollbar this render drew in the list window's last column, or
-   * `undefined` when it drew none (the list fits, the window has no usable
-   * travel, or no entries were showable at all). Its coordinates are PANE-
-   * RELATIVE like every other hit map here, and its `offset`/`maxOffset` are
-   * the roster's own whole-card range (the cumulative entry rows before the
-   * last usable `listTop`), never `contentHeight - trackHeight`. A pointer
-   * gesture may only act on the track a written frame actually painted, so this
-   * record is the only thing the scrollbar input methods trust.
-   */
-  readonly scrollbar: SidebarScrollbarGeometry | undefined;
-}
 
 /**
  * One Host choice the New form's single Host line can name. `hostId` is the
@@ -2262,10 +1641,8 @@ interface ReviewSettingsSession {
  * paste, or pointer event can reach the suspended editor.
  */
 interface ReviewSettingsLeave {
-  /** The drawn roster entry the click hit; re-proved by identity on Yes. */
-  readonly clicked: SidebarEntry;
-  /** The written roster's projection signature at the click. */
-  readonly rosterSignature: string;
+  /** The drawn roster row the click hit, as the roster froze it; re-proved on Yes. */
+  readonly clicked: RosterTarget;
   readonly screen: ReviewSettingsSession["screen"];
   readonly text: ReviewSettingsSession["text"];
   readonly notices: ReviewSettingsNotice[];
@@ -2349,29 +1726,8 @@ interface DisplayedRemoteClose {
   readonly target: FrozenRemoteCloseTarget;
 }
 
-/**
- * True when two drawn scrollbar tracks are the same lane: same column, same
- * window rows, same thumb size, same representable range. The thumb's CURRENT
- * row and the represented offset are deliberately excluded, because they move
- * with the viewport: a repaint of the same window (an activity update, a status
- * change, a theme change) keeps the lane the operator grabbed, while a resize,
- * a content change that added or removed the overflow, or a window that lost its
- * travel is a different lane and retires the gesture.
- */
-function sameScrollbarTrack(
-  a: SidebarScrollbarGeometry | undefined,
-  b: SidebarScrollbarGeometry | undefined,
-): boolean {
-  if (a === undefined || b === undefined) return false;
-  return a.column === b.column
-    && a.trackTop === b.trackTop
-    && a.trackHeight === b.trackHeight
-    && a.thumbHeight === b.thumbHeight
-    && a.maxOffset === b.maxOffset;
-}
-
 function mouseAuthorizationKey(
-  roster: DisplayedRoster | undefined,
+  roster: DrawnRoster | undefined,
   saved: DisplayedSavedRows | undefined,
   network: PeerPointerMap,
   formHost: DisplayedFormHostRow | undefined,
@@ -2390,18 +1746,7 @@ function mouseAuthorizationKey(
   return JSON.stringify({
     formCreate,
     formHostPicker,
-    roster: roster === undefined ? null : [roster.cols, roster.rows,
-      [...roster.regions.values()].map((region) => [region.row, region.height, sidebarActivationIdentity(region.entry)]),
-      // The drawn scrollbar is a written pointer target like every row: a
-      // presentation captured from a frame whose track differs (a resize, a
-      // content change that added or removed the overflow, or a window that
-      // lost its travel) can never press an older track. The thumb's current
-      // row is deliberately NOT part of this identity: it moves with the
-      // viewport, and the viewport's own drawn rows are already here.
-      roster.scrollbar === undefined
-        ? null
-        : [roster.scrollbar.column, roster.scrollbar.trackTop, roster.scrollbar.trackHeight,
-          roster.scrollbar.thumbHeight, roster.scrollbar.maxOffset]],
+    roster: drawnRosterIdentity(roster),
     // Local rows keep their exact identity; a remote row adds its opaque owner
     // handles and the drawn picker frame token, so equal display text on two
     // hosts (or on a local and a remote row) can never share authorization.
@@ -2556,26 +1901,10 @@ export const CREATE_MISSING_WORKSPACE_NOTICE =
  * never reported written. None claims an owner outcome, a retry, a reconnect, a
  * fallback rename, or a path.
  */
-export const REMOTE_EDIT_NOT_DRAWN_NOTICE =
-  "Highlight a completely displayed remote session row to edit its name";
-export const REMOTE_EDIT_UNSUPPORTED_NOTICE =
-  "That owner does not offer remote session renaming; no rename was requested";
-export const REMOTE_EDIT_TARGET_CHANGED_NOTICE =
-  "That remote session is disconnected, stale, or changed; no rename was requested";
-export const REMOTE_EDIT_NO_RUN_NOTICE =
-  "That remote session's owner run was not observed; no rename was requested";
-export const REMOTE_EDIT_NO_NATIVE_NOTICE =
-  "That remote session's native conversation was not observed; no rename was requested";
-export const REMOTE_EDIT_STALE_NOTICE =
-  "That remote session's roster is stale; no rename was requested";
 export const REMOTE_EDIT_UNWRITTEN_NOTICE =
   "That rename form is not the displayed form; nothing was sent";
 export const REMOTE_EDIT_CHANGED_NOTICE =
   "That remote session changed; reopen Edit before renaming";
-export const REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE =
-  "That owner does not offer remote Codex rename; nothing was sent";
-const REMOTE_CODEX_NAME_NO_SELECTION_NOTICE =
-  "That Codex selection is unavailable; no rename was requested";
 export const REMOTE_NATIVE_NAME_NOT_DRAWN_NOTICE =
   "Highlight a completely displayed native remote row to open Edit";
 export const NATIVE_REMOTE_PROVIDER_UNAVAILABLE_NOTICE =
@@ -2636,99 +1965,12 @@ type NewFormFocus = "workspace" | "host" | "provider" | "mode" | "create" | Clon
 // layout-suppressed, releases the keyboard, and can never authorize a submit.
 const CLONE_FIELD_MIN_VALUE_WIDTH = 4;
 
-/** Native-session card heights: title, status, background (+2 activity). */
-const CARD_COLLAPSED_ROWS = 3;
-const CARD_EXPANDED_ROWS = 5;
-const ACTIVITY_LINES_MAX = CARD_EXPANDED_ROWS - CARD_COLLAPSED_ROWS;
-/**
- * #953: the two fixed lines of a row Main is waiting to restore. The status
- * line replaces the lifecycle word, and the fixed explanation is its OWN row
- * directly under it — both collapsed and expanded, because the reason must
- * survive a collapsed card. They are complete at the production card widths
- * (35 columns, and 34 with the scrollbar lane) and never carry a conversation
- * id, a path, a pid, or any provider text.
- */
-const CLAUDE_RESTORE_WAITING_STATUS = "waiting to restore";
-const CLAUDE_RESTORE_WAITING_DETAIL = "  Claude still reports it open";
-
-/**
- * #953: the ONE eligibility rule for the waiting presentation, applied to every
- * renderer and to the height count so they cannot drift. Main is the authority
- * that a row is its own automatic Claude restoration that is waiting; the
- * sidebar fails closed around that flag — a flag on a Pi or Codex row, on a row
- * this host reports as holding a live process, or on a row that already settled
- * keeps its existing card exactly, so a mis-set flag can never hide a real
- * process or dress up another provider's row.
- */
-function offersClaudeRestoreWait(item: SessionStatusFacts): boolean {
-  return item.restoreWaiting === true
-    && item.backend === "claude"
-    && item.hasLiveProcess !== true
-    && item.lifecycle === "starting";
-}
-
-/**
- * #912: the dedicated Retry affordance row drawn on a flagged exact restore, local
- * or on a paired card (#922). `Retry` leads so truncation in a narrow pane can never hide the offer.
- */
-const NATIVE_ROW_RETRY_AFFORDANCE = "  Retry (enter to retry)";
-/**
- * #912: the same dedicated action on a flagged proved EXACT row that stopped with
- * no owned live PTY. The operator is opening that remembered conversation again, so the row says `Resume`; the emitted action, its pending
- * state, its cancellation, and its settlement are identical — only the words.
- */
-const NATIVE_ROW_RESUME_AFFORDANCE = "  Resume (enter to resume)";
-/** Projected remote cards add exactly one indented owner-host line under the title. */
-const REMOTE_CARD_COLLAPSED_ROWS = CARD_COLLAPSED_ROWS + 1;
-const REMOTE_CARD_EXPANDED_ROWS = CARD_EXPANDED_ROWS + 1;
-const ACTIVITY_INPUT_MAX_CODEPOINTS = 400;
 const ERROR_TEXT_MAX_CODEPOINTS = 300;
 const OWNED_CODEX_RENAME_REFUSED_NOTICE = "Codex rename not sent; reopen Edit from the current row";
-const ROSTER_MIN_COLS = 12;
-const ROSTER_MIN_ROWS = 4;
-
-/**
- * Insertion markers of an unfinished move, drawn in rows the roster already
- * draws. `^`/`v` sit in the destination card's OWN marker column (the same two
- * cells the selection marker uses), so they are never clipped or ellipsized at
- * any pane width and add no row, no column, and no permanent layout. `^`
- * means the moved card lands above that card, `v` below it. The end-of-list
- * marker occupies one row the list window already leaves blank below the drawn
- * cards, so it marks the real session-list end while the unchanged host action
- * rows keep their own rows above it.
- */
-const INSERTION_MARKER_BEFORE = "^ ";
-const INSERTION_MARKER_AFTER = "v ";
-const INSERTION_MARKER_END = "v>> end of sessions";
-/**
- * The #613 scrollbar glyphs, drawn in ONE terminal column inside the roster
- * pane. They are the same three glyphs the pinned Pi 1.5.0 chat scrollbar uses:
- * a light box for the track, a heavy box for an idle thumb, and a full block
- * for the thumb the operator is actually holding. The colour of each comes from
- * the host's own palette (`scrollbarTrack` / `scrollbarThumb`); the glyphs
- * themselves are not themeable and carry no meaning beyond "this is the track
- * and this is where you are in it".
- */
-const SCROLLBAR_TRACK_GLYPH = "\u2502";
-const SCROLLBAR_THUMB_GLYPH = "\u2503";
-const SCROLLBAR_ACTIVE_THUMB_GLYPH = "\u2588";
 const FORM_MIN_COLS = 24;
 const FORM_MIN_ROWS = 6;
 const PANE_MAX_COLS = 1000;
 const PANE_MAX_ROWS = 1000;
-
-const ENTRY_NEW_KEY = "new";
-const ENTRY_QUIT_KEY = "quit";
-const ENTRY_SAVED_KEY = "saved";
-/** The single grouped Settings entry (#613); its submenus reuse existing panes. */
-const ENTRY_SETTINGS_KEY = "settings";
-const ENTRY_DIAGNOSTICS_KEY = "terminal-diagnostics";
-/** Namespace of projected remote cards; never a local item id namespace. */
-const REMOTE_ENTRY_KEY_PREFIX = "remote:";
-/** Fixed height of the host-owned terminal diagnostics warning entry. */
-const DIAGNOSTICS_ENTRY_ROWS = 3;
-const DIAGNOSTICS_CLEARED_NOTICE = "Terminal warning cleared; the diagnostics log was kept";
-const ITEM_KEY_PREFIX = "item:";
 
 type KeyEventType = "press" | "repeat" | "release";
 
@@ -2819,565 +2061,6 @@ function toggleDisplayName(key: string): string {
     .split("+")
     .map((part) => (/[a-z]/.test(part.charAt(0)) ? part.charAt(0).toUpperCase() + part.slice(1) : part))
     .join("+");
-}
-
-/**
- * Truthful card status text (the line below the title): lifecycle or
- * observed/unknown agent state, plus observed/unknown input state for live
- * rows. Unknown (null) is never rendered as if it were false.
- */
-interface SessionStatusFacts {
-  readonly lifecycle: SidebarItem["lifecycle"];
-  readonly busy: boolean | null;
-  readonly pendingInput: boolean | null;
-  readonly inputSurface: boolean;
-  readonly activeTasks?: number | null;
-  readonly activeShells?: number | null;
-  /**
-   * The same declared applicability the row carries, for the SAME classification.
-   * Absence is the legacy path: every category is treated as reportable, so Pi and
-   * every pre-native row renders byte-for-byte as before.
-   */
-  readonly statusSupport?: NativeStatusSupportMap;
-  readonly exitCode?: number;
-  /**
-   * #953: the same presentation-only waiting fact a local row carries. Absence
-   * is every other card — every Pi row, every remote card, and the Network
-   * activity summary — and keeps the existing status classification unchanged.
-   */
-  readonly restoreWaiting?: true;
-  /**
-   * The row's own typed backend, for the harness label and the waiting rule's
-   * fail-closed guard. Absence means Pi unless `backendReported` is `false`.
-   */
-  readonly backend?: SessionBackend;
-  /** `false` only for a remote row whose channel could not report a backend. */
-  readonly backendReported?: boolean;
-  /** True only while the host still owns the instance's native process handle. */
-  readonly hasLiveProcess?: boolean;
-}
-
-/**
- * One independently paintable part of the truthful status row. `label` is the
- * wording before the state: the row's harness name, whose `labelRole` paints it,
- * or a neutral word the palette never paints (`input `, and `agent ` when the
- * harness was not reported). `value` is the status word a role MAY paint, and
- * `role` chooses that foreground (`null` keeps the value on the neutral canvas
- * too). `label + value` is the exact plaintext.
- */
-interface CardStatusSegment {
-  readonly label: string;
-  readonly labelRole?: SidebarThemeRole;
-  readonly value: string;
-  readonly role: SidebarThemeRole | null;
-}
-
-/** The generic label of a row whose harness was never reported. */
-const GENERIC_AGENT_LABEL = "agent ";
-
-const HARNESS_LABEL_ROLES: Readonly<Record<SessionBackend, SidebarThemeRole>> = Object.freeze({
-  pi: "harnessPi",
-  codex: "harnessCodex",
-  claude: "harnessClaude",
-});
-
-/**
- * #1132: a starting (#841) or live row's agent label is its harness name, from
- * the typed backend only. Absence means Pi, except on a remote row whose channel
- * could not report a backend: that harness is unknown, so the label stays generic
- * and unpainted.
- */
-function harnessLabel(item: SessionStatusFacts): Pick<CardStatusSegment, "label" | "labelRole"> {
-  if (item.backend === undefined && item.backendReported === false) return { label: GENERIC_AGENT_LABEL };
-  const backend = item.backend ?? "pi";
-  return { label: `${sessionBackendDisplayLabel(backend)} `, labelRole: HARNESS_LABEL_ROLES[backend] };
-}
-
-/**
- * The aggregate a row with NO applicability declaration reads as rest: Pi and
- * every pre-native row. It is deliberately unchanged, so a supported but
- * unobserved category still blocks rest exactly as it did before this native
- * foreground composition existed.
- *
- * A hosted provider row that declared its own applicability is classified by
- * `observedForegroundAtRest` instead, where that provider's background counts are
- * display facts rather than foreground facts. This helper itself is unchanged.
- *
- * This is DISPLAY ONLY. The stop/remove confirmation gate is `isCompleteIdle`, a
- * separate classification that keeps requiring every conservative ownership count
- * to be a positively observed zero: a not-applicable category is never treated as
- * zero, idle, or safe-to-stop there.
- */
-function agentAtRest(item: SessionStatusFacts): boolean {
-  if (item.busy !== false) return false;
-  if (!isNativeCategoryUnsupported(item.statusSupport, "input") && item.pendingInput !== false) return false;
-  if (!isNativeCategoryUnsupported(item.statusSupport, "tasks") && sanitizeCount(item.activeTasks) !== 0) return false;
-  if (!isNativeCategoryUnsupported(item.statusSupport, "shells") && sanitizeCount(item.activeShells) !== 0) return false;
-  return true;
-}
-
-/**
- * True only for a row carrying its own observer's applicability declaration. Only
- * a hosted provider row's observer declares one — the Pi status path never does,
- * and an absent declaration is documented as the unchanged legacy path — so this
- * existing source fact selects the native foreground composition below. A row
- * without a declaration keeps the legacy classification byte for byte.
- */
-function hasNativeStatusDeclaration(item: SessionStatusFacts): boolean {
-  return item.statusSupport !== undefined;
-}
-
-/**
- * The agent line's running claim. A positively observed busy foreground always
- * reads running, with or without background work. Positive activity-intent counts
- * keep their existing running reading for a foreground that is not positively at
- * rest (unknown, or holding an open input); beside a foreground that IS at rest
- * they are background-only work, which `backgroundOnlyWork` names instead.
- */
-function foregroundRunning(item: SessionStatusFacts): boolean {
-  if (item.busy === true) return true;
-  const counts = (sanitizeCount(item.activeTasks) ?? 0) > 0
-    || (sanitizeCount(item.activeShells) ?? 0) > 0;
-  return counts && !observedForegroundAtRest(item);
-}
-
-/**
- * #1180: background-only activity, the same rule for every harness: the
- * foreground is positively at rest and at least one count the row can report is
- * an observed positive number. It holds while either category is positive, and a
- * lost or not-applicable count is never read as work.
- *
- * DISPLAY ONLY, like every claim here: it reads the activity-intent counts, and
- * `isCompleteIdle` alone remains the stop/remove gate.
- */
-function backgroundOnlyWork(item: SessionStatusFacts): boolean {
-  if (!observedForegroundAtRest(item)) return false;
-  const positive = (category: "tasks" | "shells", count: unknown): boolean =>
-    !isNativeCategoryUnsupported(item.statusSupport, category) && (sanitizeCount(count) ?? 0) > 0;
-  return positive("tasks", item.activeTasks) || positive("shells", item.activeShells);
-}
-
-/** The agent line's rest claim, selected by the row's own source facts. */
-function foregroundAtRest(item: SessionStatusFacts): boolean {
-  return hasNativeStatusDeclaration(item) ? observedForegroundAtRest(item) : agentAtRest(item);
-}
-
-/**
- * The status row's exact text and semantic roles. Classification stays here and
- * nowhere else: the agent/lifecycle part and the input part are produced
- * independently, so `Pi running | input pending` can color both facts
- * without either one overriding the other. A label word never takes a status
- * colour: only the observed VALUE does, and the harness name has its own role.
- *
- * A category the row's observer declared unreportable renders the shared
- * not-applicable word on the neutral canvas instead of a status word: it is a
- * different fact from `unknown`, and it is never painted as if it were rest.
- */
-function cardStatusSegments(item: SessionStatusFacts): CardStatusSegment[] {
-  const parts: CardStatusSegment[] = [];
-  // #953: a row Main is waiting to restore says exactly that, and nothing else.
-  // It is not an error and not a lifecycle: the agent/input classification below
-  // describes a session this host does not have yet, so no part of it is drawn
-  // for a waiting row. Every other row reaches the unchanged classification.
-  if (offersClaudeRestoreWait(item)) {
-    return [{ label: "", value: CLAUDE_RESTORE_WAITING_STATUS, role: "statusWaiting" }];
-  }
-  const inputUnreportable = isNativeCategoryUnsupported(item.statusSupport, "input");
-  switch (item.lifecycle) {
-    case "starting":
-      parts.push({ ...harnessLabel(item), value: "starting", role: "statusStarting" });
-      break;
-    case "alive": {
-      const harness = harnessLabel(item);
-      parts.push(
-        isNativeCategoryUnsupported(item.statusSupport, "agent")
-          ? { ...harness, value: NATIVE_STATUS_NOT_APPLICABLE_TEXT, role: null }
-          : foregroundRunning(item)
-            ? { ...harness, value: "running", role: "statusRunning" }
-            : backgroundOnlyWork(item)
-              ? { ...harness, value: "bg work", role: "statusBackground" }
-              : item.pendingInput === true || item.inputSurface === true
-                ? { ...harness, value: "waiting", role: "statusWaiting" }
-                : foregroundAtRest(item)
-                  ? { ...harness, value: "idle", role: "statusIdle" }
-                  : { ...harness, value: "unknown", role: "statusUnknown" },
-      );
-      break;
-    }
-    case "exited":
-      parts.push(
-        typeof item.exitCode === "number"
-          ? { label: "", value: `exited (code ${Math.trunc(item.exitCode)})`, role: "statusExited" }
-          : { label: "", value: "exited", role: "statusExited" },
-      );
-      break;
-    case "error":
-      parts.push(
-        typeof item.exitCode === "number"
-          ? { label: "", value: `error (code ${Math.trunc(item.exitCode)})`, role: "statusError" }
-          : { label: "", value: "error", role: "statusError" },
-      );
-      break;
-  }
-  if (item.lifecycle === "starting" || item.lifecycle === "alive") {
-    parts.push(
-      inputUnreportable
-        ? { label: "input ", value: NATIVE_STATUS_NOT_APPLICABLE_TEXT, role: null }
-        : item.pendingInput === true || item.inputSurface === true
-          ? { label: "input ", value: "pending", role: "inputPending" }
-          : item.pendingInput === false
-            // `none` is a VALUE like `idle`: the label stays neutral and the word
-            // takes the same muted, unbolded role as a positively idle agent.
-            ? { label: "input ", value: "none", role: "statusIdle" }
-            : { label: "input ", value: "unknown", role: "statusUnknown" },
-    );
-  }
-  return parts;
-}
-
-/** Log the card's actual classification, never its rendered text or title. */
-export function applicationStatus(item: SessionStatusFacts): NonNullable<import("./application-events").ApplicationEvent["current"]> {
-  switch (cardStatusSegments(item)[0]?.role) {
-    case "statusWaiting": return "waiting";
-    case "statusStarting": return "starting";
-    case "statusRunning": return "running";
-    case "statusBackground": return "background";
-    case "statusIdle": return "idle";
-    case "statusExited": return "exited";
-    case "statusError": return "error";
-    case null: return "unsupported";
-    default: return "unknown";
-  }
-}
-
-/** The complete plaintext status row; this remains the single source of truth. */
-function cardStatusText(item: SessionStatusFacts): string {
-  return cardStatusSegments(item).map((segment) => `${segment.label}${segment.value}`).join(" | ");
-}
-
-/**
- * One independently paintable part of the honest ACTIVITY-INTENT count row.
- * Same shape and same contract as `CardStatusSegment`: `label` is the neutral
- * wording the palette never paints (`bg tasks ` / `shells `), `value` is the
- * count a role MAY paint, and `role` chooses that foreground (`null` keeps the
- * value on the neutral canvas too). Joined with `" | "`, `label + value` is the
- * exact background plaintext, so this stays the single source of truth for both
- * the painted card row and the plain Network activity summary.
- */
-interface CardBackgroundSegment {
-  readonly label: string;
-  readonly value: string;
-  readonly role: SidebarThemeRole | null;
-}
-
-/**
- * The emphasis band one OBSERVED activity-intent count is drawn with. These are
- * RPM-style ACTIVITY bands on a card that already says what it is doing: more
- * concurrent work reads hotter, up to and past the busiest bands, and the number
- * is never capped or rounded. The bands REUSE the status roles the palette
- * already owns (idle muted, running success, waiting warning) and the red of
- * `7+` is activity intensity ONLY — it is not an error, it never reclassifies
- * the row's status, notice, lifecycle, or routing, and it never makes a busy
- * card read as failed.
- */
-function countEmphasisRole(count: number): SidebarThemeRole {
-  if (count <= 0) return "statusIdle";
-  if (count <= 2) return "statusRunning";
-  if (count <= 6) return "statusWaiting";
-  return "statusError";
-}
-
-/**
- * The count row's exact text and semantic roles, classified once for every
- * renderer. A missing/invalid count stays `unknown` in its existing exact
- * plaintext and takes the shared dim `statusUnknown` role, the same one
- * an unknown agent state and `input unknown` use; only an OBSERVED NUMBER takes an
- * activity band, and each of the two counts is banded independently. A category
- * the row's observer declared unreportable renders the shared not-applicable word
- * instead, also ordinary pane text and never a zero. Both labeled cells are always
- * drawn, including when neither category was observed; there is no combined
- * fallback row, and no role changes the row's text, width, or layout.
- */
-function cardBackgroundSegments(item: SessionStatusFacts): CardBackgroundSegment[] {
-  const tasksReportable = !isNativeCategoryUnsupported(item.statusSupport, "tasks");
-  const shellsReportable = !isNativeCategoryUnsupported(item.statusSupport, "shells");
-  const tasks = tasksReportable ? sanitizeCount(item.activeTasks) : null;
-  const shells = shellsReportable ? sanitizeCount(item.activeShells) : null;
-  return [
-    tasks === null
-      ? {
-        label: "bg tasks ",
-        value: tasksReportable ? "unknown" : NATIVE_STATUS_NOT_APPLICABLE_TEXT,
-        role: tasksReportable ? "statusUnknown" : null,
-      }
-      : { label: "bg tasks ", value: String(tasks), role: countEmphasisRole(tasks) },
-    shells === null
-      ? {
-        label: "shells ",
-        value: shellsReportable ? "unknown" : NATIVE_STATUS_NOT_APPLICABLE_TEXT,
-        role: shellsReportable ? "statusUnknown" : null,
-      }
-      : { label: "shells ", value: String(shells), role: countEmphasisRole(shells) },
-  ];
-}
-
-/**
- * The ANSI-FREE background row text — the single source of truth for the plain
- * rows this host draws outside its palette, such as the Network activity
- * summary. It carries no escape sequence of any kind.
- */
-function cardBackgroundText(item: SessionStatusFacts): string {
-  return cardBackgroundSegments(item).map((segment) => `${segment.label}${segment.value}`).join(" | ");
-}
-
-/**
- * The existing card status facts one remote roster DTO exposes. This adapter is
- * the only seam between a remote row and the local card renderer: the same
- * lifecycle/input/activity/unknown facts, no fabricated `SidebarItem` fields
- * (no agent dir, current file, ownership, or exit authority).
- */
-function remoteSessionStatusFacts(
-  row: SidebarRemoteRosterRow,
-  backendReported: boolean | undefined,
-): SessionStatusFacts {
-  return {
-    lifecycle: row.lifecycle,
-    busy: row.busy,
-    pendingInput: row.pendingInput,
-    inputSurface: row.inputSurface,
-    activeTasks: row.activeTasks,
-    activeShells: row.activeShells,
-    // The owner's own declaration, carried unchanged when the owner sent one.
-    ...(row.statusSupport === undefined ? {} : { statusSupport: row.statusSupport }),
-    ...(row.exitCode === undefined ? {} : { exitCode: row.exitCode }),
-    ...(row.backend === undefined ? {} : { backend: row.backend }),
-    ...(backendReported === undefined ? {} : { backendReported }),
-  };
-}
-
-/** Canonical card title facts shared by local items and projected remote rows. */
-interface CardTitleFacts {
-  readonly label: string;
-  readonly nativeSession?: { readonly name: string } | null;
-  /** Absence (or `pi`) keeps the existing label/native-name title. */
-  readonly backend?: SessionBackend;
-  /** `false` only for a remote row whose channel could not report a backend. */
-  readonly backendReported?: boolean;
-  readonly lifecycle?: SidebarItem["lifecycle"];
-  readonly unavailable?: boolean;
-}
-
-/**
- * #841: true when a Pi row's caption only states that no conversation title
- * exists yet, including Pi's own empty-conversation caption (and, by the same
- * rule, a stored name that is literally that text). The reporter's
- * name-unavailable caption counts only while the row is starting or alive: on a
- * finished row it is the truthful disconnected state. Card title only: the
- * reported name, Main's header, and saved captions keep the original text.
- */
-function isUntitledPiCaption(caption: string, item: CardTitleFacts): boolean {
-  return (caption === PI_SESSION_STARTING_LABEL && item.nativeSession == null)
-    || caption === NO_MESSAGES_CAPTION
-    || (caption === PI_SESSION_NAME_UNAVAILABLE_LABEL
-      && (item.lifecycle === "starting" || item.lifecycle === "alive"));
-}
-
-/**
- * Canonical card title: validated native name, else the row label, else (#841) the
- * harness name while a Pi row has no title. A remote row whose owner could not
- * report its backend keeps its own caption: its harness is unknown. A native CLI
- * row is titled by the label this host owns for it and nothing else (issue
- * #277): that label IS the stable provider label until the operator captions the
- * row, and their caption afterwards. It has no Pi conversation name to show, so
- * the card can never display an invented provider conversation name or fall back
- * to Pi-flavoured text. A remembered native row that is not a live session also
- * says so in its title, so an unavailable slot can never be mistaken for a
- * working provider session.
- */
-function cardTitle(item: CardTitleFacts): string {
-  if (isNativeCliBackend(item.backend)) {
-    const provider = sessionBackendDisplayLabel(item.backend);
-    const label = item.label.trim();
-    const caption = label.length > 0 ? label : provider;
-    const title = item.unavailable === true || item.lifecycle === "error"
-      ? `${caption} (unavailable)`
-      : caption;
-    return sanitizeBounded(title, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
-  }
-  const caption = item.nativeSession?.name ?? item.label;
-  const untitled = item.backendReported !== false && isUntitledPiCaption(caption, item);
-  return sanitizeBounded(untitled ? sessionBackendDisplayLabel("pi") : caption, ITEM_LABEL_INPUT_MAX_CODEPOINTS);
-}
-
-/** One projected remote card's title, with the entry's own backend provenance. */
-function remoteCardTitle(remote: Pick<SidebarRemoteEntry, "row" | "backendReported">): string {
-  return cardTitle({
-    ...remote.row,
-    ...(remote.backendReported === undefined ? {} : { backendReported: remote.backendReported }),
-  });
-}
-
-function requiresQuitConfirmation(item: SidebarItem): boolean {
-  return (
-    item.lifecycle === "starting" ||
-    item.lifecycle === "alive" ||
-    item.hasLiveProcess === true
-  );
-}
-
-/**
- * #912, #922: the ONE eligibility rule for the dedicated exact-slot recovery, the
- * same for every backend. Main is the authority that a row's exact saved
- * conversation can be reopened, and it marks exactly those rows. The sidebar's own
- * guard keeps the offer honest about what it may draw and act on: a flagged row
- * that is live or starting keeps its existing behavior exactly, so a mis-set flag
- * can never make a live row look stopped or replace a real process.
- */
-function offersNativeRowRetry(item: SidebarItem): boolean {
-  return item.retryNativeRestore === true
-    // Fail closed on an owned process: only a row this host positively reports
-    // as holding no live PTY is offered, so the dedicated action can never be
-    // aimed at a running session.
-    && item.hasLiveProcess !== true
-    && (item.unavailable === true || item.lifecycle === "exited");
-}
-
-/**
- * #912: the state-specific WORDING of that one dedicated recovery action. An
- * unavailable placeholder is retried; a proved stopped row is resumed/attached.
- * Both draw exactly one row and emit the same `retry-native-row` action with the
- * same pending, cancellation, and settlement semantics. The words come from item
- * state alone, so a pending request never resizes a card.
- */
-function nativeRowRecoveryWords(item: SidebarItem): { readonly affordance: string; readonly notice: string } {
-  return recoveryWords(item.unavailable === true ? "retry" : "resume");
-}
-
-/** The words of one recovery offer, the same on a local row and a paired card. */
-function recoveryWords(recovery: SavedRowRecovery): { readonly affordance: string; readonly notice: string } {
-  return recovery === "retry"
-    ? { affordance: NATIVE_ROW_RETRY_AFFORDANCE, notice: "Retrying this conversation" }
-    : { affordance: NATIVE_ROW_RESUME_AFFORDANCE, notice: "Opening this conversation" };
-}
-
-/**
- * The row's own bounded failure reason — its first non-empty activity line — or
- * honest absence. It is pure item state, never a width, so the number of rows a
- * flagged card draws cannot change with the pane.
- */
-function rowFailureReason(item: SidebarItem): string | undefined {
-  return item.activity.map((line) => sanitizeCellText(line)).find((line) => line.length > 0);
-}
-
-/**
- * #912: the first failure line of a flagged restore, in the width it actually
- * has. The full text is used whenever it fits; otherwise the subject the card
- * title already identifies is dropped so the row's whole budget carries what
- * actually went wrong instead of clipping it, and the blank prefix shrinks only
- * as far as it must (presentation, never a field) so the diagnostic words
- * themselves survive the narrowest supported pane. It is always one row.
- */
-function renderNativeRestoreFailure(reason: string, cols: number, indent: string): string {
-  const bounded = sanitizeBounded(reason, ACTIVITY_INPUT_MAX_CODEPOINTS);
-  const full = `${indent}${bounded}`;
-  if (visibleWidth(full) <= cols) return wrapRow(full, cols);
-  const diagnostic = bounded.replace(/^This (?:Claude )?conversation /, "");
-  const width = visibleWidth(diagnostic);
-  const prefix = width + visibleWidth(indent) <= cols
-    ? indent
-    : " ".repeat(Math.max(0, cols - width));
-  return wrapRow(`${prefix}${diagnostic}`, cols);
-}
-
-/**
- * Complete idleness, positively observed: every activity category and modal
- * input known-false or known-zero. Unknown (null) states or counts are never
- * idle. The caller already established hasLiveProcess === true. This reads the
- * conservative OWNERSHIP channel, deliberately not the displayed
- * activity-intent counts: retained cleanup/recovery work still requires
- * confirmation before a stop or removal.
- */
-function isCompleteIdle(item: {
-  readonly busy: boolean | null;
-  readonly pendingInput: boolean | null;
-  readonly inputSurface: boolean;
-  readonly backgroundTasks?: number | null;
-  readonly backgroundShells?: number | null;
-}): boolean {
-  return (
-    item.busy === false &&
-    item.pendingInput === false &&
-    item.inputSurface === false &&
-    sanitizeCount(item.backgroundTasks) === 0 &&
-    sanitizeCount(item.backgroundShells) === 0
-  );
-}
-
-function copyItem(item: SidebarItem): SidebarItem {
-  if (typeof item !== "object" || item === null) {
-    throw new Error("SidebarItem must be an object");
-  }
-  if (typeof item.id !== "string" || item.id.length === 0) {
-    throw new Error("SidebarItem.id must be a nonempty string");
-  }
-  if (typeof item.lifecycle !== "string" || !LIFECYCLE_VALUES.has(item.lifecycle)) {
-    throw new Error(
-      `SidebarItem.lifecycle must be a known lifecycle, got ${JSON.stringify(item.lifecycle)}`,
-    );
-  }
-  if (item.busy !== null && typeof item.busy !== "boolean") {
-    throw new Error("SidebarItem.busy must be a boolean or null");
-  }
-  if (item.pendingInput !== null && typeof item.pendingInput !== "boolean") {
-    throw new Error("SidebarItem.pendingInput must be a boolean or null");
-  }
-  if (typeof item.inputSurface !== "boolean") {
-    throw new Error("SidebarItem.inputSurface must be a boolean");
-  }
-  if (item.hasLiveProcess !== undefined && typeof item.hasLiveProcess !== "boolean") {
-    throw new Error("SidebarItem.hasLiveProcess must be a boolean when provided");
-  }
-  return {
-    id: item.id,
-    label: typeof item.label === "string" ? item.label : "",
-    workspace: typeof item.workspace === "string" ? item.workspace : "",
-    agentDir: typeof item.agentDir === "string" ? item.agentDir : "",
-    lifecycle: item.lifecycle,
-    ...(typeof item.hasLiveProcess === "boolean" ? { hasLiveProcess: item.hasLiveProcess } : {}),
-    ...(item.unavailable === true ? { unavailable: true } : {}),
-    ...(isSessionBackend(item.backend) ? { backend: item.backend } : {}),
-    ...(item.retryNativeRestore === true ? { retryNativeRestore: true } : {}),
-    ...(item.restoreWaiting === true ? { restoreWaiting: true } : {}),
-    busy: item.busy,
-    pendingInput: item.pendingInput,
-    inputSurface: item.inputSurface,
-    activity: Array.isArray(item.activity) ? [...item.activity] : [],
-    ...(item.nativeSession === null ? { nativeSession: null }
-      : item.nativeSession && isValidNativeSessionId(item.nativeSession.sessionId)
-        && Number.isSafeInteger(item.nativeSession.epoch) && item.nativeSession.epoch > 0
-        && isValidRenameName(item.nativeSession.name)
-        ? { nativeSession: { ...item.nativeSession } }
-        : {}),
-    ...(typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}),
-    backgroundTasks: sanitizeCount(item.backgroundTasks),
-    backgroundShells: sanitizeCount(item.backgroundShells),
-    activeTasks: sanitizeCount(item.activeTasks),
-    activeShells: sanitizeCount(item.activeShells),
-    ...copyStatusSupportFields(item.statusSupport),
-    ...copyCallbackDeliveryFields(item.callbackDelivery),
-  };
-}
-
-/**
- * The exact opaque owner-run id the coordinator reported for this host's row
- * projection, read with a safe optional presence/type check so an older DTO or
- * a test fake stays backward compatible. The value is returned exactly as
- * observed (never normalized, defaulted, or guessed); anything else is null.
- */
-function peerHostRosterRunId(host: PeerUiHost): string | null {
-  const roster = host.roster as SidebarPeerHost["roster"];
-  const value = roster.hostRunId;
-  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function assertPaneDimension(value: number, max: number, label: "cols" | "rows"): void {
@@ -3483,6 +2166,8 @@ export class SidebarController {
    * incoming-consent alert, and no remote rows exist at all.
    */
   private peerUiSnapshot: PeerUiSnapshot | undefined;
+  /** The left roster: its rows, highlight, window, gestures, notice, and recovery requests. */
+  private readonly roster: RosterInteraction;
   /** The Network pane, its forms and confirmations, and what each written frame authorizes (#482). */
   private readonly peer: PeerInteraction;
   private formField?: SessionHostTextField;
@@ -3714,42 +2399,11 @@ export class SidebarController {
    * entered from Settings and keeps its existing direct-to-roster behavior.
    */
   private settingsPaneReturn = false;
-  /** #922: the one paired-host recovery whose settlement may still open its row here. */
-  private pendingRemoteRecovery:
-    | { readonly requestId: number; readonly hostId: string; readonly hostRunId: string; readonly rowId: string }
-    | undefined;
-  /**
-   * The ONE outstanding row-recovery intent. `kind: "resume"` is the existing
-   * deliberate exited-row restart; `kind: "retry"` (#912) is the dedicated Retry
-   * of one exact flagged row. Both share this single slot on purpose:
-   * at most one recovery request can be outstanding across the whole roster, so a
-   * held key, a second Enter, or a second click can never stack a second request
-   * for the same row or race a retry against a resume.
-   */
-  private pendingRowResume:
-    | { readonly requestId: number; readonly id: string; readonly kind: "resume" | "retry" }
-    | undefined;
-  /**
-   * #912: Main's own in-slot replacement fence for the ONE outstanding Retry.
-   * `noteRowReplacement(oldId)` sets it for that request alone, because Main may
-   * legitimately let the old placeholder leave its old id for the duration of its
-   * manager create before the ready notification. It is carried on the pending
-   * record rather than in the roster-wide fence set so it survives every interim
-   * roster update of that one create, dies with the request it belongs to, and can
-   * never fence a Pi exited-row resume or any other row.
-   */
-  private pendingRetryFence:
-    | { readonly requestId: number; readonly id: string }
-    | undefined;
   /** Held native action packets remain consumed across cancel, dismiss, or focus changes. */
   private heldActionClaims: Array<(data: string) => boolean> = [];
   private editTarget?: EditFormTarget;
   private workspaceDraft: string;
   private editDraft = "";
-  private rowStore: SidebarItem[] = [];
-  private entries: SidebarEntry[] = [];
-  private selectedEntryKey: string | undefined = ENTRY_NEW_KEY;
-  private desiredSelectionId: string | undefined;
   private _visible: boolean;
   private _focus: SidebarFocus = "main";
   /**
@@ -3851,92 +2505,7 @@ export class SidebarController {
   /** Bounded local notice shown inside the remote-close dialog (never authority). */
   private remoteCloseNotice: string | undefined;
   private formError: string | undefined;
-  /**
-   * The roster notice band's text. Every assignment goes through the setter
-   * below, so the #912 Retry-failure tag is retired by ANY other notice — a
-   * host error, another row's failure, or a clear — with no change to the many
-   * call sites that set a notice, and no change to what any notice renders.
-   */
-  private noticeErrorValue: string | undefined;
-  /**
-   * #912: set ONLY when `failRowResume` states the failure of one Retry
-   * request, and tagged with that request's row id. The render-time exception
-   * that keeps an unwrappable notice from displacing a flagged card applies
-   * only while this tag still describes the notice on screen AND the
-   * highlighted card is that very row. Any other notice assignment clears it.
-   */
-  private retryFailureNotice: { readonly rowId: string } | undefined;
-  private get noticeError(): string | undefined {
-    return this.noticeErrorValue;
-  }
-  private set noticeError(message: string | undefined) {
-    this.noticeErrorValue = message;
-    this.retryFailureNotice = undefined;
-  }
   private nextRequestId = 1;
-  private listTop = 0;
-  /**
-   * Main's read-only canonical order view. It is called only while rebuilding
-   * entries and its result is used only as a projection input; this module keeps
-   * no copy of it and no order store of its own.
-   */
-  private readonly getSessionOrder?: () => readonly SidebarMainOwnerKey[];
-  /** True only while the keyboard move mode owns the roster's own keys. */
-  private sessionMoveMode = false;
-  /** The one unfinished move preview (keyboard or pointer), never a second roster. */
-  private sessionMove: SessionMoveState | undefined;
-  /** One in-flight session-card pointer press/drag. */
-  private sessionPointer: SessionPointerState | undefined;
-  /** True while a session drag owns the list's scroll window. */
-  private sessionPointerScroll = false;
-  /**
-   * One in-flight scrollbar-thumb drag (#613): only where inside the drawn thumb
-   * the press grabbed. The viewport itself stays the single `listTop`; this holds
-   * no second scroll position, no target, and no order, and it is retired by a
-   * render that draws no track, by a render whose content or usable range changed
-   * under it, by `forgetDisplayedRoster`, and by Main when its written-map fence
-   * or the outer geometry stops authorizing the gesture.
-   *
-   * `baseline` is the content-and-track identity captured at the press. A held
-   * drag may only drive THAT range: a later frame that added, removed, reordered,
-   * or resized an entry, or that painted a different track, retires the gesture
-   * instead of silently aiming the old grab at rows the operator never pressed.
-   * A repaint that changes only colours, the highlight, or the window position
-   * leaves the baseline identical, so ordinary repaints keep the drag alive.
-   */
-  private scrollbarDrag: {
-    readonly grabOffset: number;
-    readonly baseline: string;
-  } | undefined;
-  /**
-   * Item ids whose cards the user collapsed with Space. Cards default to
-   * expanded; each card's state persists independently of the highlight.
-   */
-  private readonly collapsedItemIds = new Set<string>();
-  /**
-   * Composite entry keys of collapsed REMOTE cards. Remote expansion is keyed
-   * by the composite (host, row) entry key, never by the owner row id, so two
-   * hosts that expose the same opaque row id expand independently.
-   */
-  private readonly collapsedRemoteEntryKeys = new Set<string>();
-  /**
-   * Narrow resume-replacement fence: old exited placeholder ids the backend is
-   * removing because their replacement child actually started. Consumed by the
-   * roster update that observes the disappearance; never used for ordinary
-   * vanished-row safety or explicit removals.
-   */
-  private readonly replacedRowIds = new Set<string>();
-  /**
-   * What the last roster render actually drew: the entry-order signature at
-   * that time and the height of every COMPLETELY rendered entry. A too-small
-   * render records no entries; hiding the pane or replacing it with a
-   * form/picker/confirmation forgets the record. Selection-targeted keys
-   * (Enter, edit, remove) act only on an entry present here at its current
-   * height, so nothing invisible or since-changed can be activated.
-   */
-  private displayedRoster: DisplayedRoster | undefined;
-  /** Current host-owned terminal diagnostics warning (#428); undefined hides the entry. */
-  private diagnosticsWarning: TerminalDiagnosticsWarningView | undefined;
 
   constructor(options: SidebarControllerOptions = {}) {
     this.configuredShortcuts = normalizeHostShortcutBindings(options.configuredShortcuts ?? DEFAULT_HOST_SHORTCUTS);
@@ -3973,9 +2542,7 @@ export class SidebarController {
     this.savedPicker = this.createSavedPicker();
     this.reviewSettingsHost = options.reviewSettings;
     this.now = options.now ?? (() => Date.now());
-    this.getSessionOrder = typeof options.getSessionOrder === "function"
-      ? options.getSessionOrder
-      : undefined;
+    this.roster = this.createRoster(typeof options.getSessionOrder === "function" ? options.getSessionOrder : undefined);
 
     const suggestedWorkspace = sanitizeCellText(options.initialWorkspace ?? "");
     if (countCodePoints(suggestedWorkspace) > PATH_FIELD_MAX_CODEPOINTS) {
@@ -3988,7 +2555,7 @@ export class SidebarController {
     // supplied roster both take sidebar focus, while an explicitly hidden
     // start keeps main focus for native typing.
     this._focus = this._visible ? "sidebar" : "main";
-    this.rebuildEntries();
+    this.roster.refresh();
   }
 
   /** Whether the sidebar pane is currently shown at all. */
@@ -4004,12 +2571,7 @@ export class SidebarController {
   /** Return from the roster to Main without changing its selection or visibility. */
   focusMainFromNativeClick(): boolean {
     if (!this._visible || this._focus !== "sidebar") return false;
-    // An explicit return to the current conversation is a NEWER choice than an
-    // outstanding Retry, so it retires that request (and only Retry: the Pi
-    // exited-row resume path is unchanged) before focus changes. A later
-    // settlement can then never redirect the input the operator just returned.
-    if (this.pendingRowResume?.kind === "retry" || this.pendingRemoteRecovery !== undefined) this.cancelRowResume();
-    this.endSessionMoveMode();
+    this.roster.leaveForMain({ drawnOnly: false });
     this._focus = "main";
     this.onInvalidate?.();
     return true;
@@ -4017,10 +2579,7 @@ export class SidebarController {
 
   /** Currently highlighted roster item id (undefined for non-item rows). */
   get selectedId(): string | undefined {
-    const entry = this.currentEntry();
-    return entry !== undefined && entry.kind === "item" && entry.item !== undefined
-      ? entry.item.id
-      : undefined;
+    return this.roster.highlightedItem?.id;
   }
 
   /** View-only: the host's actual active Main owner id (undefined when none or remote). */
@@ -4415,7 +2974,7 @@ export class SidebarController {
 
   /** Read-only view of the last updateItems roster (defensive copies). */
   get items(): readonly SidebarItem[] {
-    return [...this.rowStore];
+    return [...this.roster.items];
   }
 
   /**
@@ -4429,96 +2988,12 @@ export class SidebarController {
     if (!Array.isArray(items)) {
       throw new Error("SidebarController.updateItems expects an array of SidebarItem");
     }
-    this.rowStore = items.map((item) => copyItem(item));
-    const edit = this.editTarget;
-    if (edit?.kind === "owned-codex" && edit.admission !== undefined
-      && !this.rowStore.some((item) => item.id === edit.id && item.backend === "codex" && item.unavailable !== true)) {
-      delete edit.admission;
-      edit.outcome = "refused";
-    }
-    this.rebuildEntries();
-    // The pending intent is bound to the row's own restartable state, so the
-    // fence is kind-aware: a retry stays valid while that exact row is still the
-    // flagged unavailable/stopped Claude restore, and a resume while it is still
-    // a confirmed exit with no owned process.
-    const pendingResume = this.pendingRowResume;
-    if (pendingResume !== undefined && !this.rowStore.some((item) => item.id === pendingResume.id
-      && (pendingResume.kind === "retry"
-        ? offersNativeRowRetry(item)
-        : item.lifecycle === "exited" && item.hasLiveProcess !== true))
-      // #912: Main fenced THIS Retry (noteRowReplacement before its in-slot
-      // create), so the placeholder's momentary absence — or its return in a new
-      // state — never auto-cancels the outstanding request. Main still settles it
-      // with completeRowResume or failRowResume, and every ordinary user route
-      // (navigation, hide, another activation, removal, shutdown) still cancels.
-      && !(pendingResume.kind === "retry"
-        && this.pendingRetryFence?.requestId === pendingResume.requestId
-        && this.pendingRetryFence.id === pendingResume.id)) this.cancelRowResume();
-    // Keep expansion memory bounded to the current roster.
-    const liveIds = new Set(this.rowStore.map((item) => item.id));
-    for (const id of [...this.collapsedItemIds]) {
-      if (!liveIds.has(id)) this.collapsedItemIds.delete(id);
-    }
-    if (this.desiredSelectionId !== undefined) {
-      const resolved = this.findItemEntry(this.desiredSelectionId);
-      if (resolved !== undefined) {
-        this.selectedEntryKey = resolved.key;
-        this.desiredSelectionId = undefined;
-      }
-      // A still-pending desired selection stays pending until its row
-      // actually appears; no index-based guess is ever made.
-      this.pruneRowReplacementFences(liveIds);
-      return;
-    }
-    const entry = this.currentEntry();
-    if (this.selectedEntryKey !== undefined && entry === undefined
-      && this.selectedEntryKey.startsWith(ITEM_KEY_PREFIX)) {
-      const vanishedId = this.selectedEntryKey.slice(ITEM_KEY_PREFIX.length);
-      this.selectedEntryKey = undefined;
-      // #912: Main's own replacement gap must not cost the operator their
-      // highlight or their focus. The REQUEST-scoped Retry fence is what
-      // protects every gap of that one create — the roster-wide fence is
-      // consumed by the first disappearance, so a row that reappears and
-      // vanishes again would otherwise read as an ordinary vanish. Remember the
-      // exact row as this roster's pending desire, so the SAME card is
-      // highlighted again the moment Main restores it — after a failed attempt
-      // as well as a successful one — with no navigation. Any later selection
-      // (navigation, a click, a backend select) replaces this desire, so a
-      // superseded choice is never restored.
-      const retryGap = this.pendingRowResume?.kind === "retry"
-        && this.pendingRowResume.id === vanishedId
-        && this.pendingRetryFence?.requestId === this.pendingRowResume.requestId
-        && this.pendingRetryFence.id === vanishedId;
-      if (retryGap) {
-        this.desiredSelectionId = vanishedId;
-      }
-      if (!this.replacedRowIds.delete(vanishedId) && !retryGap) {
-        // The highlighted instance vanished on its own: show the picker and
-        // pull focus back to the list.
-        if (this._focus === "main") {
-          this._focus = "sidebar";
-          if (!this._visible) {
-            // A vanished selection must not eat input in an invisible picker:
-            // show the pane and emit the visibility action for the reflow.
-            this._visible = true;
-            this.emit({ type: "visibility", visible: true });
-          }
-        }
-      }
-    }
-    this.pruneRowReplacementFences(liveIds);
-  }
-
-  /** Drops replacement fences whose row is no longer in the roster. */
-  private pruneRowReplacementFences(liveIds: ReadonlySet<string>): void {
-    for (const id of [...this.replacedRowIds]) {
-      if (!liveIds.has(id)) this.replacedRowIds.delete(id);
-    }
+    this.roster.replaceItems(items);
   }
 
   /** Main's automatic in-slot replacement: move a vacated highlight, touching no request or focus. */
   followRowReplacement(id: string): void {
-    if (this.selectedEntryKey === undefined && this.desiredSelectionId === undefined) this.acceptCompletedRow(id);
+    this.roster.followReplacement(id);
   }
 
   /** Backend-driven selection (e.g. for a spawn the host initiated). */
@@ -4526,7 +3001,7 @@ export class SidebarController {
     if (typeof id !== "string" || id.length === 0) {
       throw new Error("SidebarController.select expects a nonempty string id");
     }
-    this.cancelRowResume();
+    this.roster.cancelRecovery();
     // A newer backend selection supersedes this request's UI ownership,
     // not the native launch. Preserve the draft and current focus. The native
     // Editor field is one-shot after submit, so reopen it for a real retry.
@@ -4537,17 +3012,8 @@ export class SidebarController {
         this.createFormField(this.workspaceDraft);
       }
     }
-    const entry = this.findItemEntry(id);
-    if (entry !== undefined) {
-      this.selectedEntryKey = entry.key;
-      this.desiredSelectionId = undefined;
-    } else {
-      // Not in the roster yet (typical for an initial spawn): remember the
-      // desired id, clear the selection, and let updateItems apply it once
-      // the row arrives.
-      this.desiredSelectionId = id;
-      this.selectedEntryKey = undefined;
-    }
+    // An unlisted row (typical for an initial spawn) is highlighted once it arrives.
+    this.roster.choose(id);
   }
 
   /**
@@ -4569,7 +3035,7 @@ export class SidebarController {
     this.formKind = undefined;
     this.formError = undefined;
     if (this._focus === "form") {
-      this.acceptCompletedRow(id);
+      this.roster.choose(id);
       this._focus = "main";
       this.emit({ type: "select", id });
     }
@@ -4609,7 +3075,7 @@ export class SidebarController {
 
   /** Open the shared editor with the opaque proof Main obtained on this E press. */
   openOwnedCodexEdit(id: string, admission: NativeCodexNameEdit): boolean {
-    const item = this.currentEntry()?.item;
+    const item = this.roster.highlightedItem;
     if (!this._visible || this._focus !== "sidebar" || item?.id !== id
       || item.backend !== "codex" || item.unavailable === true) return false;
     const target: EditFormTarget = {
@@ -4676,12 +3142,10 @@ export class SidebarController {
       || !isValidNativeSessionId(native.sessionId)
       || !Number.isSafeInteger(native.epoch) || native.epoch < 1) return false;
     if (typeof target.currentName !== "string") return false;
-    const entry = this.findRemoteEntry(target.hostId, target.rowId);
-    const remote = entry?.remote;
+    const remote = this.roster.remote(target.hostId, target.rowId);
     if (remote === undefined || remote.rosterState !== "current") return false;
     if (remote.hostRunId !== target.hostRunId) return false;
-    if (this.remoteRenameHost(target.hostId, target.hostRunId) === undefined) return false;
-    if (!this.remoteEditRowStillProjected(target)) return false;
+    if (!isRemotePiNameTargetCurrent(this.peerHosts, target)) return false;
     return this.openEditForm({
       kind: "remote",
       hostId: target.hostId,
@@ -4699,9 +3163,9 @@ export class SidebarController {
     readonly currentName: string;
   }): boolean {
     if (!this._visible || this._focus !== "sidebar" || typeof target.currentName !== "string") return false;
-    const remote = this.currentEntry()?.remote;
+    const remote = this.roster.highlightedRemote;
     if (remote?.hostId !== target.hostId || remote.row.id !== target.rowId
-      || !this.remoteNativeEditRowStillProjected(target)) return false;
+      || !isRemoteNativeNameTargetCurrent(this.peerHosts, target)) return false;
     const currentName = sanitizeBounded(target.currentName.trim() || sessionBackendDisplayLabel(target.backend), 256);
     if (target.backend === "claude") {
       return this.openEditForm({ kind: "claude-read-only", currentName, hostLabel: remote.hostLabel });
@@ -4721,7 +3185,7 @@ export class SidebarController {
 
   /** The single Edit-open seam shared by local and remote targets: no second editor. */
   private openEditForm(target: EditFormTarget): boolean {
-    this.forgetDisplayedRoster(); // narrow layouts overlay the roster
+    this.roster.forgetDrawn(); // narrow layouts overlay the roster
     this.disposeFormField();
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
@@ -4730,7 +3194,7 @@ export class SidebarController {
     this.editTarget = target;
     this.editDraft = "";
     this.formError = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this._focus = "form";
     if (target.kind === "claude-read-only") {
       // Main already exposes the same native keybinding loader it uses for
@@ -4761,7 +3225,7 @@ export class SidebarController {
       this.editTarget = undefined;
       this.formError = undefined;
       this._focus = "sidebar";
-      this.noticeError = undefined;
+      this.roster.clearNotice();
       return;
     }
     this.formError = renameFailureNotice(status);
@@ -4783,22 +3247,6 @@ export class SidebarController {
     this.createFormField(this.editDraft);
   }
 
-  private acceptCompletedRow(id: string): void {
-    if (typeof id !== "string" || id.length === 0) {
-      return;
-    }
-    const entry = this.findItemEntry(id);
-    if (entry !== undefined) {
-      this.selectedEntryKey = entry.key;
-      this.desiredSelectionId = undefined;
-    } else {
-      // Rows arrive through updateItems; keep the pending desire visible as
-      // a cleared picker instead of a stale highlight on an older row.
-      this.desiredSelectionId = id;
-      this.selectedEntryKey = undefined;
-    }
-  }
-
   /**
    * Complete only the still-current deliberate exited-row intent: the pending
    * request must still match, the old row must still be a confirmed exit with
@@ -4807,45 +3255,7 @@ export class SidebarController {
    * without selecting or changing focus.
    */
   completeRowResume(requestId: number, oldId: string, newId: string): boolean {
-    const pending = this.pendingRowResume;
-    if (!pending || pending.requestId !== requestId || pending.id !== oldId) return false;
-    this.pendingRowResume = undefined;
-    const fenced = this.pendingRetryFence;
-    if (fenced !== undefined && fenced.requestId === requestId) this.pendingRetryFence = undefined;
-    // One settlement serves both kinds, each validated against ITS OWN still
-    // current intent: a resume requires the old exited placeholder, a #912 retry
-    // requires the exact row still to be the flagged unavailable or stopped
-    // Claude restore it was emitted for. The success requirement — an actual live
-    // owned child — is identical, and so is the refusal: nothing is selected and
-    // no focus moves.
-    const oldStillRestartable = (item: SidebarItem): boolean => pending.kind === "retry"
-      ? offersNativeRowRetry(item)
-      : item.lifecycle === "exited" && item.hasLiveProcess !== true;
-    // #912: under Main's own fence for THIS request, the old placeholder may be
-    // momentarily absent (its id is in flight through the create) and the
-    // highlight was cleared by that fenced disappearance rather than by the user.
-    // That transient is Main's documented replacement window, not a stale intent;
-    // the fenced request can only be settled by this exact call.
-    const fencedTransient = pending.kind === "retry"
-      && fenced !== undefined && fenced.requestId === requestId && fenced.id === oldId
-      && !this.rowStore.some((item) => item.id === oldId)
-      // The exception is ONLY for the highlight this very roster gap took away:
-      // nothing is highlighted and the still-pending desire names this exact row.
-      // A click or navigation during the gap replaces that desire, so a stale
-      // request can never settle over the operator's newer choice.
-      && this.selectedId === undefined && this.desiredSelectionId === oldId;
-    // Settlement needs one of the two roster focus domains. A pointer-started
-    // Retry can legitimately be outstanding while Main owns input; an explicit
-    // return from the roster (Alt+Right or a native-pane click) retires Retry
-    // before focus changes, so a request the operator walked away from can
-    // never settle and redirect that input. Pi still requires sidebar focus.
-    const focusIsCurrent = this._visible
-      && (this._focus === "sidebar" || (pending.kind === "retry" && this._focus === "main"));
-    if (!focusIsCurrent
-      || (this.selectedId !== oldId && !fencedTransient)
-      || (!fencedTransient && !this.rowStore.some(item => item.id === oldId && oldStillRestartable(item)))
-      || !this.rowStore.some(item => item.id === newId && item.lifecycle === "alive" && item.hasLiveProcess === true)) return false;
-    this.noticeError = undefined;
+    if (!this.roster.completeRowResume(requestId, oldId, newId, this.rosterScene())) return false;
     this.select(newId);
     this._focus = "main";
     this.emit({ type: "select", id: newId });
@@ -4871,18 +3281,7 @@ export class SidebarController {
    * valid only while that exact flagged row is still listed.
    */
   noteRowReplacement(id: string): void {
-    const pending = this.pendingRowResume;
-    if (pending !== undefined && pending.kind === "retry" && pending.id === id) {
-      // #912: the request-scoped fence is the whole guarantee for a Retry: it
-      // covers EVERY gap of that one create, not just the first, and it can
-      // never outlive the request. The roster-wide fence stays exactly as it
-      // was for the Pi exited-row replacement path.
-      this.pendingRetryFence = { requestId: pending.requestId, id };
-      return;
-    }
-    if (typeof id === "string" && id.length > 0 && this.rowStore.some((item) => item.id === id)) {
-      this.replacedRowIds.add(id);
-    }
+    this.roster.noteRowReplacement(id);
   }
 
   /**
@@ -4892,12 +3291,7 @@ export class SidebarController {
    * fence never outlives the replacement Main said it was cancelling.
    */
   clearRowReplacement(id: string): void {
-    this.replacedRowIds.delete(id);
-    const pending = this.pendingRowResume;
-    if (pending !== undefined && pending.kind === "retry" && pending.id === id
-      && this.pendingRetryFence?.requestId === pending.requestId) {
-      this.pendingRetryFence = undefined;
-    }
+    this.roster.clearRowReplacement(id);
   }
 
   /**
@@ -4907,23 +3301,7 @@ export class SidebarController {
    * Nothing is removed and no focus or selection moves.
    */
   failRowResume(requestId: number, message: string): void {
-    const pending = this.pendingRowResume;
-    if (pending === undefined || pending.requestId !== requestId) return;
-    this.pendingRowResume = undefined;
-    // The fenced replacement window belongs to the retired request: releasing it
-    // here keeps a failed Retry from leaving a fence behind on a row Main may
-    // still be replacing.
-    if (this.pendingRetryFence?.requestId === requestId) this.pendingRetryFence = undefined;
-    // A pointer-started Retry never took focus, so its failure is stated
-    // whenever the roster is on screen; the Pi resume path keeps its existing
-    // requirement that this pane also owns focus.
-    if (this._visible && (pending.kind === "retry" || this._focus === "sidebar")) {
-      this.noticeError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
-      // #912: only THIS row's Retry failure may later displace its own notice.
-      if (pending.kind === "retry") {
-        this.retryFailureNotice = { rowId: pending.id };
-      }
-    }
+    this.roster.failRowResume(requestId, message, this.rosterScene());
   }
 
   /**
@@ -4932,35 +3310,7 @@ export class SidebarController {
    * choice, or leaving the roster, retired it, and the row is then just listed.
    */
   settleRemoteRecovery(requestId: number, reopenedRowId: string | undefined, notice?: string): void {
-    const pending = this.pendingRemoteRecovery;
-    if (pending === undefined || pending.requestId !== requestId) return;
-    this.pendingRemoteRecovery = undefined;
-    if (!this._visible) return;
-    this.noticeError = notice === undefined ? undefined : sanitizeBounded(notice, ERROR_TEXT_MAX_CODEPOINTS);
-    if (reopenedRowId === undefined || (this._focus !== "sidebar" && this._focus !== "main")) return;
-    this.selectedEntryKey = this.entries.find((entry) => entry.key === remoteRosterEntryKey(pending.hostId, reopenedRowId))?.key;
-    this.desiredSelectionId = undefined;
-    this._focus = "main";
-    this.emit({ type: "select-remote", hostId: pending.hostId, hostRunId: pending.hostRunId, rowId: reopenedRowId });
-  }
-
-  private cancelRowResume(): void {
-    // The owner keeps working on a request already sent; only this side's claim
-    // to open the row when it settles is retired.
-    this.pendingRemoteRecovery = undefined;
-    const pending = this.pendingRowResume;
-    this.pendingRowResume = undefined;
-    if (pending === undefined) return;
-    if (this.pendingRetryFence?.requestId === pending.requestId) this.pendingRetryFence = undefined;
-    // A retired request's gap highlight is not a standing desire: drop it only
-    // while it is still this gap's own pending desire for that very row.
-    if (pending.kind === "retry" && this.desiredSelectionId === pending.id
-      && !this.rowStore.some((item) => item.id === pending.id)) this.desiredSelectionId = undefined;
-    // Each family cancels through its own action, so Main aborts exactly the
-    // request this sidebar retired and never confuses the two intents.
-    this.emit(pending.kind === "retry"
-      ? { type: "retry-native-row-cancel", requestId: pending.requestId }
-      : { type: "resume-row-cancel", requestId: pending.requestId });
+    this.roster.settleRemoteRecovery(requestId, reopenedRowId, notice, this.rosterScene());
   }
 
   /**
@@ -4971,22 +3321,12 @@ export class SidebarController {
    * leaves no selection rather than retargeting Enter.
    */
   setTerminalDiagnosticsWarning(view: TerminalDiagnosticsWarningView | undefined): void {
-    this.diagnosticsWarning = view === undefined ? undefined : {
-      count: Math.max(0, Math.trunc(view.count) || 0),
-      throughCount: Math.max(0, Math.trunc(view.throughCount) || 0),
-      logStatus: view.logStatus,
-      ...(view.logFailure === undefined ? {} : { logFailure: view.logFailure }),
-      failureNotice: view.failureNotice === true,
-    };
-    this.rebuildEntries();
-    if (this.selectedEntryKey === ENTRY_DIAGNOSTICS_KEY && this.currentEntry() === undefined) {
-      this.selectedEntryKey = undefined;
-    }
+    this.roster.setDiagnostics(view);
   }
 
   /** Read-only view of the current terminal diagnostics warning (tests/Main). */
   get terminalDiagnosticsWarning(): TerminalDiagnosticsWarningView | undefined {
-    return this.diagnosticsWarning === undefined ? undefined : { ...this.diagnosticsWarning };
+    return this.roster.diagnostics;
   }
 
   // --- Network sidebar (pure DTO rendering; the coordinator owns all IO). ---
@@ -5028,7 +3368,7 @@ export class SidebarController {
     }
     const edit = this.editTarget;
     if (edit?.kind === "remote-codex" && !edit.retired
-      && (!this.remoteNativeEditRowStillProjected(edit)
+      && (!isRemoteNativeNameTargetCurrent(this.peerHosts, edit)
         || previous?.identityFingerprint !== next.identityFingerprint
         || previous?.hosts?.find((host) => host.id === edit.hostId)?.fingerprint
           !== next.hosts?.find((host) => host.id === edit.hostId)?.fingerprint)) {
@@ -5107,10 +3447,7 @@ export class SidebarController {
     this.savedPicker.destinationsChanged();
     this.peer.observeSettings(next.settings);
     this.peer.observeRequests(this.peerUiSnapshot);
-    this.rebuildEntries();
-    if (this.selectedEntryKey === ENTRY_SETTINGS_KEY && this.currentEntry() === undefined) {
-      this.selectedEntryKey = undefined;
-    }
+    this.roster.refresh();
     // A Settings submenu or Theme pane whose entry point disappeared cannot
     // stay open: the roster keeps focus where it is and nothing is emitted.
     if ((this.formKind === "settings" || this.formKind === "theme") && !this.settingsEntryAvailable()) {
@@ -5133,7 +3470,7 @@ export class SidebarController {
       this._visible = true;
       this.emit({ type: "visibility", visible: true });
     }
-    this.forgetDisplayedRoster();
+    this.roster.forgetDrawn();
     this.disposeFormField();
     // A direct open is its own origin: it returns to the roster, never to a
     // Settings menu that some earlier grouped visit left behind. The grouped
@@ -5147,7 +3484,7 @@ export class SidebarController {
     this.editTarget = undefined;
     this.formKind = "peer";
     this.formError = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this.peer.open();
     this.remoteCloseTarget = undefined;
     this.remoteCloseNotice = undefined;
@@ -5297,13 +3634,12 @@ export class SidebarController {
 
   /** Shows a bounded, sanitized error near the pane's footer. */
   showError(message: string): void {
-    this.noticeError = sanitizeBounded(message, ERROR_TEXT_MAX_CODEPOINTS);
+    this.roster.showNotice(message);
   }
 
   /** Replaces or clears one {@link showError} notice, only while it is still the one shown. */
   updateError(shown: string, next: string | undefined): void {
-    if (this.noticeError !== sanitizeBounded(shown, ERROR_TEXT_MAX_CODEPOINTS)) return;
-    this.noticeError = next === undefined ? undefined : sanitizeBounded(next, ERROR_TEXT_MAX_CODEPOINTS);
+    this.roster.updateNotice(shown, next);
   }
 
   /**
@@ -5313,7 +3649,7 @@ export class SidebarController {
    * presentation.
    */
   captureMousePresentation(): SidebarMousePresentation {
-    const displayedRoster = this.displayedRoster;
+    const displayedRoster = this.roster.drawn;
     const saved = this.savedPicker.pointerMap;
     const network = this.peer.pointerMap;
     const displayedFormHost = this.formHostDisplay;
@@ -5344,25 +3680,25 @@ export class SidebarController {
         displayedFormHostPicker,
         displayedLogging,
       ),
-      remoteClose: this.remoteCloseRowFrom(displayedRoster),
-      remoteEdit: this.remoteEditRowFrom(displayedRoster),
-      remoteNativeEdit: this.remoteNativeNameRowFrom(displayedRoster),
+      remoteClose: this.roster.remoteCloseRow(displayedRoster),
+      remoteEdit: this.roster.remoteEditRow(displayedRoster),
+      remoteNativeEdit: this.roster.remoteNativeEditRow(displayedRoster),
       activateRosterAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.activateRosterAtFrom(displayedRoster, column, row, cols, rows, false),
+        this.pressRoster(displayedRoster, { column, row, cols, rows }, false),
       scrollRosterAt: (column: number, row: number, cols: number, rows: number, direction: SidebarScrollDirection): boolean =>
-        this.scrollRosterViewFrom(displayedRoster, column, row, cols, rows, direction),
+        this.roster.scrollAt(displayedRoster, { column, row, cols, rows }, direction, this.rosterScene()),
       // The drawn scrollbar lane (#613). Every callback is bound to the roster
       // THIS render painted, so Main drives them with the presentation whose
       // frame it actually wrote, and a packet can never press a lane that was
-      // never on screen. The lane moves only the one `listTop` viewport the
+      // never on screen. The lane moves only the one viewport the
       // wheel already moves; nothing else in this module changes.
       beginScrollbarAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.beginScrollbarDragFrom(displayedRoster, column, row, cols, rows),
+        this.roster.grabThumb(displayedRoster, { column, row, cols, rows }, this.rosterScene()),
       jumpScrollbarAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.jumpScrollbarViewFrom(displayedRoster, column, row, cols, rows),
+        this.roster.jumpLane(displayedRoster, { column, row, cols, rows }, this.rosterScene()),
       moveScrollbarAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.moveScrollbarViewFrom(displayedRoster, column, row, cols, rows),
-      endScrollbarAt: (): boolean => this.endScrollbarDragFrom(),
+        this.roster.dragThumb(displayedRoster, { column, row, cols, rows }, this.rosterScene()),
+      endScrollbarAt: (): boolean => this.roster.releaseThumb(),
       activateSavedAt: (column: number, row: number, cols: number, rows: number): boolean =>
         this.savedPicker.activateRowAt(saved.rows, column, row, cols, rows),
       activatePeerAt: (column: number, row: number, cols: number, rows: number): boolean =>
@@ -5378,13 +3714,13 @@ export class SidebarController {
       // maps THIS render drew, so Main drives them with the presentation whose
       // frame it actually wrote and no packet can resolve against a newer order.
       beginSessionPointerAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.beginSessionPointerFrom(displayedRoster, column, row, cols, rows),
+        this.roster.beginPress(displayedRoster, { column, row, cols, rows }, this.rosterScene()),
       updateSessionPointerAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.updateSessionPointerFrom(displayedRoster, column, row, cols, rows),
+        this.roster.dragPress(displayedRoster, { column, row, cols, rows }, this.rosterScene()),
       finishSessionPointerAt: (column: number, row: number, cols: number, rows: number): boolean =>
-        this.finishSessionPointerFrom(displayedRoster, column, row, cols, rows),
+        this.finishRosterPress(displayedRoster, { column, row, cols, rows }),
       tickSessionPointerEdge: (): boolean =>
-        this.tickSessionPointerEdgeFrom(displayedRoster),
+        this.roster.tickPressEdge(displayedRoster, this.rosterScene()),
       // Only one form-slot pane is ever drawn by one render, so the captured
       // maps dispatch to exactly the surface the operator saw (or to neither).
       activateFormRowAt: (column: number, row: number, cols: number, rows: number): boolean =>
@@ -5972,50 +4308,12 @@ export class SidebarController {
   }
 
   /**
-   * The written remote-close highlight of one roster render record, or
-   * undefined when that render did not draw a complete remote card as its
-   * highlight. Only the drawn region's own entry is used, never a newer
-   * projection or the logical selection alone.
-   */
-  private remoteCloseRowFrom(shown: DisplayedRoster | undefined): SidebarRemoteCloseRow | undefined {
-    // The DRAWN highlight decides, never the logical selection: a capture from
-    // an older record must describe the row that record actually marked.
-    const key = shown?.selectedKey;
-    if (shown === undefined || key === undefined) return undefined;
-    if (shown.focus !== "sidebar" || shown.signature !== this.rosterSignature()) return undefined;
-    const region = shown.regions.get(key);
-    const entry = region?.entry;
-    if (region === undefined || entry === undefined) return undefined;
-    if (entry.kind !== "remote" || entry.remote === undefined) return undefined;
-    if (region.height !== this.entryHeight(entry)) return undefined;
-    const remote = entry.remote;
-    return Object.freeze({
-      hostId: remote.hostId,
-      hostRunId: remote.hostRunId,
-      rowId: remote.row.id,
-      row: region.row,
-      height: region.height,
-      cols: shown.cols,
-      rows: shown.rows,
-      focus: shown.focus,
-      lifecycle: remote.row.lifecycle,
-      hasLiveProcess: remote.row.hasLiveProcess,
-      idle: isCompleteIdle(remote.row),
-      title: remoteCardTitle(remote),
-      hostLabel: sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS),
-    });
-  }
-
-  /**
    * The remote-close target this sidebar's last complete roster render drew as
    * its highlight. Undefined when that card is not a fully drawn remote row, or
    * when the projection carried no owner run (a Close is never guessed).
    */
   private drawnRemoteCloseTarget(): FrozenRemoteCloseTarget | undefined {
-    const shown = this.displayedRoster;
-    if (shown === undefined || shown.selectedKey === undefined
-      || shown.selectedKey !== this.selectedEntryKey) return undefined;
-    const drawn = this.remoteCloseRowFrom(shown);
+    const drawn = this.roster.remoteCloseRow(this.roster.drawnWithHighlight());
     if (drawn === undefined || drawn.hostRunId === null || drawn.hostRunId.length === 0) return undefined;
     return Object.freeze({
       hostId: drawn.hostId,
@@ -6036,124 +4334,143 @@ export class SidebarController {
    * currently highlighted row is a pure no-op.
    */
   activateRosterAt(column: number, row: number, cols: number, rows: number): boolean {
-    return this.activateRosterAtFrom(this.displayedRoster, column, row, cols, rows, true);
+    return this.pressRoster(this.roster.drawn, { column, row, cols, rows }, true);
   }
 
-  private activateRosterAtFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-    requireCurrentSignature: boolean,
-  ): boolean {
-    // A right-hand host UI is only in play when it actually owns the wide
-    // layout's right pane slot; the written-roster proof below is what shows
-    // the clicked picker is the one on screen beside it.
-    const rightPaneOpen = this.rightHandPaneIsOpen();
-    if (!this._visible
-      || (this._focus !== "main" && this._focus !== "sidebar" && !rightPaneOpen)
-      || !validHitGeometry(column, row, cols, rows)) return false;
-    if (shown === undefined || (requireCurrentSignature
-      && (shown.signature !== this.rosterSignature() || shown.focus !== this._focus))
-      || shown.cols !== cols || shown.rows !== rows) return false;
-    const region = [...shown.regions.values()].find((candidate) => row >= candidate.row
-      && row < candidate.row + candidate.height);
-    if (region === undefined || region.height !== this.entryHeight(region.entry)) return false;
-    // The clicked target is the drawn entry's immutable key and activation
-    // identity — never a row index — so a later reorder, state change, or
-    // cancellation can only refuse it, never retarget it.
-    const clicked = region.entry;
-    // A captured remote presentation is a coordinate + structured target from
-    // one written roster. Even when the caller's capture token is not the
-    // uncaptured controller path, a reordered/replaced projection must refuse
-    // it instead of resolving that coordinate against a newer order. Local
-    // rows keep their existing capture semantics unchanged.
-    if (clicked.kind === "remote" && shown.signature !== this.rosterSignature()) return false;
-    let target = this.entries.find((entry) => entry.key === clicked.key);
-    if (target === undefined || !sameSidebarEntry(target, clicked)) return false;
-    if (rightPaneOpen) {
+  /**
+   * One press on a drawn roster row. The roster proves which row that is; this
+   * only decides what an open right-hand pane makes of it.
+   */
+  private pressRoster(shown: DrawnRoster | undefined, at: PaneHit, latest: boolean): boolean {
+    const scene = this.rosterScene();
+    const press = this.roster.pressAt(shown, at, scene, latest);
+    if (press === undefined) return false;
+    if (scene.besidePane) {
       // Same-row semantics belong to the drawn highlight, not a newer backend
       // selection. A stale captured presentation cannot cancel or swallow a click.
-      if (shown.selectedKey !== this.selectedEntryKey) return false;
+      if (press.highlight === "moved") return false;
       // Review settings (#723) decide by the Settings row this pane belongs to,
       // not by the drawn highlight, and confirm before discarding a dirty draft.
       if (this._focus === "form" && this.formKind === "review-settings") {
-        return this.leaveReviewSettingsForRosterClick(clicked);
+        return this.leaveReviewSettingsForRosterClick(press.target);
       }
       // Clicking the row that already holds the LEFT highlight while a
       // right-hand UI is open changes nothing at all: the pane, its draft,
       // focus, selection, notices, and any pending operation stay exactly as
-      // they were, and no cancellation or activation action is emitted. The
-      // left highlight decides, not the native Main owner, an edit target, or
-      // whichever row originally opened the pane.
-      if (target.key === shown.selectedKey) return true;
+      // they were, and no cancellation or activation action is emitted.
+      if (press.highlight === "here") return true;
       // A different row first closes that UI through its own existing
       // cancellation route, then performs the clicked row's ordinary action
       // once. Nothing is confirmed, approved, denied, submitted, or deleted by
       // the cancellation itself.
       if (!this.cancelRightHandPaneForRosterClick()) return false;
-      // Re-prove the clicked target after the cancellation: a vanished or
-      // changed entry is refused silently, exactly as a stale draw already is.
-      target = this.entries.find((entry) => entry.key === clicked.key);
-      if (target === undefined || !sameSidebarEntry(target, clicked)) return false;
     }
-    return this.activateClickedRosterEntry(clicked);
+    return this.roster.activate(press.target);
   }
 
-  /**
-   * Performs the clicked roster entry's ordinary action once, against the
-   * entry as it is NOW: a vanished or changed entry is refused silently, and
-   * the drawn entry (never a row index) is what activates.
-   */
-  private activateClickedRosterEntry(clicked: SidebarEntry): boolean {
-    const target = this.entries.find((entry) => entry.key === clicked.key);
-    if (target === undefined || !sameSidebarEntry(target, clicked)) return false;
-    const clickedItem = target.kind === "item" ? target.item : undefined;
-    // A click on a DIFFERENT card supersedes an outstanding Retry even when the
-    // clicked card activates nothing at all — an unavailable placeholder only
-    // draws a refusal — because that refusal leaves no other trace of the newer
-    // choice. The retired request can never settle over the operator's pointer.
-    // The Pi exited-row resume path is deliberately untouched.
-    if (this.pendingRowResume?.kind === "retry" && this.pendingRowResume.id !== clickedItem?.id) {
-      this.cancelRowResume();
+  /** The release of a held card press: a plain click acts through the ordinary press route. */
+  private finishRosterPress(shown: DrawnRoster | undefined, at: PaneHit): boolean {
+    const outcome = this.roster.finishPress(shown, at, this.rosterScene());
+    return outcome === "click" ? this.pressRoster(shown, at, true) : outcome === "reordered";
+  }
+
+  // --- The roster: what its interaction owner borrows, and where it may move focus. ---
+
+  private createRoster(sessionOrder: (() => unknown) | undefined): RosterInteraction {
+    return new RosterInteraction({
+      emit: (action) => this.emit(action),
+      invalidate: () => this.onInvalidate?.(),
+      transition: (next) => this.followRoster(next),
+      nextRequestId: () => this.nextRequestId++,
+      hosts: () => this.peerHosts,
+      settingsOffered: () => this.settingsEntryAvailable(),
+      rowsAccepted: (rows) => this.refuseVanishedCodexEdit(rows),
+      sessionOrder,
+      paint: (role) => this.paint(role),
+      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+    });
+  }
+
+  /** Visibility, focus, and the pane beside the roster, as one value for one question. */
+  private rosterScene(): RosterScene {
+    return { visible: this._visible, focus: this._focus, besidePane: this.rightHandPaneIsOpen() };
+  }
+
+  private drawRoster(cols: number, rows: number): { lines: string[] } {
+    return this.roster.render({
+      cols,
+      rows,
+      focus: this._focus,
+      mainOwner: this.activeMainOwner_,
+      toggleLabel: this.toggleLabel,
+      returnLabel: this.returnToMainLabel,
+      alert: (maxRows) => this.peerAlertLines(cols, maxRows),
+    });
+  }
+
+  /** Move focus or open a pane for the roster, which has already settled its own state. */
+  private followRoster(next: RosterTransition): void {
+    switch (next.to) {
+      case "main":
+        this._focus = "main";
+        return;
+      case "roster":
+        if (this._focus === "main") this._focus = "sidebar";
+        return;
+      case "vacated":
+        if (this._focus !== "main") return;
+        this._focus = "sidebar";
+        if (this._visible) return;
+        // A vanished selection must not eat input in an invisible picker:
+        // show the pane and emit the visibility action for the reflow.
+        this._visible = true;
+        this.emit({ type: "visibility", visible: true });
+        return;
+      case "hidden":
+        this.hide();
+        return;
+      case "quit":
+        this.activateQuit();
+        return;
+      case "saved":
+        this.roster.forgetDrawn(); // narrow layouts overlay the roster
+        this.savedPicker.open();
+        return;
+      case "new":
+        this.openNewForm();
+        return;
+      case "settings":
+        this.openSettingsMenu();
+        return;
+      case "stop-confirmation":
+        this.openStopRemoveConfirmation(next.id);
+        return;
+      case "claude-name":
+        this.openEditForm({ kind: "claude-read-only", currentName: next.currentName });
+        return;
     }
-    // #922: so does a click elsewhere while a paired host's recovery is outstanding.
-    const paired = this.pendingRemoteRecovery;
-    if (paired !== undefined && (target.remote?.hostId !== paired.hostId
-      || target.remote.hostRunId !== paired.hostRunId || target.remote.row.id !== paired.rowId)) {
-      this.pendingRemoteRecovery = undefined;
+  }
+
+  /** An open Codex name form whose row left the host keeps its text but can no longer submit. */
+  private refuseVanishedCodexEdit(rows: readonly SidebarItem[]): void {
+    const edit = this.editTarget;
+    if (edit?.kind === "owned-codex" && edit.admission !== undefined
+      && !rows.some((item) => item.id === edit.id && item.backend === "codex" && item.unavailable !== true)) {
+      delete edit.admission;
+      edit.outcome = "refused";
     }
-    this.selectedEntryKey = target.key;
-    this.desiredSelectionId = undefined;
-    this.noticeError = undefined;
-    // A mouse activation can originate while Main owns input. Exited-row
-    // recovery is a sidebar-owned intent: move focus there before invoking the
-    // existing resume guard so completeRowResume can validate the same request.
-    // #912 excludes every row that offers the dedicated Retry from that legacy
-    // elevation: a pointer-started Retry must not take input away from the
-    // active conversation before admission, and ownership transfers only on a
-    // still-current successful settlement.
-    if (target.kind === "item" && target.item?.lifecycle === "exited"
-      && !offersNativeRowRetry(target.item)
-      && target.item.unavailable !== true && this.pendingRowResume === undefined
-      && this._focus === "main") {
-      this._focus = "sidebar";
-    }
-    this.activateEntry(clicked);
-    return true;
   }
 
   // --- Session-card pointer interaction (press, drag, drop). ---
 
   /** True while a session-card press/drag is in flight. */
   get sessionPointerActive(): boolean {
-    return this.sessionPointer !== undefined;
+    return this.roster.pressed;
   }
 
   /** True while the keyboard move mode or any unfinished move preview is live. */
   get sessionMoveActive(): boolean {
-    return this.sessionMoveMode || this.sessionMove !== undefined;
+    return this.roster.moving;
   }
 
   /**
@@ -6163,533 +4480,14 @@ export class SidebarController {
    * ordinary selection-driven scrolling.
    */
   cancelSessionPointer(): void {
-    if (this.sessionPointer === undefined && !this.sessionPointerScroll) return;
-    this.sessionPointer = undefined;
-    this.sessionPointerScroll = false;
-    this.clearPointerPreview();
-    this.onInvalidate?.();
-  }
-
-  /**
-   * One pointer-edge step bound to the captured map Main presented as written.
-   * It never falls back to the latest render, so an unwritten frame cannot
-   * advance the window.
-   */
-  private tickSessionPointerEdgeFrom(shown: DisplayedRoster | undefined): boolean {
-    const pointer = this.sessionPointer;
-    if (pointer === undefined || !pointer.dragging) return false;
-    if (shown === undefined || !this._visible) return false;
-    if (shown.signature !== this.rosterSignature() || shown.focus !== this._focus) return false;
-    return this.scrollRosterForPointerEdge(shown, pointer.row);
-  }
-
-  /**
-   * Holds one press that landed on a completely drawn session card. Nothing is
-   * activated or emitted: Main keeps the gesture pending for a click or a drag,
-   * and returns false for every other target so its unchanged activation path
-   * keeps acting on host action rows exactly as before.
-   *
-   * The gate is exactly the gate of the drawn-roster click it will end as: a
-   * roster that is still drawn beside a right-hand form, picker, Network review,
-   * or right-pane confirmation holds the press, because that visible left
-   * column keeps its ordinary click-on-release semantics (the UI's own
-   * cancellation route first, then the clicked row's own action once, and a pure
-   * no-op on the already-highlighted row). Falling back to a press-time
-   * activation for those cards would replace that approved release semantics.
-   * A confirmation that REPLACES the roster, an overlay that draws no roster at
-   * this geometry, a hidden roster, a tiny or clipped map with no complete card,
-   * and any map that no longer matches this pane's geometry or projection all
-   * still refuse.
-   */
-  private beginSessionPointerFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    // One interaction at a time, and never while the roster is hidden, covered
-    // by an overlay that does not draw it, or owned by a pane that replaces it.
-    if (this.sessionPointer !== undefined) return false;
-    // The same right-hand-UI test the ordinary roster click uses: only a UI that
-    // actually owns the wide layout's right pane slot counts, and the written
-    // roster proof below is what shows the roster is really on screen beside it.
-    const rightPaneOpen = this.rightHandPaneIsOpen();
-    if (!this._visible
-      || (this._focus !== "main" && this._focus !== "sidebar" && !rightPaneOpen)) return false;
-    if (!this.sessionPointerMapCurrent(shown, column, row, cols, rows)) return false;
-    const region = this.sessionRegionAt(shown, row);
-    if (region === undefined) return false;
-    const owner = ownerKeyForSessionEntry(region.entry);
-    if (owner === undefined) return false;
-    if (this.liveSessionEntryForKey(region.entry.key, sessionOrderKey(owner)) === undefined) return false;
-    // A pointer press abandons an unfinished keyboard move instead of stacking
-    // two interactions on one card; nothing is emitted for the abandoned one.
-    this.endSessionMoveMode();
-    this.sessionPointer = {
-      sourceKey: region.entry.key,
-      sourceOrderKey: sessionOrderKey(owner),
-      membershipBaseline: this.sessionMembershipSignature(),
-      dragging: false,
-      row,
-    };
-    return true;
-  }
-
-  /**
-   * Applies one motion packet: any motion makes this a DRAG (a later release can
-   * then never activate a card), previews the drop position over the drawn card
-   * under the pointer, and scrolls an overflowing list at its edges. Nothing is
-   * committed here.
-   */
-  private updateSessionPointerFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    const pointer = this.sessionPointer;
-    if (pointer === undefined) return false;
-    // Any update packet is motion, even one that cannot be resolved against the
-    // currently drawn map. It must therefore retire click semantics permanently
-    // for this gesture: a later release can never activate a card.
-    pointer.dragging = true;
-    if (!this.sessionPointerMapCurrent(shown, column, row, cols, rows)) {
-      // Motion against a map that no longer describes the drawn roster keeps the
-      // drag alive but retargets nothing: it can neither commit nor activate.
-      return true;
-    }
-    pointer.row = row;
-    if (this.scrollRosterForPointerEdge(shown, row)) {
-      // The window moved; the drop position is re-previewed against the frame
-      // Main writes next, never against the map that just went stale.
-      return true;
-    }
-    if (shown.listTop !== this.listTop) {
-      // A previous edge step already advanced the pending window. Until Main
-      // writes and presents that frame, this map cannot retarget a drop.
-      return true;
-    }
-    const region = this.sessionRegionAt(shown, row);
-    const owner = region === undefined ? undefined : ownerKeyForSessionEntry(region.entry);
-    if (region === undefined || owner === undefined
-      || this.liveSessionEntryForKey(region.entry.key, sessionOrderKey(owner)) === undefined) {
-      // Blank space inside the list window previews the END of the session list
-      // when the session cards this map drew already include the list's last
-      // session card: the append lands after that card and therefore before the
-      // unchanged host action rows. Every row an entry itself occupies — a host
-      // action or diagnostic row — stays a no-drop position, and so does a blank
-      // remainder under a clipped non-final card of an overflowing window.
-      const end = region === undefined ? this.sessionPointerEndTarget(shown, row) : undefined;
-      // An established end drop has already moved the source card to the session
-      // list's tail, so on the next captured frame the tail this map draws IS
-      // the source. Keep that move's frozen target/placement while the pointer
-      // stays inside the same valid blank end position, instead of cancelling
-      // the append the operator is still pointing at.
-      const established = this.sessionMove;
-      if (end !== undefined && established !== undefined
-        && established.via === "pointer" && established.endDrop
-        && established.sourceKey === pointer.sourceKey
-        && established.targetKey !== undefined && established.placement === "after"
-        && (end.key === established.targetKey || end.key === pointer.sourceKey)) {
-        return true;
-      }
-      const endOwner = end === undefined ? undefined : ownerKeyForSessionEntry(end);
-      if (end !== undefined && endOwner !== undefined && end.key !== pointer.sourceKey) {
-        this.sessionMove = {
-          via: "pointer",
-          sourceKey: pointer.sourceKey,
-          sourceOrderKey: pointer.sourceOrderKey,
-          membershipBaseline: pointer.membershipBaseline,
-          targetKey: end.key,
-          targetOrderKey: sessionOrderKey(endOwner),
-          placement: "after",
-          endDrop: true,
-        };
-        this.onInvalidate?.();
-        return true;
-      }
-      // Nothing droppable under the pointer right now: the preview is dropped,
-      // the drag stays alive, and a later packet over a real card re-previews it.
-      this.clearPointerPreview();
-      this.onInvalidate?.();
-      return true;
-    }
-    if (region.entry.key === pointer.sourceKey) {
-      // Once a preview has moved the source card under the pointer, the captured
-      // map draws that source at its previewed drop slot. Keep the established
-      // target/placement stable across that redraw instead of cancelling merely
-      // because the source is now what the unchanged pointer coordinate hits.
-      const current = this.sessionMove;
-      if (current !== undefined && current.via === "pointer"
-        && current.targetKey !== undefined
-        && this.displayedRosterMatchesEntries(shown, this.previewRosterEntries())) {
-        return true;
-      }
-      // Over the source in the committed order: there is no drop intent to keep.
-      this.clearPointerPreview();
-      this.onInvalidate?.();
-      return true;
-    }
-    const previousProjection = this.previewRosterEntries();
-    const sourceIndex = previousProjection.findIndex((entry) => entry.key === pointer.sourceKey);
-    // Removing an offscreen source from above a scrolled window shifts a
-    // different card to the old numeric top, which would move the destination
-    // out from under the pointer. Anchor the first visible written entry so the
-    // preview preserves the operator's viewport and drop coordinate.
-    const viewportAnchor = this.sessionPointerScroll
-      && sourceIndex >= 0 && sourceIndex < shown.listTop
-      ? [...shown.regions.values()][0]?.entry.key
-      : undefined;
-    this.sessionMove = {
-      via: "pointer",
-      sourceKey: pointer.sourceKey,
-      sourceOrderKey: pointer.sourceOrderKey,
-      membershipBaseline: pointer.membershipBaseline,
-      targetKey: region.entry.key,
-      targetOrderKey: sessionOrderKey(owner),
-      // The pointer's position INSIDE the destination card chooses the side.
-      placement: row < region.row + region.height / 2 ? "before" : "after",
-      endDrop: false,
-    };
-    if (viewportAnchor !== undefined) {
-      const top = this.previewRosterEntries().findIndex((entry) => entry.key === viewportAnchor);
-      if (top >= 0) this.listTop = top;
-    }
-    this.onInvalidate?.();
-    return true;
-  }
-
-  /**
-   * Ends the interaction exactly once. A press-and-release with no motion in
-   * between runs the ordinary captured activation only for the very card the
-   * press hit, still drawn whole on this map; a drag commits exactly one
-   * `reorder-session` action when the release lands on the previewed
-   * destination, and otherwise cancels with no action, no activation, and no
-   * replay.
-   */
-  private finishSessionPointerFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    const pointer = this.sessionPointer;
-    if (pointer === undefined) return false;
-    const move = this.sessionMove?.via === "pointer" ? this.sessionMove : undefined;
-    const hadScrolled = this.sessionPointerScroll;
-    this.sessionPointer = undefined;
-    this.sessionPointerScroll = false;
-    if (!pointer.dragging) {
-      this.clearPointerPreview();
-      if (!this.sessionPointerMapCurrent(shown, column, row, cols, rows)) return false;
-      const region = this.sessionRegionAt(shown, row);
-      if (region === undefined || region.entry.key !== pointer.sourceKey) return false;
-      if (this.liveSessionEntryForKey(region.entry.key, pointer.sourceOrderKey) === undefined) return false;
-      return this.activateRosterAtFrom(shown, column, row, cols, rows, true);
-    }
-    if (move === undefined || move.targetKey === undefined) {
-      // A drag that scrolled the list but ended without a preview still needs
-      // the ordinary selection-driven window redrawn.
-      if (hadScrolled) this.onInvalidate?.();
-      return false;
-    }
-    if (!this.sessionPointerMapCurrent(shown, column, row, cols, rows)) {
-      this.clearPointerPreview();
-      this.onInvalidate?.();
-      return false;
-    }
-    const region = this.sessionRegionAt(shown, row);
-    const overTarget = region !== undefined && region.entry.key === move.targetKey;
-    const overPreviewedSource = region !== undefined
-      && region.entry.key === move.sourceKey
-      && this.displayedRosterMatchesEntries(shown, this.previewRosterEntries());
-    // A previewed end-of-list drop stays a drop while the release is still in
-    // the same captured end position: the blank rows directly below the last
-    // drawn session card of the preview, where the moved card now sits. The
-    // committed action is the ordinary `after`-the-last-session-card reorder.
-    const overEndPosition = move.endDrop
-      && this.sessionPointerEndTarget(shown, row) !== undefined;
-    if (!overTarget && !overPreviewedSource && !overEndPosition) {
-      // Released outside the session cards and outside the session list's end
-      // position (a host action row, a blank remainder under a clipped
-      // non-final card, a clipped/tiny map), or over the source before a preview
-      // redraw: cancel, with no reorder and no activation.
-      this.clearPointerPreview();
-      this.onInvalidate?.();
-      return false;
-    }
-    const committed = this.commitSessionMove(move);
-    if (!committed) {
-      this.clearPointerPreview();
-      this.onInvalidate?.();
-    }
-    return committed;
-  }
-
-  /**
-   * The SESSION card whose end-of-list drop position this captured map drew
-   * under this blank row, or undefined when the row is not one.
-   *
-   * The position is bounded to the real session-list end: the row must be blank
-   * (no drawn entry covers it, so a host action or diagnostic row is never one),
-   * inside the list window this render drew, and the LAST session card that
-   * render drew must be the last session card of the projection the map drew. A
-   * blank remainder under a clipped non-final card of an overflowing window, a
-   * too-small map with no drawn entry, a card drawn at a height that no longer
-   * matches its entry, and any map that did not draw the current projection are
-   * all refused, so an unfinished or scrolled window is never read as an end.
-   */
-  private sessionPointerEndTarget(
-    shown: DisplayedRoster,
-    row: number,
-  ): SidebarEntry | undefined {
-    if (shown.listRows < 1 || shown.regions.size === 0) return undefined;
-    const windowEnd = shown.listStart + shown.listRows - 1;
-    if (row < shown.listStart || row > windowEnd) return undefined;
-    let lastSession: DisplayedRosterRegion | undefined;
-    for (const region of shown.regions.values()) {
-      // A row an entry occupies is that entry's own target, never blank space:
-      // a host action or diagnostic row cancels instead of ending the list.
-      if (row >= region.row && row < region.row + region.height) return undefined;
-      // A card drawn at a height that no longer matches its entry is a stale or
-      // clipped map: it authorizes no drop position at all.
-      if (region.height !== this.entryHeight(region.entry)) return undefined;
-      if (isSessionRosterEntry(region.entry)
-        && (lastSession === undefined || region.row > lastSession.row)) {
-        lastSession = region;
-      }
-    }
-    if (lastSession === undefined || row < lastSession.row + lastSession.height) return undefined;
-    // The map must have drawn exactly the projection this controller draws now,
-    // from its own window, so a preview cannot be committed against a frame of
-    // a different one.
-    if (!this.displayedRosterMatchesEntries(shown, this.previewRosterEntries())) return undefined;
-    // The real session-list end, not a blank remainder under a clipped
-    // non-final card of an overflowing window.
-    const tailKey = sessionListTailKey(this.previewRosterEntries());
-    if (tailKey === undefined || tailKey !== lastSession.entry.key) return undefined;
-    return lastSession.entry;
-  }
-
-  /** True only when the captured map still describes the roster being drawn. */
-  private sessionPointerMapCurrent(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): shown is DisplayedRoster {
-    if (shown === undefined || !this._visible) return false;
-    if (!validHitGeometry(column, row, cols, rows)) return false;
-    // The packet's pane geometry is this map's geometry or nothing applies.
-    if (shown.cols !== cols || shown.rows !== rows) return false;
-    // And the map still describes the roster the controller draws: a reordered,
-    // replaced, hidden, or re-focused roster refuses rather than resolving a
-    // coordinate against a newer order. Tiny/clipped maps hold no regions at all.
-    if (shown.signature !== this.rosterSignature() || shown.focus !== this._focus) return false;
-    return true;
-  }
-
-  /** The completely drawn SESSION card covering this drawn row, or undefined. */
-  private sessionRegionAt(shown: DisplayedRoster, row: number): DisplayedRosterRegion | undefined {
-    const region = [...shown.regions.values()].find((candidate) => row >= candidate.row
-      && row < candidate.row + candidate.height);
-    if (region === undefined) return undefined;
-    // A clipped card, a card whose expansion changed since the draw, a blank
-    // row, and every host action/diagnostic row are never reorder targets.
-    if (region.height !== this.entryHeight(region.entry)) return undefined;
-    if (!isSessionRosterEntry(region.entry)) return undefined;
-    return region;
-  }
-
-  /**
-   * True only when this captured map drew exactly the given projection from its
-   * own list window. It is how a pointer gesture recognizes that a frame already
-   * shows its transient preview (the moved card now occupies the drop slot), so
-   * a release or motion can keep that drop intent stable. It never reads or
-   * changes the committed roster order.
-   */
-  private displayedRosterMatchesEntries(
-    shown: DisplayedRoster,
-    entries: readonly SidebarEntry[],
-  ): boolean {
-    const regions = [...shown.regions.values()];
-    if (regions.length === 0 || shown.listRows < 1) return false;
-    for (let index = 0; index < regions.length; index += 1) {
-      const expected = entries[shown.listTop + index];
-      if (expected === undefined || expected.key !== regions[index].entry.key) return false;
-    }
-    return true;
-  }
-
-  /**
-   * The selected entry's exact index in the projection the RETAINED render drew
-   * (its own render receipt), or `undefined` when that render highlighted a
-   * different entry. A partial window cannot identify which full permutation
-   * produced it — after a previewed `B,A,C,D,…` a window starting at `C` matches
-   * both the committed and the previewed order — so the index is recorded at
-   * render time instead of guessed from the drawn regions. This is how a step of
-   * an in-progress move is recognized even when a wheel scroll had already moved
-   * the window past the card being moved, while a further wheel notch (same
-   * projected index) is never mistaken for one.
-   */
-  private drawnIndexOfKey(
-    shown: DisplayedRoster,
-    key: string | undefined,
-  ): number | undefined {
-    return key !== undefined && shown.selectedKey === key ? shown.selectedIndex : undefined;
-  }
-
-  /**
-   * The whole-card window bounds this projection can be drawn inside: the total
-   * entry height, and the largest `listTop` whose COMPLETE tail still fits the
-   * available rows (the topmost window the renderer's own tail rule lands on).
-   * The wheel notch (#439) and a session-drag edge step (#477) clamp with these
-   * same values, because the renderer draws only whole entries and stops at the
-   * first one that does not fit: a window outside this bound would be drawn
-   * empty, and (with no drawn region) would disable every later mover until
-   * something else rescued the pane.
-   */
-  private rosterUsableTopBound(
-    entries: readonly SidebarEntry[],
-    listRows: number,
-  ): { totalHeight: number; lastTop: number } {
-    let totalHeight = 0;
-    for (const entry of entries) totalHeight += this.entryHeight(entry);
-    let lastTop = 0;
-    let tail = 0;
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const height = this.entryHeight(entries[index]);
-      if (tail + height > listRows) break;
-      tail += height;
-      lastTop = index;
-    }
-    return { totalHeight, lastTop };
-  }
-
-  /**
-   * One entry of edge scrolling for a session drag, so a position that is
-   * currently offscreen becomes reachable. Only a map that still describes the
-   * window the controller draws may move it, so a held, refused, or superseded
-   * frame can never scroll against geometry that was never written. This is
-   * motion-driven; a stationary hold is Main's scheduling decision through the
-   * captured presentation's `tickSessionPointerEdge`, because this module owns
-   * no timer.
-   *
-   * The step moves the SAME single viewport the wheel moves and is bounded by
-   * the SAME whole-card rule (#439): it may only land on an entry index inside
-   * the usable window bound, and the entry it lands on must fit the available
-   * rows completely, in BOTH directions. Without that bound a step onto a card
-   * taller than the list window (a 6-row remote card under a 5-row window) draws
-   * no entry at all, which leaves the pane blank, strands the drag over no card
-   * and no end position, and survives the release. A refused step keeps the
-   * usable window that is actually on screen; `listTop` stays the one viewport
-   * position.
-   */
-  private scrollRosterForPointerEdge(shown: DisplayedRoster, row: number): boolean {
-    const current = this.displayedRoster;
-    if (current === undefined
-      || shown.cols !== current.cols
-      || shown.rows !== current.rows
-      || shown.listTop !== this.listTop
-      || shown.listTop !== current.listTop
-      || shown.listRows !== current.listRows
-      || shown.listStart !== current.listStart) {
-      return false;
-    }
-    if (shown.listRows < 1) return false;
-    const entries = this.previewRosterEntries();
-    const bound = this.rosterUsableTopBound(entries, shown.listRows);
-    // A list whose every entry already fits the available rows has nothing
-    // off-screen to reveal, exactly as in the wheel path.
-    if (bound.totalHeight <= shown.listRows) return false;
-    // The very last row of the list window (usually the blank remainder under a
-    // clipped card) scrolls the window down; the very first row scrolls it up.
-    // Every interior row stays a drop target, so edge scrolling cannot steal a
-    // deliberate drop on a drawn card.
-    const down = row >= shown.listStart + shown.listRows - 1;
-    if (!down && row > shown.listStart) return false;
-    const next = down
-      ? Math.min(shown.listTop + 1, bound.lastTop)
-      : shown.listTop - 1;
-    const nextEntry = entries[next];
-    if (next < 0 || next === shown.listTop
-      || nextEntry === undefined
-      || this.entryHeight(nextEntry) > shown.listRows) {
-      return false;
-    }
-    this.sessionPointerScroll = true;
-    this.listTop = next;
-    this.onInvalidate?.();
-    return true;
-  }
-
-  /** Drops an unfinished pointer preview only; the interaction itself is untouched. */
-  private clearPointerPreview(): void {
-    if (this.sessionMove?.via === "pointer") this.sessionMove = undefined;
-  }
-
-  /**
-   * One wheel notch over the roster pane a written frame actually drew (#439).
-   * The current implementation steps the viewport by one entry index; that unit
-   * is internal, not a documented rows-per-notch value.
-   * The same drawn-pane fence as roster activation decides the target: the
-   * roster must still be visible, still carry the current projection, and
-   * still be the pane drawn at exactly this geometry, so a hidden, replaced,
-   * too-small, or since-changed roster is refused rather than scrolled blind.
-   * `listTop` remains the only viewport position (an entry index), and the
-   * clamp mirrors what the render's own tail rule lands on, so a wheel at the
-   * first/last page or over a list that fits one page changes nothing at all.
-   * A destination whose first entry cannot fit the available list rows is
-   * refused too: the renderer draws only whole entries, so committing it would
-   * leave a usable window blank and (with no drawn region) disable every later
-   * wheel report until some other change rescued the pane.
-   * The highlighted entry, focus, visibility, and every activation target stay
-   * exactly as they were.
-   */
-  private scrollRosterViewFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-    direction: SidebarScrollDirection,
-  ): boolean {
-    if (direction !== -1 && direction !== 1) return false;
-    if (!this._visible || !validHitGeometry(column, row, cols, rows)) return false;
-    if (shown === undefined || shown.signature !== this.rosterSignature()) return false;
-    if (shown.cols !== cols || shown.rows !== rows) return false;
-    // The too-small fallback drew no entry, and a list whose every entry
-    // already fits the available rows has nothing off-screen to reveal.
-    if (shown.regions.size === 0) return false;
-    // The notch clamps against the SAME projection this render draws: the
-    // committed order, or the committed order with at most one unfinished move
-    // applied (#477). A move preview is a permutation of the same cards, so a
-    // clamp taken from the committed order alone could aim the window at a card
-    // the drawn preview would not fit, and the renderer (whole cards only) would
-    // then draw an empty window and refuse every later notch.
-    const entries = this.previewRosterEntries();
-    const bound = this.rosterUsableTopBound(entries, shown.listRows);
-    if (bound.totalHeight <= shown.listRows) return false;
-    const next = Math.min(Math.max(this.listTop + direction, 0), bound.lastTop);
-    if (next === this.listTop) return false;
-    // The renderer stops at the first entry that does not fit, so a destination
-    // entry taller than the available list rows would draw nothing at all. Stay
-    // on the current usable window instead of blanking it.
-    const nextEntry = entries[next];
-    if (nextEntry === undefined || this.entryHeight(nextEntry) > shown.listRows) return false;
-    this.listTop = next;
-    return true;
+    this.roster.cancelPress();
   }
 
   // --- #613: the drawn scrollbar lane, driven through the SAME viewport. ---
 
   /** True while the operator holds one scrollbar thumb this controller began. */
   get scrollbarDragActive(): boolean {
-    return this.scrollbarDrag !== undefined;
+    return this.roster.thumbHeld;
   }
 
   /**
@@ -6700,210 +4498,7 @@ export class SidebarController {
    * pressed button; that fence is Main's, not this module's.
    */
   cancelScrollbarDrag(): void {
-    if (this.scrollbarDrag === undefined) return;
-    this.scrollbarDrag = undefined;
-  }
-
-  /**
-   * The track this captured render painted, only while that render is still the
-   * roster being drawn at exactly this pane geometry: the roster visible, the
-   * current projection, a map that actually drew entries, and a track that
-   * exists. A hidden, overlaid, replaced, too-small, reflowed, or since-changed
-   * roster authorizes nothing, exactly like every other draw-derived hit map
-   * here, and a coordinate outside the painted track column/rows is refused
-   * rather than resolved against an invented lane.
-   */
-  private scrollbarTrackFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): SidebarScrollbarGeometry | undefined {
-    if (shown === undefined || !this._visible) return undefined;
-    if (!validHitGeometry(column, row, cols, rows)) return undefined;
-    if (shown.cols !== cols || shown.rows !== rows) return undefined;
-    if (shown.signature !== this.rosterSignature() || shown.focus !== this._focus) return undefined;
-    if (shown.regions.size === 0 || shown.listRows < 1) return undefined;
-    const bar = shown.scrollbar;
-    if (bar === undefined) return undefined;
-    if (column !== bar.column) return undefined;
-    if (row < bar.trackTop || row >= bar.trackTop + bar.trackHeight) return undefined;
-    return bar;
-  }
-
-  /**
-   * A press on the thumb of the scrollbar this written render drew: the drag
-   * begins and nothing else happens. No entry is activated, no highlight,
-   * focus, visibility, or Main content owner moves, and an open right-hand
-   * form, picker, or popup is neither cancelled nor touched — the press is
-   * consumed here. The grab offset is where inside the thumb the press landed,
-   * so a held drag never jumps the viewport under the operator's pointer.
-   */
-  private beginScrollbarDragFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    const bar = this.scrollbarTrackFrom(shown, column, row, cols, rows);
-    if (bar === undefined) return false;
-    if (row < bar.thumbTop || row >= bar.thumbTop + bar.thumbHeight) return false;
-    this.scrollbarDrag = {
-      grabOffset: row - bar.thumbTop,
-      baseline: this.scrollbarDragBaseline(this.previewRosterEntries(), bar),
-    };
-    return true;
-  }
-
-  /**
-   * A press on the bare track (NOT the thumb): the same viewport jumps so the
-   * thumb centres under the pointer, using the half-thumb grab Pi's own track
-   * press uses. The destination is the nearest entry index inside the roster's
-   * own usable whole-card range whose complete card fits the drawn rows, so a
-   * jump can never land on the blank window the renderer refuses to draw. This
-   * press is not held: its later motion and release change nothing, and no
-   * activation, highlight, focus, or owner state is involved.
-   *
-   * The return value reports whether the PAINTED TRACK consumed this press, not
-   * whether the window happened to move. A mapped destination can be the window
-   * already on screen — the inverse rounds to an entry index, and entries taller
-   * than the drawn rows are skipped, so a press a row or two from the thumb can
-   * land where the window already sits. Consuming it is what keeps the press,
-   * and therefore its motion and release, out of the session-card activation
-   * path underneath the lane; returning false there would hand a scrollbar click
-   * to the card the lane is painted over.
-   */
-  private jumpScrollbarViewFrom(
-    shown: DisplayedRoster | undefined,
-    column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    const bar = this.scrollbarTrackFrom(shown, column, row, cols, rows);
-    if (bar === undefined) return false;
-    if (row >= bar.thumbTop && row < bar.thumbTop + bar.thumbHeight) return false;
-    this.setListTopFromScrollbarOffset(
-      bar,
-      sidebarScrollbarOffsetAt(bar, row, Math.floor(bar.thumbHeight / 2)),
-    );
-    return true;
-  }
-
-  /**
-   * One motion packet of a held scrollbar drag. The pointer may be ANYWHERE —
-   * outside the roster pane, over the native pane, or past either track end —
-   * and still drives the SAME viewport: Main fences the packet against the frame
-   * it actually wrote, and the inverse clamps to the ends of the drawn range
-   * instead of extrapolating. True while the drag is live even when this packet
-   * could not move the window (a boundary, or a destination card taller than the
-   * drawn rows); false only when no drag is live or the map stopped describing
-   * the drawn roster, which retires the gesture here.
-   */
-  private moveScrollbarViewFrom(
-    shown: DisplayedRoster | undefined,
-    _column: number,
-    row: number,
-    cols: number,
-    rows: number,
-  ): boolean {
-    if (this.scrollbarDrag === undefined) return false;
-    const current = this.displayedRoster;
-    const live = current !== undefined
-      && this._visible
-      && shown !== undefined
-      && shown.cols === cols
-      && shown.rows === rows
-      && shown.signature === this.rosterSignature()
-      && shown.focus === this._focus
-      && current.listRows >= 1
-      && sameScrollbarTrack(shown?.scrollbar, current.scrollbar);
-    if (!live || current.scrollbar === undefined) {
-      this.scrollbarDrag = undefined;
-      return false;
-    }
-    const bar = current.scrollbar;
-    if (this.scrollbarDrag.baseline !== this.scrollbarDragBaseline(this.previewRosterEntries(), bar)) {
-      // The content or usable range this grab was pressed against is gone: retire
-      // the drag rather than drive the new range with the old grab. Main keeps
-      // fencing the pressed button and restores the ordinary mouse reporting.
-      this.scrollbarDrag = undefined;
-      return false;
-    }
-    // A pointer outside the pane is the nearest END of the drawn track, never an
-    // offset outside the range this render painted.
-    const pointerRow = Math.min(Math.max(row, 0), current.rows - 1);
-    this.setListTopFromScrollbarOffset(
-      bar,
-      sidebarScrollbarOffsetAt(bar, pointerRow, this.scrollbarDrag.grabOffset),
-    );
-    return true;
-  }
-
-  /**
-   * Ends the held drag exactly once. The release moves nothing by itself: the
-   * viewport keeps whatever the last motion packet set, and the pressed button's
-   * terminal ownership stays Main's single record. True only when a drag was
-   * actually live for this token.
-   */
-  private endScrollbarDragFrom(): boolean {
-    if (this.scrollbarDrag === undefined) return false;
-    this.scrollbarDrag = undefined;
-    return true;
-  }
-
-  /**
-   * The identity of the range one render painted, for the held-drag retirement
-   * rule (#613): every entry's composite key and drawn height, plus the track the
-   * geometry helper produced for this pane. Membership, entry height, usable
-   * range, and pane geometry all appear; colours, the highlight, and the current
-   * window position deliberately do not, so a theme change or an ordinary repaint
-   * cannot retire a gesture the operator is still holding.
-   */
-  private scrollbarDragBaseline(
-    entries: readonly SidebarEntry[],
-    bar: SidebarScrollbarGeometry,
-  ): string {
-    return JSON.stringify([
-      bar.column,
-      bar.trackTop,
-      bar.trackHeight,
-      bar.thumbHeight,
-      bar.maxOffset,
-      entries.map((entry) => `${entry.key}:${this.entryHeight(entry)}`),
-    ]);
-  }
-
-  /**
-   * Moves the ONE viewport (`listTop`, an entry index) to the entry nearest the
-   * given row offset inside the whole-card range this render drew. The range is
-   * the renderer's own: `lastTop` is the largest index whose complete tail fits,
-   * and a destination card taller than the drawn rows is never a target, because
-   * the renderer stops at the first entry that does not fit and a window starting
-   * there would be drawn blank. The highlighted entry, focus, visibility, order,
-   * and every activation target stay exactly as they were.
-   */
-  private setListTopFromScrollbarOffset(bar: SidebarScrollbarGeometry, offset: number): boolean {
-    if (!Number.isSafeInteger(offset) || offset < 0) return false;
-    const entries = this.previewRosterEntries();
-    const bound = this.rosterUsableTopBound(entries, bar.trackHeight);
-    if (bound.totalHeight <= bar.trackHeight) return false;
-    let target: { index: number; distance: number } | undefined;
-    let cumulative = 0;
-    for (let index = 0; index <= bound.lastTop && index < entries.length; index += 1) {
-      const height = this.entryHeight(entries[index]);
-      if (height <= bar.trackHeight) {
-        const distance = Math.abs(cumulative - offset);
-        if (target === undefined || distance < target.distance) target = { index, distance };
-      }
-      cumulative += height;
-    }
-    if (target === undefined) return false;
-    if (target.index === this.listTop) return false;
-    this.listTop = target.index;
-    return true;
+    this.roster.releaseThumb();
   }
 
   /**
@@ -7206,10 +4801,7 @@ export class SidebarController {
       this.invalidateFormPanePresentations();
       this.savedPicker.invalidatePresentation();
     }
-    if (cols < ROSTER_MIN_COLS || rows < ROSTER_MIN_ROWS) {
-      return { lines: this.withPaneCanvas(this.renderRosterTooSmall(cols, rows).lines, cols) };
-    }
-    return { lines: this.withPaneCanvas(this.renderRosterPane(cols, rows).lines, cols) };
+    return { lines: this.withPaneCanvas(this.drawRoster(cols, rows).lines, cols) };
   }
 
   /**
@@ -7390,11 +4982,11 @@ export class SidebarController {
     // replaces the roster on screen, even if a wide-layout renderRoster()
     // drew it earlier; standalone renderForm() keeps the wide roster record.
     if (this._focus === "form") {
-      this.forgetDisplayedRoster();
+      this.roster.forgetDrawn();
       return this.renderFormSlot(cols, rows);
     }
     if (this._focus === "confirm") {
-      this.forgetDisplayedRoster();
+      this.roster.forgetDrawn();
       // A confirmation replaces the content pane: the New form is not drawn.
       this.invalidateFormPanePresentations();
       this.savedPicker.invalidatePresentation();
@@ -7414,10 +5006,7 @@ export class SidebarController {
     // (or Saved picker frame) can be submitted from it.
     this.invalidateFormPanePresentations();
     this.savedPicker.invalidatePresentation();
-    if (cols < ROSTER_MIN_COLS || rows < ROSTER_MIN_ROWS) {
-      return this.renderRosterTooSmall(cols, rows);
-    }
-    return this.renderRosterPane(cols, rows);
+    return this.drawRoster(cols, rows);
   }
 
   /** Consumes every matcher-recognized toggle event; only initial presses act. */
@@ -7548,636 +5137,19 @@ export class SidebarController {
     if (returnEvent !== undefined) {
       if (returnEvent === "release" || returnEvent === "repeat") return;
       this.claimReturnToMainChord();
-      // An explicit return to the current conversation is a newer choice than
-      // an outstanding Retry, so it retires that request immediately. Retiring
-      // it acts on no drawn card, so it happens BEFORE the complete-draw guard:
-      // a stale draw may legitimately stop the focus transition, but it must
-      // never leave a request outstanding that can later select over the
-      // operator's return command. The Pi exited-row resume path is unchanged.
-      if (this.pendingRowResume?.kind === "retry" || this.pendingRemoteRecovery !== undefined) this.cancelRowResume();
       // A roster-only return never activates a row and is fenced by the exact
       // complete draw just like the existing Alt+Right action.
-      if (!this.selectionFitsLastRoster()) return;
-      this.endSessionMoveMode();
+      if (!this.roster.leaveForMain({ drawnOnly: true })) return;
       this._focus = "main";
       this.onInvalidate?.();
       return;
     }
     if (this.consumeHeldActionClaim(data)) return;
-    if (isKeyRelease(data)) {
-      return;
-    }
-    // While the move mode owns the roster its own keys act and every other key
-    // is consumed: a mid-move `d`, `e`, `q`, Space, or Enter-on-a-row can never
-    // stop, edit, quit, re-flow, or activate the card being moved.
-    if (this.sessionMoveMode) {
-      this.handleSessionMoveInput(data);
-      return;
-    }
-    if (matchesKey(data, "up")) {
-      this.moveSelection(-1);
-      return;
-    }
-    if (matchesKey(data, "down")) {
-      this.moveSelection(1);
-      return;
-    }
-    if (matchesKey(data, "enter")) {
-      // A held Enter never activates a roster entry — including a row that a
-      // just-completed saved-open highlighted; only a fresh press does.
-      if (isKeyRepeat(data)) return;
-      // Never activate a target the last roster render could not show whole.
-      if (!this.selectionFitsLastRoster()) return;
-      this.activateEntry(this.selectedEntryKey === undefined
-        ? undefined
-        : this.displayedRoster?.regions.get(this.selectedEntryKey)?.entry);
-      return;
-    }
-    if (matchesKey(data, "space") || printableOf(data) === " ") {
-      // Space toggles only the highlighted card's own expansion; a held
-      // Space does not flap it.
-      if (!isKeyRepeat(data)) this.toggleSelectedExpansion();
-      return;
-    }
-    if (matchesKey(data, "delete")) {
-      // A held Delete/x never stops; only a deliberate initial press does.
-      if (isKeyRepeat(data)) return;
-      if (!this.selectionFitsLastRoster()) return;
-      this.stopRemoveSelectedEntry();
-      return;
-    }
-    if (matchesKey(data, "escape")) {
-      this.hide();
-      return;
-    }
-    const printable = printableOf(data);
-    if (printable === "d" || printable === "D") {
-      // A held d never stops; only a deliberate initial press does.
-      if (isKeyRepeat(data)) return;
-      if (!this.selectionFitsLastRoster()) return;
-      this.stopRemoveSelectedEntry();
-      return;
-    }
-    if (printable === "e" || printable === "E") {
-      if (!this.selectionFitsLastRoster()) return;
-      this.editSelectedEntry();
-      return;
-    }
-    if (printable === "m" || printable === "M") {
-      // `m`/`M` starts a session reorder of the highlighted card. A held key
-      // never re-fires, and the start is fenced by the same complete draw every
-      // other selection-targeted key uses.
-      if (isKeyRepeat(data)) return;
-      if (!this.selectionFitsLastRoster()) return;
-      this.beginSessionMoveMode();
-      return;
-    }
-    if (printable === "n" || printable === "N") {
-      // Explicit "no session displayed": a fresh press only, and it targets no
-      // highlighted row, so it needs no draw fence. A held n never re-fires.
-      if (isKeyRepeat(data)) return;
-      this.detachLocalView();
-      return;
-    }
-    if (printable === "q" || printable === "Q") {
-      // Menu `q` is the same explicit Quit action as the Quit host row.
-      this.activateQuit();
-    }
-  }
-
-  private moveSelection(delta: number): void {
-    this.cancelRowResume();
-    if (this.entries.length === 0) {
-      return;
-    }
-    const current = this.entries.findIndex((entry) => entry.key === this.selectedEntryKey);
-    const nextIndex =
-      current === -1
-        ? delta > 0
-          ? 0
-          : this.entries.length - 1
-        : (current + delta + this.entries.length) % this.entries.length;
-    this.selectedEntryKey = this.entries[nextIndex]?.key;
-    this.desiredSelectionId = undefined;
-    this.noticeError = undefined;
-  }
-
-  private currentEntry(): SidebarEntry | undefined {
-    return this.entries.find((entry) => entry.key === this.selectedEntryKey);
-  }
-
-  // --- Session reorder: transient preview, one committed action. ---
-
-  /**
-   * `m`/`M` on the highlighted card. Only a SESSION card can move (host action,
-   * Network, and diagnostic rows never do), and an unavailable/exited/error
-   * placeholder moves exactly like a live card. No preview exists yet at this
-   * point, so nothing has changed beyond the pane's own hints.
-   */
-  private beginSessionMoveMode(): void {
-    if (this.sessionPointer !== undefined) return;
-    const entry = this.currentEntry();
-    const owner = ownerKeyForSessionEntry(entry);
-    if (entry === undefined || owner === undefined) {
-      this.noticeError = "Select a session row to move it";
-      return;
-    }
-    this.sessionMoveMode = true;
-    this.sessionMove = {
-      via: "keyboard",
-      sourceKey: entry.key,
-      sourceOrderKey: sessionOrderKey(owner),
-      membershipBaseline: this.sessionMembershipSignature(),
-      targetKey: undefined,
-      targetOrderKey: undefined,
-      placement: undefined,
-      endDrop: false,
-    };
-    this.noticeError = undefined;
-    this.onInvalidate?.();
-  }
-
-  /**
-   * Keys owned by the move mode: Up/Down preview one adjacent session position
-   * (no wrap, and a non-session row is never a destination), Enter commits the
-   * preview WITHOUT activating anything, and Escape cancels and restores the
-   * committed order. Every other key is a no-op while the mode is active.
-   */
-  private handleSessionMoveInput(data: string): void {
-    if (matchesKey(data, "up")) {
-      this.stepSessionMove(-1);
-      return;
-    }
-    if (matchesKey(data, "down")) {
-      this.stepSessionMove(1);
-      return;
-    }
-    if (matchesKey(data, "enter")) {
-      // A held Enter never commits twice; a fresh press with nothing previewed
-      // is a deliberate no-op that simply leaves the mode.
-      if (!isKeyRepeat(data)) this.commitKeyboardSessionMove();
-      return;
-    }
-    if (matchesKey(data, "escape")) {
-      this.endSessionMoveMode();
-      return;
-    }
-  }
-
-  /**
-   * Previews one position of the move. The preview is recomputed from the
-   * committed order on every render from this single source/target/placement
-   * record, so stepping repeatedly walks the card one position at a time and no
-   * second order list ever exists. The highlight stays on the moved card.
-   */
-  private stepSessionMove(delta: -1 | 1): void {
-    const move = this.sessionMove;
-    if (move === undefined) return;
-    const entries = this.previewRosterEntries();
-    const index = entries.findIndex((entry) => entry.key === move.sourceKey);
-    if (index < 0) return;
-    const nextIndex = index + delta;
-    // No wrap: the first and last positions are the first and last positions.
-    if (nextIndex < 0 || nextIndex >= entries.length) return;
-    const neighbour = entries[nextIndex];
-    const neighbourOwner = ownerKeyForSessionEntry(neighbour);
-    if (neighbourOwner === undefined) return;
-    move.targetKey = neighbour.key;
-    move.targetOrderKey = sessionOrderKey(neighbourOwner);
-    move.placement = delta < 0 ? "before" : "after";
-    // A keyboard step always names its destination card explicitly; the blank
-    // end position is a pointer affordance only.
-    move.endDrop = false;
-    this.noticeError = undefined;
-    this.onInvalidate?.();
-  }
-
-  /** Enter in move mode: commit exactly one reorder, or abandon with nothing emitted. */
-  private commitKeyboardSessionMove(): void {
-    const move = this.sessionMove;
-    const committed = move !== undefined && this.commitSessionMove(move);
-    this.endSessionMoveMode();
-    if (!committed) this.onInvalidate?.();
-  }
-
-  /**
-   * Leaves move mode and drops any unfinished keyboard preview. Nothing is
-   * emitted, no selection or focus changes, and the committed order (re-derived
-   * from Main's read-only view) stands exactly as it was.
-   */
-  private endSessionMoveMode(): void {
-    if (!this.sessionMoveMode && this.sessionMove?.via !== "keyboard") return;
-    this.sessionMoveMode = false;
-    if (this.sessionMove?.via === "keyboard") this.sessionMove = undefined;
-    this.onInvalidate?.();
-  }
-
-  /** Drops every unfinished move state without emitting anything. */
-  private clearSessionMoveState(): void {
-    this.sessionMove = undefined;
-    this.sessionMoveMode = false;
-  }
-
-  /**
-   * Commits one finished preview as exactly one `reorder-session` DTO naming
-   * both frozen runtime identities. The preview is dropped first so no unfinished
-   * state can survive the host's own refresh, the highlight stays on the moved
-   * card, and nothing else is emitted: no select, activation, stop, removal,
-   * lifecycle, or IO of any kind.
-   */
-  private commitSessionMove(move: SessionMoveState): boolean {
-    const placement = move.placement;
-    if (placement === undefined || move.sourceKey === move.targetKey) return false;
-    const source = this.liveSessionEntryForKey(move.sourceKey, move.sourceOrderKey);
-    const target = this.liveSessionEntryForKey(move.targetKey, move.targetOrderKey);
-    if (source === undefined || target === undefined) return false;
-    const sourceOwner = ownerKeyForSessionEntry(source);
-    const targetOwner = ownerKeyForSessionEntry(target);
-    if (sourceOwner === undefined || targetOwner === undefined) return false;
-    this.sessionMove = undefined;
-    this.selectedEntryKey = source.key;
-    this.desiredSelectionId = undefined;
-    this.emit({ type: "reorder-session", source: sourceOwner, target: targetOwner, placement });
-    return true;
-  }
-
-  /**
-   * The session cards in the order THIS render draws: the committed entries with
-   * at most one unfinished move applied as a pure projection. It is derived on
-   * every call, never stored, and never touches the committed list, so a cancel
-   * or a retired preview restores the committed order unchanged.
-   */
-  private previewRosterEntries(): SidebarEntry[] {
-    const move = this.sessionMove;
-    if (move === undefined || move.targetKey === undefined || move.placement === undefined) {
-      return this.entries;
-    }
-    const sourceIndex = this.entries.findIndex((entry) => entry.key === move.sourceKey);
-    const targetIndex = this.entries.findIndex((entry) => entry.key === move.targetKey);
-    if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return this.entries;
-    // A destination outside the session cards is never drawn: host action,
-    // Network, and diagnostic rows always keep their own relative order after
-    // every session card.
-    if (!isSessionRosterEntry(this.entries[sourceIndex])
-      || !isSessionRosterEntry(this.entries[targetIndex])) {
-      return this.entries;
-    }
-    const ordered = this.entries.filter((_, index) => index !== sourceIndex);
-    let insertAt = move.placement === "before" ? targetIndex : targetIndex + 1;
-    if (sourceIndex < targetIndex) insertAt -= 1;
-    insertAt = Math.max(0, Math.min(ordered.length, insertAt));
-    ordered.splice(insertAt, 0, this.entries[sourceIndex]);
-    return ordered;
-  }
-
-  /** Flips the highlighted card between 5-line expanded and 3-line collapsed. */
-  private toggleSelectedExpansion(): void {
-    const entry = this.currentEntry();
-    if (entry === undefined) {
-      return;
-    }
-    if (entry.kind === "remote") {
-      // Composite entry key: two hosts exposing the same opaque row id keep
-      // independent expansion state.
-      if (this.collapsedRemoteEntryKeys.has(entry.key)) {
-        this.collapsedRemoteEntryKeys.delete(entry.key);
-      } else {
-        this.collapsedRemoteEntryKeys.add(entry.key);
-      }
-      return;
-    }
-    if (entry.kind !== "item" || entry.item === undefined) {
-      return;
-    }
-    const id = entry.item.id;
-    if (this.collapsedItemIds.has(id)) {
-      this.collapsedItemIds.delete(id);
-    } else {
-      this.collapsedItemIds.add(id);
-    }
-  }
-
-  /**
-   * Rendered height of one entry: local cards are 3/5 rows, remote cards 4/6,
-   * actions 1. A card whose row reports callbacks down or paused (#822) is one row
-   * taller, expanded or collapsed.
-   */
-  private entryHeight(entry: SidebarEntry | undefined): number {
-    if (entry?.kind === "diagnostics") return DIAGNOSTICS_ENTRY_ROWS;
-    if (entry?.kind === "remote") {
-      const callback = entry.remote !== undefined && callbackDeliveryOf(entry.remote.row.callbackDelivery) !== undefined ? 1 : 0;
-      return (this.collapsedRemoteEntryKeys.has(entry.key)
-        ? REMOTE_CARD_COLLAPSED_ROWS
-        : REMOTE_CARD_EXPANDED_ROWS) + callback
-        + (entry.remote !== undefined && remoteRecoveryOffer(entry.remote) !== undefined ? 1 : 0);
-    }
-    if (entry?.kind !== "item" || entry.item === undefined) {
-      return 1;
-    }
-    const callback = callbackDeliveryOf(entry.item.callbackDelivery) !== undefined ? 1 : 0;
-    // #912: a flagged row draws its dedicated affordance row, and a collapsed
-    // flagged row draws the failure reason as a second row of its own (an
-    // expanded card already draws that reason in its activity rows). This count
-    // is exactly what the renderer emits, so the hit map and height fence stay
-    // in step.
-    const retryRows = offersNativeRowRetry(entry.item)
-      ? (this.collapsedItemIds.has(entry.item.id) && rowFailureReason(entry.item) !== undefined ? 2 : 1)
-      : 0;
-    // #953: a row Main is waiting to restore draws its one fixed explanation row,
-    // collapsed or expanded. Exactly what the renderer emits, so the hit map and
-    // the height fence stay in step.
-    const waitingRows = offersClaudeRestoreWait(entry.item) ? 1 : 0;
-    return (this.collapsedItemIds.has(entry.item.id) ? CARD_COLLAPSED_ROWS : CARD_EXPANDED_ROWS)
-      + callback + retryRows + waitingRows;
-  }
-
-  /**
-   * True only when the highlighted entry was completely drawn by the last
-   * roster render, at its current height (expansion state), with the same
-   * entry order. With no highlighted entry there is nothing to activate (the
-   * keys only produce a bounded notice), so that case is allowed.
-   */
-  private selectionFitsLastRoster(): boolean {
-    const entry = this.currentEntry();
-    if (entry === undefined) {
-      return true;
-    }
-    const shown = this.displayedRoster;
-    if (shown === undefined || shown.signature !== this.rosterSignature()) {
-      return false;
-    }
-    return shown.heights.get(entry.key) === this.entryHeight(entry);
-  }
-
-  private rosterSignature(): string {
-    return JSON.stringify(this.entries.map((entry) => entry.key));
-  }
-
-  /** The roster is no longer on screen (hidden or replaced by another pane). */
-  private forgetDisplayedRoster(): void {
-    this.cancelRowResume();
-    // The roster is not on screen: no unfinished move, press, or drag may
-    // survive it, and none of them is committed or emitted on the way out.
-    this.cancelSessionPointer();
-    this.cancelScrollbarDrag();
-    this.endSessionMoveMode();
-    this.displayedRoster = undefined;
-  }
-
-  /**
-   * Activate the highlighted entry. `displayed` is the entry exactly as the
-   * emitted roster drew it; display-fenced actions (the diagnostics clear) use
-   * that snapshot so they act only on what the user saw.
-   */
-  private activateEntry(displayed?: SidebarEntry): void {
-    const entry = this.currentEntry();
-    if (entry === undefined) {
-      return;
-    }
-    if (entry.kind === "diagnostics") {
-      const shown = displayed?.kind === "diagnostics" ? displayed.warning : undefined;
-      if (shown === undefined) return;
-      this.cancelRowResume();
-      this.noticeError = DIAGNOSTICS_CLEARED_NOTICE;
-      this.emit({
-        type: "terminal-diagnostics-clear",
-        throughCount: shown.throughCount,
-        failureShown: shown.failureNotice,
-      });
-      return;
-    }
-    if (entry.kind === "remote") {
-      // The emitted target is the structure of the card that was actually
-      // drawn. A vanished, replaced, stale, reordered, or otherwise changed
-      // card refuses instead of retargeting whatever now holds its key.
-      const shown = displayed?.kind === "remote" ? displayed : undefined;
-      const remote = shown?.remote;
-      if (shown === undefined || remote === undefined || !sameSidebarEntry(entry, shown)) return;
-      const recovery = remoteRecoveryOffer(remote);
-      if (recovery !== undefined && remote.hostRunId !== null) {
-        const pending = this.pendingRemoteRecovery;
-        if (pending?.hostId === remote.hostId && pending.rowId === remote.row.id) {
-          this.noticeError = "This conversation is already starting";
-          return;
-        }
-        this.cancelRowResume();
-        this.selectedEntryKey = entry.key;
-        this.desiredSelectionId = undefined;
-        const requestId = this.nextRequestId++;
-        this.pendingRemoteRecovery = { requestId, hostId: remote.hostId, hostRunId: remote.hostRunId, rowId: remote.row.id };
-        this.noticeError = recoveryWords(recovery).notice;
-        this.emit({ type: "recover-remote", ...this.pendingRemoteRecovery });
-        return;
-      }
-      this.cancelRowResume();
-      this.selectedEntryKey = entry.key;
-      this.desiredSelectionId = undefined;
-      this.noticeError = undefined;
-      // Same existing selection convention as a local row: the sidebar stays
-      // visible and focus returns to Main. Main resolves the actual remote
-      // content owner separately; no local action, connect, pair, or fallback
-      // is emitted here.
-      this._focus = "main";
-      this.emit({
-        type: "select-remote",
-        hostId: remote.hostId,
-        hostRunId: remote.hostRunId,
-        rowId: remote.row.id,
-      });
-      return;
-    }
-    if (entry.kind === "item" && entry.item !== undefined) {
-      // #912: activation is bound to the offer the operator actually SAW. Equal
-      // height is not proof of an equal card — a callback line can be
-      // replaced by the Retry line at the same expanded height — so whenever
-      // either snapshot offers Retry, the drawn entry must still be the current
-      // one. A withdrawn offer never falls through to ordinary activation, and
-      // an offer that appeared after the draw never acts unseen.
-      const offersRetry = offersNativeRowRetry(entry.item);
-      const showedRetry = displayed?.item !== undefined && offersNativeRowRetry(displayed.item);
-      if ((offersRetry || showedRetry)
-        && (displayed === undefined || !sameSidebarEntry(entry, displayed))) return;
-      // #912: an outstanding Retry owns its row for the whole replacement
-      // window, including an interim snapshot (the id briefly returning as
-      // `starting`) that no longer offers Retry. Until Main settles the request
-      // that row activates nothing at all: no second request, and above all no
-      // ordinary select of an interim card. Any other row keeps its existing
-      // activation, and the Pi exited-row resume path keeps its own guard below.
-      const pendingRecovery = this.pendingRowResume;
-      if (pendingRecovery !== undefined && (offersRetry
-        || (pendingRecovery.kind === "retry" && pendingRecovery.id === entry.item.id))) {
-        this.noticeError = "This conversation is already starting";
-        return;
-      }
-      if (offersRetry) {
-        // #912: Main offered a dedicated Retry for this exact flagged Claude
-        // restore. The row keeps its place, this pane keeps input ownership, and
-        // exactly one dedicated action is emitted; the guard above is what keeps
-        // a second deliberate Enter from stacking a second request.
-        const requestId = this.nextRequestId++;
-        this.pendingRowResume = { requestId, id: entry.item.id, kind: "retry" };
-        this.noticeError = nativeRowRecoveryWords(entry.item).notice;
-        this.emit({ type: "retry-native-row", requestId, id: entry.item.id });
-        return;
-      }
-      if (entry.item.unavailable === true) {
-        // A remembered conversation that owns no process never becomes the Main
-        // input owner: refusing here leaves focus and input ownership exactly
-        // where they were instead of handing the child input to a sibling.
-        this.noticeError = isNativeCliBackend(entry.item.backend)
-          // An unavailable native row (#277) owns no process this host could
-          // hand input to; its own activity line states why it did not restore.
-          ? `This ${sessionBackendDisplayLabel(entry.item.backend)} conversation is unavailable; remove it to forget it`
-          : "This remembered conversation is unavailable; remove it to forget it";
-        return;
-      }
-      if (entry.item.lifecycle === "exited") {
-        if (isNativeCliBackend(entry.item.backend)) {
-          // An exited native row has no Pi saved conversation to restart, so no
-          // resume request is emitted and no Pi catalog is ever consulted.
-          this.noticeError = `A ${sessionBackendDisplayLabel(entry.item.backend)} row cannot be resumed; open New to start one`;
-          return;
-        }
-        if (this.pendingRowResume) { this.noticeError = "This conversation is already starting"; return; }
-        const requestId = this.nextRequestId++;
-        this.pendingRowResume = { requestId, id: entry.item.id, kind: "resume" };
-        this.noticeError = "Opening this conversation";
-        this.emit({ type: "resume-row", requestId, id: entry.item.id });
-        return;
-      }
-      this.cancelRowResume();
-      this.selectedEntryKey = entry.key;
-      this.desiredSelectionId = undefined;
-      // The sidebar stays visible; the typing room stays narrower until a
-      // later hide. Only the select action is emitted.
-      this._focus = "main";
-      this.emit({ type: "select", id: entry.item.id });
-      return;
-    }
-    if (entry.kind === "saved") {
-      this.forgetDisplayedRoster(); // narrow layouts overlay the roster
-      this.savedPicker.open();
-      return;
-    }
-    if (entry.kind === "new") {
-      this.openNewForm();
-      return;
-    }
-    if (entry.kind === "settings") {
-      this.openSettingsMenu();
-      return;
-    }
-    this.activateQuit();
-  }
-
-  /**
-   * `n`: display no session. Emits the local view detach, which retires only
-   * this sidebar's content/input participation — no stop, removal, quit, roster
-   * purge, or saved-conversation change — and cancels an in-flight exited-row
-   * restart so its completion cannot display itself over the operator's choice.
-   */
-  private detachLocalView(): void {
-    this.cancelRowResume();
-    this.noticeError = undefined;
-    this.emit({ type: "detach-view" });
-  }
-
-  private editSelectedEntry(): void {
-    const entry = this.currentEntry();
-    if (entry?.kind === "remote") {
-      // A remote card is never a local row: this asks about the OWNER's session
-      // through its own typed intent, and no local id is ever emitted.
-      this.requestRemoteEdit();
-      return;
-    }
-    if (entry?.kind !== "item" || !entry.item) {
-      this.noticeError = "Select a session row to edit its native name";
-      return;
-    }
-    const nativeSession = entry.item.nativeSession;
-    if (isNativeCliBackend(entry.item.backend)) {
-      if (entry.item.unavailable === true) {
-        // A remembered placeholder owns no live row to edit; refusing
-        // here keeps a stale slot from being renamed into something live.
-        this.noticeError = "A remembered native row is not a live session to name";
-        return;
-      }
-      if (entry.item.backend === "codex") {
-        // Main asks the manager for fresh exact-conversation proof now, not on Enter.
-        this.emit({ type: "edit-owned-codex", id: entry.item.id });
-        return;
-      }
-      this.openEditForm({
-        kind: "claude-read-only",
-        currentName: entry.item.label.trim() || sessionBackendDisplayLabel(entry.item.backend),
-      });
-      return;
-    }
-    if (!nativeSession) {
-      this.noticeError = "Native conversation name is unavailable until status is observed";
-      return;
-    }
-    this.noticeError = undefined;
-    this.emit({ type: "edit", id: entry.item.id, nativeSession: { ...nativeSession } });
-  }
-
-  /**
-   * d / Delete: an exited row removes immediately; a settled error row without
-   * a live process requests the same
-   * deliberate removal (the manager stays authoritative and may still refuse);
-   * a live owned process requests a stop — directly only when complete
-   * idleness is positively observed, otherwise after explicit confirmation.
-   * A row with no owned process and no confirmed exit is refused with a
-   * bounded notice; nothing is faked or cancelled.
-   */
-  private stopRemoveSelectedEntry(): void {
-    this.cancelRowResume();
-    const entry = this.currentEntry();
-    if (entry?.kind === "remote") {
-      // A remote card is never a local row: this asks the OWNER host about its
-      // own session through Main's independent written-highlight gate. Nothing
-      // is stopped, removed, or confirmed here.
-      this.requestRemoteClose();
-      return;
-    }
-    if (entry === undefined || entry.kind !== "item" || entry.item === undefined) {
-      this.noticeError = "Select a session row to stop or remove";
-      return;
-    }
-    const item = entry.item;
-    if (item.lifecycle === "exited") {
-      // Confirmed exit: plain removal; the backend stays authoritative.
-      this.noticeError = undefined;
-      this.emit({ type: "remove", id: item.id });
-      return;
-    }
-    if (item.lifecycle === "error" && item.hasLiveProcess === false) {
-      // Settled error row with no live process: the same deliberate removal
-      // flow as an exited row. The error badge is not exit or force authority;
-      // the manager decides whether it may actually be closed.
-      this.noticeError = undefined;
-      this.emit({ type: "remove", id: item.id });
-      return;
-    }
-    if (item.hasLiveProcess !== true) {
-      // No owned process to stop and no confirmed exit (starting, unspawned
-      // error, or a live row without an observed handle): refuse truthfully.
-      this.noticeError = "No owned process to stop";
-      return;
-    }
-    if (isCompleteIdle(item)) {
-      // Positively observed complete idleness: request the stop directly;
-      // the parent revalidates fresh idle before acting.
-      this.noticeError = undefined;
-      this.emit({ type: "stop-remove", id: item.id, confirmed: false });
-      return;
-    }
-    // Active or unknown: explicit confirmation with a frozen target id.
-    this.openStopRemoveConfirmation(item.id);
+    this.roster.handleKey(data);
   }
 
   private openStopRemoveConfirmation(id: string): void {
-    this.forgetDisplayedRoster(); // the confirmation replaces the roster
+    this.roster.forgetDrawn(); // the confirmation replaces the roster
     this.confirmPurpose = "stop-remove";
     this.stopRemoveTargetId = id; // frozen: later navigation never retargets
     this.stopConfirmDisplayed = false; // the warning must be drawn before a stop
@@ -8206,13 +5178,13 @@ export class SidebarController {
     this.stopConfirmDisplayed = false;
     this._focus = "sidebar";
     if (id === undefined) return;
-    const entry = this.findItemEntry(id);
-    if (entry === undefined || entry.item === undefined) {
-      this.noticeError = "Session no longer exists";
+    const item = this.roster.item(id);
+    if (item === undefined) {
+      this.roster.showNotice("Session no longer exists");
       return;
     }
-    if (entry.item.hasLiveProcess !== true) {
-      this.noticeError = "Session is no longer live";
+    if (item.hasLiveProcess !== true) {
+      this.roster.showNotice("Session is no longer live");
       return;
     }
     this.emit({ type: "stop-remove", id, confirmed: true });
@@ -8221,259 +5193,12 @@ export class SidebarController {
   // --- Remote Close: the owner's row, asked over the existing roster lane. ---
 
   /**
-   * One deliberate `d`/Delete on a remote card. It emits the drawn target and
-   * nothing else: no confirmation flag, no local removal, no guess. Main proves
-   * the exact written highlight and decides whether an owner request may be
-   * sent directly or needs this operator's written confirmation first.
-   */
-  private requestRemoteClose(): void {
-    const shown = this.displayedRoster;
-    const drawn = shown !== undefined && shown.selectedKey !== undefined
-      && shown.selectedKey === this.selectedEntryKey
-      ? this.remoteCloseRowFrom(shown)
-      : undefined;
-    if (drawn === undefined) {
-      this.noticeError = "Highlight a completely displayed remote session row to close it";
-      return;
-    }
-    if (drawn.hostRunId === null || drawn.hostRunId.length === 0) {
-      // No observed owner run: a Close is never guessed against another run.
-      this.noticeError = "That remote session's owner run was not observed; no close was requested";
-      return;
-    }
-    this.noticeError = undefined;
-    this.emit({
-      type: "remote-close-request",
-      hostId: drawn.hostId,
-      hostRunId: drawn.hostRunId,
-      rowId: drawn.rowId,
-    });
-  }
-
-  /**
-   * One deliberate `E` on a remote card. It emits the drawn exact owner target and
-   * nothing else: no local id, no rename, no confirmation, no guess. The row's
-   * owner-reported backend decides WHICH shared intent is emitted — a native CLI
-   * row asks for a host-side row name, every other row asks about the OWNER's Pi
-   * conversation with its observed tuple — and a row with no reported backend is
-   * never guessed into either lane. Main independently proves the written highlight
-   * and the owner revalidates its own row.
-   */
-  private requestRemoteEdit(): void {
-    const shown = this.displayedRoster;
-    const drawn = shown !== undefined && shown.selectedKey !== undefined
-      && shown.selectedKey === this.selectedEntryKey
-      ? this.remoteEditRowFrom(shown)
-      : undefined;
-    if (drawn !== undefined) {
-      this.noticeError = undefined;
-      this.emit({
-        type: "edit-remote",
-        hostId: drawn.hostId,
-        hostRunId: drawn.hostRunId,
-        rowId: drawn.rowId,
-        nativeSessionId: drawn.nativeSessionId,
-        nativeSessionEpoch: drawn.nativeSessionEpoch,
-      });
-      return;
-    }
-    const nativeDrawn = shown !== undefined && shown.selectedKey !== undefined
-      && shown.selectedKey === this.selectedEntryKey
-      ? this.remoteNativeNameRowFrom(shown)
-      : undefined;
-    if (nativeDrawn !== undefined) {
-      this.noticeError = undefined;
-      this.emit({
-        type: "edit-remote-native",
-        hostId: nativeDrawn.hostId,
-        hostRunId: nativeDrawn.hostRunId,
-        rowId: nativeDrawn.rowId,
-        backend: nativeDrawn.backend,
-        ...(nativeDrawn.nativeNameSelection === undefined ? {} : { nativeNameSelection: nativeDrawn.nativeNameSelection }),
-      });
-      return;
-    }
-    const entry = this.currentEntry();
-    this.noticeError = this.remoteEditRefusalNotice(entry?.remote);
-  }
-
-  /**
-   * The remote name-edit highlight of one roster render record, or undefined
-   * when that render did not draw a complete eligible remote card as its
-   * highlight. Eligibility reads the DRAWN card plus the CURRENT snapshot's
-   * description of its owner: a stale observation, an absent or empty owner run,
-   * an unobserved native tuple, a disconnected destination, a replaced owner run,
-   * and an owner that does not report rename support each produce undefined.
-   */
-  private remoteEditRowFrom(shown: DisplayedRoster | undefined): SidebarRemoteEditRow | undefined {
-    // The DRAWN highlight decides, never the logical selection alone.
-    const key = shown?.selectedKey;
-    if (shown === undefined || key === undefined) return undefined;
-    if (shown.focus !== "sidebar" || shown.signature !== this.rosterSignature()) return undefined;
-    const region = shown.regions.get(key);
-    const entry = region?.entry;
-    if (region === undefined || entry === undefined) return undefined;
-    if (entry.kind !== "remote" || entry.remote === undefined) return undefined;
-    if (region.height !== this.entryHeight(entry)) return undefined;
-    const remote = entry.remote;
-    if (remote.rosterState !== "current") return undefined;
-    if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) return undefined;
-    // Native CLI Edit is separate from Pi conversation rename. The backend is
-    // the owner's typed fact, never inferred.
-    if (isNativeCliBackend(remote.row.backend)) return undefined;
-    const native = remote.row.nativeSession;
-    if (native === null || !isValidNativeSessionId(native.sessionId)
-      || !Number.isSafeInteger(native.epoch) || native.epoch < 1) return undefined;
-    if (this.remoteRenameHost(remote.hostId, remote.hostRunId) === undefined) return undefined;
-    return Object.freeze({
-      hostId: remote.hostId,
-      hostRunId: remote.hostRunId,
-      rowId: remote.row.id,
-      nativeSessionId: native.sessionId,
-      nativeSessionEpoch: native.epoch,
-      row: region.row,
-      height: region.height,
-      cols: shown.cols,
-      rows: shown.rows,
-      focus: shown.focus,
-      title: remoteCardTitle(remote),
-      hostLabel: sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS),
-    });
-  }
-
-  /** The truthful bounded notice for a remote name edit this side refuses. */
-  private remoteEditRefusalNotice(remote: SidebarRemoteEntry | undefined): string {
-    if (remote === undefined) return REMOTE_EDIT_NOT_DRAWN_NOTICE;
-    if (remote.rosterState !== "current") return REMOTE_EDIT_STALE_NOTICE;
-    if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) {
-      return REMOTE_EDIT_NO_RUN_NOTICE;
-    }
-    if (isNativeCliBackend(remote.row.backend)) return this.remoteNativeNameRefusalNotice(remote);
-    if (remote.row.nativeSession === null) return REMOTE_EDIT_NO_NATIVE_NOTICE;
-    const host = (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === remote.hostId);
-    if (host === undefined || host.state !== "connected") return REMOTE_EDIT_TARGET_CHANGED_NOTICE;
-    if (host.renameSupported !== true) return REMOTE_EDIT_UNSUPPORTED_NOTICE;
-    if (host.roster.state !== "current" || host.roster.hostRunId !== remote.hostRunId) {
-      return REMOTE_EDIT_TARGET_CHANGED_NOTICE;
-    }
-    return REMOTE_EDIT_NOT_DRAWN_NOTICE;
-  }
-
-  /** The current projection of one exact owner row, when it is still listed. */
-  private findRemoteEntry(hostId: string, rowId: string): SidebarEntry | undefined {
-    const key = remoteRosterEntryKey(hostId, rowId);
-    return this.entries.find((entry) => entry.key === key);
-  }
-
-  /** Read the exact drawn native highlight; never replace its selection with a fresher one. */
-  private remoteNativeNameRowFrom(shown: DisplayedRoster | undefined): SidebarRemoteNativeEditRow | undefined {
-    const key = shown?.selectedKey;
-    if (shown === undefined || key === undefined) return undefined;
-    if (shown.focus !== "sidebar" || shown.signature !== this.rosterSignature()) return undefined;
-    const region = shown.regions.get(key);
-    const entry = region?.entry;
-    if (region === undefined || entry === undefined) return undefined;
-    if (entry.kind !== "remote" || entry.remote === undefined) return undefined;
-    if (region.height !== this.entryHeight(entry)) return undefined;
-    const remote = entry.remote;
-    if (remote.rosterState !== "current") return undefined;
-    if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) return undefined;
-    if (!isNativeCliBackend(remote.row.backend)) return undefined;
-    const target = {
-      hostId: remote.hostId,
-      hostRunId: remote.hostRunId,
-      rowId: remote.row.id,
-      backend: remote.row.backend,
-      ...(remote.row.nativeNameSelection === undefined ? {} : { nativeNameSelection: remote.row.nativeNameSelection }),
-    };
-    if (!this.remoteNativeEditRowStillProjected(target)) return undefined;
-    return Object.freeze({
-      ...target,
-      row: region.row,
-      height: region.height,
-      cols: shown.cols,
-      rows: shown.rows,
-      focus: shown.focus,
-      title: remoteCardTitle(remote),
-      hostLabel: sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS),
-    });
-  }
-
-  /** The truthful bounded notice for a native Edit this side refuses. */
-  private remoteNativeNameRefusalNotice(remote: SidebarRemoteEntry | undefined): string {
-    if (remote === undefined) return REMOTE_EDIT_NOT_DRAWN_NOTICE;
-    if (remote.rosterState !== "current") return REMOTE_EDIT_STALE_NOTICE;
-    if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) {
-      return REMOTE_EDIT_NO_RUN_NOTICE;
-    }
-    const host = (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === remote.hostId);
-    if (host === undefined || host.state !== "connected") return REMOTE_EDIT_TARGET_CHANGED_NOTICE;
-    if (host.roster.state !== "current" || host.roster.hostRunId !== remote.hostRunId) {
-      return REMOTE_EDIT_TARGET_CHANGED_NOTICE;
-    }
-    if (remote.row.backend === "codex") {
-      if (host.nativeNameSupported !== true) return REMOTE_NATIVE_NAME_UNSUPPORTED_NOTICE;
-      if (!isNativeNameSelection(remote.row.nativeNameSelection)) return REMOTE_CODEX_NAME_NO_SELECTION_NOTICE;
-    }
-    return REMOTE_EDIT_NOT_DRAWN_NOTICE;
-  }
-
-  /**
-   * The CURRENT snapshot's description of one owner host for a name edit. Only a
-   * connected destination whose current complete observation carries this exact
-   * run and reports rename support qualifies. An absent snapshot, an older DTO
-   * that carries no run or no capability, and a `renameSupported: false` owner
-   * never do: support is never inferred from a label, endpoint, or past success.
-   */
-  private remoteRenameHost(hostId: string, hostRunId: string): PeerUiHost | undefined {
-    const host = (this.peerUiSnapshot?.hosts ?? []).find((candidate) => candidate.id === hostId);
-    if (host === undefined || host.state !== "connected") return undefined;
-    if (host.renameSupported !== true) return undefined;
-    if (host.roster.state !== "current") return undefined;
-    if (host.roster.hostRunId !== hostRunId) return undefined;
-    return host;
-  }
-
-  /**
-   * Whether the CURRENT projection still names this exact row, owner run, and
-   * native conversation tuple. A removed or replaced row, a new owner run, a
-   * stale observation, and a changed native tuple all refuse; the open form is
-   * never silently retargeted to a sibling or a newer row of the same label.
-   */
-  private remoteEditRowStillProjected(
-    target: Pick<Extract<EditFormTarget, { readonly kind: "remote" }>, "hostId" | "hostRunId" | "rowId" | "nativeSession">,
-  ): boolean {
-    const host = this.remoteRenameHost(target.hostId, target.hostRunId);
-    if (host === undefined) return false;
-    const rows = host.roster.rows;
-    if (rows === null) return false;
-    const row = rows.find((candidate) => candidate.id === target.rowId);
-    if (row === undefined) return false;
-    const native = row.nativeSession;
-    return native !== null
-      && native.sessionId === target.nativeSession.sessionId
-      && native.epoch === target.nativeSession.epoch;
-  }
-
-  /** Claude needs a current typed row; Codex also needs the exact negotiated selection. */
-  private remoteNativeEditRowStillProjected(target: Pick<SidebarRemoteNativeEditRow,
-    "hostId" | "hostRunId" | "rowId" | "backend" | "nativeNameSelection">): boolean {
-    const host = this.peerUiSnapshot?.hosts?.find((candidate) => candidate.id === target.hostId);
-    if (host?.state !== "connected" || host.roster.state !== "current"
-      || !target.hostRunId || host.roster.hostRunId !== target.hostRunId) return false;
-    const row = host.roster.rows?.find((candidate) => candidate.id === target.rowId);
-    if (target.backend === "claude") return row?.backend === "claude";
-    return host.nativeNameSupported === true && isNativeNameSelection(target.nativeNameSelection)
-      && isOwnerCodexRenameRowStillCurrent(row, { backend: target.backend, nativeNameSelection: target.nativeNameSelection });
-  }
-
-  /**
    * Opens the deliberate remote-close confirmation for the frozen target. The
    * generation advances on every open, so a re-opened dialog is a new decision
    * even when every drawn byte matches the previous one.
    */
   private openRemoteCloseConfirmation(target: FrozenRemoteCloseTarget): void {
-    this.forgetDisplayedRoster(); // the confirmation replaces the roster
+    this.roster.forgetDrawn(); // the confirmation replaces the roster
     this.remoteCloseTarget = target; // frozen: later navigation never retargets
     this.remoteCloseGeneration += 1;
     this.remoteCloseNotice = undefined;
@@ -8553,10 +5278,10 @@ export class SidebarController {
    * quit action is emitted immediately; no other key path quits the host.
    */
   private activateQuit(): void {
-    this.cancelRowResume();
-    const hasLive = this.rowStore.some(requiresQuitConfirmation);
+    this.roster.cancelRecovery();
+    const hasLive = this.roster.items.some(requiresQuitConfirmation);
     if (hasLive) {
-      this.forgetDisplayedRoster(); // the confirmation replaces the roster
+      this.roster.forgetDrawn(); // the confirmation replaces the roster
       this._focus = "confirm";
       return;
     }
@@ -8786,6 +5511,11 @@ export class SidebarController {
     }, this.createSavedQueryInput);
   }
 
+  /** The hosts of the canonical snapshot; none before any network snapshot. */
+  private get peerHosts(): readonly PeerUiHost[] {
+    return this.peerUiSnapshot?.hosts ?? [];
+  }
+
   /** The destinations a Saved Host choice may name; undefined before any network snapshot. */
   private savedDestinations(): readonly SavedDestination[] | undefined {
     const snapshot = this.peerUiSnapshot;
@@ -8809,7 +5539,7 @@ export class SidebarController {
         this.pendingRename = undefined;
         this.pendingShortcutSave = undefined;
         this.formError = undefined;
-        this.noticeError = undefined;
+        this.roster.clearNotice();
         this._focus = "form";
         return;
       case "delete":
@@ -8826,7 +5556,7 @@ export class SidebarController {
         this._focus = "sidebar";
         return;
       case "opened-local":
-        this.leaveSavedPickerForMain(() => this.acceptCompletedRow(next.id));
+        this.leaveSavedPickerForMain(() => this.roster.choose(next.id));
         this.emit({ type: "select", id: next.id });
         return;
       case "opened-remote":
@@ -8877,7 +5607,7 @@ export class SidebarController {
   }
 
   private openNewForm(): void {
-    this.forgetDisplayedRoster(); // narrow layouts overlay the roster
+    this.roster.forgetDrawn(); // narrow layouts overlay the roster
     this.disposeFormField();
     this.formKind = "new";
     this.editTarget = undefined;
@@ -10248,9 +6978,9 @@ export class SidebarController {
     if (this.editDraft !== submission.name) return false;
     const field = this.formField;
     if (field === undefined || field.getValue() !== submission.name) return false;
-    const selected = this.currentEntry()?.remote;
+    const selected = this.roster.highlightedRemote;
     return selected?.hostId === target.hostId && selected.hostRunId === target.hostRunId
-      && selected.row.id === target.rowId && this.remoteEditRowStillProjected(target);
+      && selected.row.id === target.rowId && isRemotePiNameTargetCurrent(this.peerHosts, target);
   }
 
   /** Last-instant proof that this pending Codex draft still owns its exact selection. */
@@ -10267,9 +6997,9 @@ export class SidebarController {
     if (this.editDraft !== submission.name) return false;
     const field = this.formField;
     if (field === undefined || field.getValue() !== submission.name) return false;
-    const selected = this.currentEntry()?.remote;
+    const selected = this.roster.highlightedRemote;
     return selected?.hostId === target.hostId && selected.hostRunId === target.hostRunId
-      && selected.row.id === target.rowId && this.remoteNativeEditRowStillProjected(target);
+      && selected.row.id === target.rowId && isRemoteNativeNameTargetCurrent(this.peerHosts, target);
   }
 
   // --- Settings: ONE grouped entry whose submenus reuse the existing panes. ---
@@ -10277,113 +7007,6 @@ export class SidebarController {
   /** One palette role's complete SGR sequence for the current appearance. */
   private paint(role: SidebarThemeRole): string {
     return `\x1b[${this.palette[role]}m`;
-  }
-
-  /**
-   * The truthful status text with the harness name and each semantic VALUE
-   * painted independently. The `input ` label word, the generic `agent ` label,
-   * the space after a harness name, and the separator are emitted with no
-   * generated sequence of their own, so they read in the pane canvas foreground
-   * the row wrapper restores after every generated reset. Only finite palette
-   * roles add colour.
-   *
-   * The plaintext is `cardStatusText`, with one exception (#1132): when the row,
-   * two-cell marker included, would not fit `cols` and its label is longer than
-   * the generic one, the separator gives up its leading space. A `Claude` row's
-   * text after the label then starts at the same cell as an `agent` row's.
-   */
-  private cardStatusRuns(item: SessionStatusFacts, cols: number): string {
-    const segments = cardStatusSegments(item);
-    const reclaim = (segments[0]?.label.length ?? 0) > GENERIC_AGENT_LABEL.length
-      && 2 + visibleWidth(cardStatusText(item)) > cols;
-    return segments
-      .map((segment) => {
-        const label = segment.labelRole === undefined
-          ? segment.label
-          : `${this.paint(segment.labelRole)}${segment.label.trimEnd()}\x1b[0m `;
-        return segment.role === null
-          ? `${label}${segment.value}`
-          : `${label}${this.paint(segment.role)}${segment.value}\x1b[0m`;
-      })
-      .join(reclaim ? "| " : " | ");
-  }
-
-  /**
-   * The same honest count facts as `cardBackgroundText`, with ONLY the VALUE
-   * painted. The `bg tasks ` / `shells ` labels and the ` | ` separator carry no
-   * generated sequence of their own; an observed number takes its activity band,
-   * an `unknown` value the shared dim `statusUnknown` role, and a declared
-   * not-applicable word stays on the neutral canvas. Stripping the finite palette
-   * sequences reproduces `cardBackgroundText` byte for byte.
-   */
-  private cardBackgroundRuns(item: SessionStatusFacts): string {
-    return cardBackgroundSegments(item)
-      .map((segment) => segment.role === null
-        ? `${segment.label}${segment.value}`
-        : `${segment.label}${this.paint(segment.role)}${segment.value}\x1b[0m`)
-      .join(" | ");
-  }
-
-  /**
-   * The count row's leading spacer. The two-cell indent is presentation, not a
-   * fixed field: when the pane leaves less room (for example the scrollbar lane
-   * reserves one column), keep the complete labelled row in the available text
-   * columns by reducing only that blank prefix. It never removes a label or
-   * value, wraps the row, or alters the count text itself.
-   */
-  private cardBackgroundLine(item: SessionStatusFacts, cols: number): string {
-    const text = this.cardBackgroundRuns(item);
-    // Only the production wide list widths adapt: 35 without the lane and 34
-    // with it. Narrow overlay panes keep the existing two-cell marker and
-    // ellipsis behavior rather than moving the count row into the activity shape.
-    const indent = cols >= 34 ? Math.min(2, Math.max(0, cols - visibleWidth(text))) : 2;
-    return `${" ".repeat(indent)}${text}`;
-  }
-
-  /**
-   * #822: the card's callback line, directly under the background counts and at
-   * their indent, or nothing when the row has no such state. The `callbacks ` label
-   * stays on the neutral canvas like every card label; only the value takes the
-   * same `statusError` role as `error` and a 7+ activity count. A pause the user
-   * chose (#1060) is not a fault, so its value takes the quiet `statusIdle` role.
-   */
-  private cardCallbackLine(value: unknown, cols: number): string | undefined {
-    const state = callbackDeliveryOf(value);
-    if (state === undefined) return undefined;
-    return wrapRow(`  callbacks ${this.paint(state.state === "paused" ? "statusIdle" : "statusError")}${nativeCallbackDeliveryCardValue(state)}\x1b[0m`, cols);
-  }
-
-  /**
-   * #912: the flagged row's dedicated Retry affordance row, or nothing for every
-   * row Main did not flag. The literal word `Retry` leads so a narrow pane's
-   * truncation can never hide the offer, and the row's own first activity line —
-   * the bounded failure reason Main already put on the row — is appended only
-   * when the card is collapsed and would otherwise draw no reason at all, so the
-   * reason is stated exactly once at every expansion. It is one row of pure item
-   * state: a pending request, a notice, or a focus change never changes it.
-   */
-  private cardRetryLines(item: SidebarItem, cols: number): string[] {
-    if (!offersNativeRowRetry(item)) return [];
-    const lines = [wrapRow(nativeRowRecoveryWords(item).affordance, cols)];
-    // A collapsed card draws no activity rows, so the failure reason this action
-    // acts on gets its OWN bounded row: a narrow pane may truncate either row,
-    // but the action label can never consume the reason.
-    const reason = this.collapsedItemIds.has(item.id) ? rowFailureReason(item) : undefined;
-    if (reason !== undefined) {
-      lines.push(item.unavailable === true
-        ? renderNativeRestoreFailure(reason, cols, "  ")
-        : wrapRow(`  ${sanitizeBounded(reason, ACTIVITY_INPUT_MAX_CODEPOINTS)}`, cols));
-    }
-    return lines;
-  }
-
-  /**
-   * One painted scrollbar cell: a single terminal column carrying exactly one
-   * generated role sequence between explicit resets, so it composes with the
-   * row it is appended to and never leaks a style past its own cell.
-   */
-  private scrollbarCell(glyph: string, role: SidebarThemeRole): string {
-    return `\x1b[0m${this.paint(role)}${glyph}\x1b[0m`;
   }
 
   /**
@@ -10597,7 +7220,7 @@ export class SidebarController {
       scroll: 0,
     };
     this.formError = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this._focus = "form";
     this.requestHostResourcesRefresh();
     this.onInvalidate?.();
@@ -10881,7 +7504,7 @@ export class SidebarController {
       this.hostResourcesPickerActive = false;
       this.abortReviewSettings();
     }
-    this.forgetDisplayedRoster();
+    this.roster.forgetDrawn();
     this.disposeFormField();
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
@@ -10905,7 +7528,7 @@ export class SidebarController {
       scroll: 0,
     };
     this.formError = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this._focus = "form";
     this.onInvalidate?.();
     this.startHostResourcesTransaction();
@@ -11005,7 +7628,7 @@ export class SidebarController {
       this._visible = true;
       this.emit({ type: "visibility", visible: true });
     }
-    this.forgetDisplayedRoster();
+    this.roster.forgetDrawn();
     this.disposeFormField();
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
@@ -11019,7 +7642,7 @@ export class SidebarController {
     this.formKind = "settings";
     this.formError = undefined;
     this.settingsReturnNotice = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this._focus = "form";
     this.onInvalidate?.();
   }
@@ -11395,8 +8018,8 @@ export class SidebarController {
    * flight), during a streaming paste, or while a leave confirmation is already up acts
    * on nothing.
    */
-  private leaveReviewSettingsForRosterClick(clicked: SidebarEntry): boolean {
-    if (clicked.kind === "settings") return true;
+  private leaveReviewSettingsForRosterClick(clicked: RosterTarget): boolean {
+    if (clicked.entry.kind === "settings") return true;
     const session = this.reviewSettingsSession;
     if (session === undefined || session.closed) return false;
     if (session.leave !== undefined) return true;
@@ -11406,7 +8029,7 @@ export class SidebarController {
     if (this.formPasteActive) return false;
     if (!this.reviewSettingsHasUnsavedChanges(session)) {
       this.closeReviewSettingsForRosterLeave();
-      return this.activateClickedRosterEntry(clicked);
+      return this.roster.activate(clicked);
     }
     const ui = session.ui;
     if (ui === undefined) return false;
@@ -11429,10 +8052,9 @@ export class SidebarController {
    * {@link finishReviewSettingsLeave} has re-proved the leave and either
    * committed or refused it.
    */
-  private openReviewSettingsLeave(session: ReviewSettingsSession, ui: UiContext, clicked: SidebarEntry): void {
+  private openReviewSettingsLeave(session: ReviewSettingsSession, ui: UiContext, clicked: RosterTarget): void {
     const leave: ReviewSettingsLeave = {
       clicked,
-      rosterSignature: this.rosterSignature(),
       screen: session.screen,
       text: session.text,
       notices: session.noticesSinceScreen,
@@ -11541,16 +8163,13 @@ export class SidebarController {
     const accepted = yes && leave.accepted;
     const current = accepted && !session.closed && this.reviewSettingsSession === session
       && this._visible && this._focus === "form" && this.formKind === "review-settings";
-    const target = current ? this.entries.find((entry) => entry.key === leave.clicked.key) : undefined;
-    const valid = target !== undefined && sameSidebarEntry(target, leave.clicked)
-      && (leave.clicked.kind !== "remote" || this.rosterSignature() === leave.rosterSignature);
-    if (!valid) {
+    if (!current || !this.roster.stillNames(leave.clicked)) {
       this.restoreReviewSettingsLeave(session, leave, "view");
       return;
     }
     this.restoreReviewSettingsLeave(session, leave, "close");
     this.closeReviewSettingsForRosterLeave();
-    this.activateClickedRosterEntry(leave.clicked);
+    this.roster.activate(leave.clicked);
   }
 
   /** The sidebar's in-pane custom-screen host: ONE screen at a time, rendered by this pane. */
@@ -12959,7 +9578,7 @@ export class SidebarController {
   }
 
   private openHostShortcutForm(): void {
-    this.forgetDisplayedRoster();
+    this.roster.forgetDrawn();
     this.disposeFormField();
     this.pendingCreate = undefined;
     this.pendingRename = undefined;
@@ -12968,7 +9587,7 @@ export class SidebarController {
     this.editTarget = undefined;
     this.shortcutPane.load(this.configuredShortcuts);
     this.formError = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this._focus = "form";
     this.createFormField(this.shortcutPane.activeValue);
   }
@@ -13056,11 +9675,11 @@ export class SidebarController {
   private openLoggingForm(): void {
     const saved = this.loggingSettings;
     if (saved === undefined) return;
-    this.forgetDisplayedRoster();
+    this.roster.forgetDrawn();
     this.disposeFormField();
     this.formKind = "logging";
     this.formError = undefined;
-    this.noticeError = undefined;
+    this.roster.clearNotice();
     this._focus = "form";
     this.loggingPane.open(saved);
   }
@@ -13543,9 +10162,9 @@ export class SidebarController {
   private submitRenameOnPeer(name: string): void {
     const target = this.editTarget;
     if (target === undefined || target.kind !== "remote") return;
-    const selected = this.currentEntry()?.remote;
+    const selected = this.roster.highlightedRemote;
     if (selected?.hostId !== target.hostId || selected.hostRunId !== target.hostRunId
-      || selected.row.id !== target.rowId || !this.remoteEditRowStillProjected(target)) {
+      || selected.row.id !== target.rowId || !isRemotePiNameTargetCurrent(this.peerHosts, target)) {
       this.formError = REMOTE_EDIT_CHANGED_NOTICE;
       this.createFormField(name);
       return;
@@ -13587,9 +10206,9 @@ export class SidebarController {
   private submitCodexRenameOnPeer(name: string): void {
     const target = this.editTarget;
     if (target?.kind !== "remote-codex") return;
-    const selected = this.currentEntry()?.remote;
+    const selected = this.roster.highlightedRemote;
     if (target.retired || selected?.hostId !== target.hostId || selected.hostRunId !== target.hostRunId
-      || selected.row.id !== target.rowId || !this.remoteNativeEditRowStillProjected(target)) {
+      || selected.row.id !== target.rowId || !isRemoteNativeNameTargetCurrent(this.peerHosts, target)) {
       this.formError = REMOTE_EDIT_CHANGED_NOTICE;
       this.createFormField(name);
       return;
@@ -13877,7 +10496,7 @@ export class SidebarController {
         this.closePeerFieldForm();
         return;
       case "dialog":
-        this.forgetDisplayedRoster(); // the confirmation replaces the pane
+        this.roster.forgetDrawn(); // the confirmation replaces the pane
         this.disposeFormField();
         this.pendingCreate = undefined;
         this.pendingRename = undefined;
@@ -13960,10 +10579,6 @@ export class SidebarController {
     return { lines: pane.lines, cursor: pane.cursor };
   }
 
-  private relayMarker(): string {
-    return `${this.paint("secondary")}~\x1b[0m`;
-  }
-
   /**
    * A confirmation frame: painted header, plain body, blank padding, and hints
    * on the bottom rows. Callers check beforehand that every line fits.
@@ -13992,7 +10607,7 @@ export class SidebarController {
     if (!this._visible) {
       return;
     }
-    this.forgetDisplayedRoster();
+    this.roster.forgetDrawn();
     // A hidden pane cannot hold an open stop confirmation or remote close.
     this.confirmPurpose = "quit";
     this.stopRemoveTargetId = undefined;
@@ -14050,287 +10665,6 @@ export class SidebarController {
     this.onAction?.(action);
   }
 
-  // --- Entry bookkeeping. ---
-
-  private rebuildEntries(): void {
-    const selectedBefore = this.currentEntry()?.remote;
-    this.entries = [
-      ...this.applySessionOrder([
-        ...this.rowStore.map(
-          (item): SidebarEntry => ({ key: ITEM_KEY_PREFIX + item.id, kind: "item", item }),
-        ),
-        // Remote cards are a display projection of the SAME attached peer
-        // snapshot the Network pane renders. Local rows keep their existing order
-        // and the projection preserves the DTO's host order and each host's own
-        // row order: no sorting, deduplication, cache, or new authority.
-        ...this.projectRemoteEntries(),
-      ]),
-      // Non-session rows keep their existing relative order AFTER every session
-      // card, whatever the session order is: they are never reordered, grouped,
-      // or moved by a move mode, a drag, or Main's order view.
-      ...(this.diagnosticsWarning === undefined
-        ? []
-        : [{ key: ENTRY_DIAGNOSTICS_KEY, kind: "diagnostics" as const, warning: this.diagnosticsWarning }]),
-      { key: ENTRY_SAVED_KEY, kind: "saved" },
-      { key: ENTRY_NEW_KEY, kind: "new" },
-      // ONE grouped Settings entry (#613): Theme, Network, and Host shortcuts
-      // are its submenus, so no independent top-level Network or Host
-      // shortcuts row exists any more. It appears exactly when at least one of
-      // the entry points it would offer is available under its EXISTING
-      // authority — the attached peer snapshot for Network, the canonical
-      // native agent directory for Theme and Host shortcuts — and nothing else
-      // decides its presence. It sits between New session and Quit host, so the
-      // destructive host action stays the LAST row.
-      ...(this.settingsEntryAvailable()
-        ? [{ key: ENTRY_SETTINGS_KEY, kind: "settings" as const }]
-        : []),
-      { key: ENTRY_QUIT_KEY, kind: "quit" },
-    ];
-    this.followRecoveredRemoteSelection(selectedBefore);
-    this.pruneVanishedRemoteSelection();
-    this.pruneRemoteExpansionMemory();
-    this.reconcileSessionMove();
-  }
-
-  /**
-   * #922: an owner that reopens a session replaces its row id but keeps its slot,
-   * so a highlight on that card stays on it, retries included. Only the highlight
-   * moves: activation still needs the card as it was last drawn.
-   */
-  private followRecoveredRemoteSelection(before: SidebarRemoteEntry | undefined): void {
-    const slot = before?.row.rosterSlotId;
-    if (before === undefined || slot === undefined || this.selectedEntryKey === undefined
-      || before.row.hasLiveProcess === true
-      || this.entries.some((entry) => entry.key === this.selectedEntryKey)) return;
-    const matches = this.entries.filter((entry) => entry.remote?.hostId === before.hostId
-      && entry.remote.hostRunId === before.hostRunId && entry.remote.row.rosterSlotId === slot);
-    if (matches.length === 1) this.selectedEntryKey = matches[0]!.key;
-  }
-
-  /**
-   * Projects Main's read-only order view onto the session cards this rebuild
-   * already derived. The callback names runtime identities, never slots: named
-   * identities that have a card are placed in the callback's order, identities
-   * it names without a card add nothing (a card is never invented), and cards it
-   * does not name — a first-observed row, a card whose owner run changed — keep
-   * their existing source order after the named ones. Nothing is stored, so a
-   * later rebuild re-derives the same order from the same callback.
-   */
-  private applySessionOrder(sessions: SidebarEntry[]): SidebarEntry[] {
-    const view = this.readSessionOrderView();
-    if (view.length === 0) return sessions;
-    const byOwner = new Map<string, SidebarEntry>();
-    for (const entry of sessions) {
-      const owner = ownerKeyForSessionEntry(entry);
-      if (owner === undefined) continue;
-      const key = sessionOrderKey(owner);
-      if (!byOwner.has(key)) byOwner.set(key, entry);
-    }
-    const ordered: SidebarEntry[] = [];
-    const placed = new Set<string>();
-    for (const owner of view) {
-      const entry = byOwner.get(sessionOrderKey(owner));
-      if (entry === undefined || placed.has(entry.key)) continue;
-      placed.add(entry.key);
-      ordered.push(entry);
-    }
-    for (const entry of sessions) {
-      if (!placed.has(entry.key)) ordered.push(entry);
-    }
-    return ordered;
-  }
-
-  /** One defensive read of Main's order view; anything unusable means "no reordering". */
-  private readSessionOrderView(): readonly SidebarMainOwnerKey[] {
-    const getter = this.getSessionOrder;
-    if (getter === undefined) return [];
-    let value: unknown;
-    try {
-      value = getter();
-    } catch {
-      // A failing host view is not permission to invent an order: the existing
-      // source order stands, and no state is written.
-      return [];
-    }
-    if (!Array.isArray(value)) return [];
-    const keys: SidebarMainOwnerKey[] = [];
-    try {
-      for (const candidate of value) {
-        const owner = normalizeSessionOrderKey(candidate);
-        if (owner !== undefined) keys.push(owner);
-      }
-    } catch {
-      // The view must never be able to break a rebuild or partially reorder it.
-      return [];
-    }
-    return keys;
-  }
-
-  /**
-   * A live move preview survives display-only roster updates and retires the
-   * moment the roster's session membership or any owner run changes: a card was
-   * added, removed, or replaced anywhere, not only on either move side. The
-   * committed order (re-derived from Main's view) is never touched by this, and
-   * nothing is emitted. A pending press that has not started a preview is
-   * retired by the same baseline check.
-   */
-  private reconcileSessionMove(): void {
-    const move = this.sessionMove;
-    const pointer = this.sessionPointer;
-    if (move !== undefined && !this.sessionMembershipMatches(move.membershipBaseline)) {
-      this.clearSessionMoveState();
-      this.cancelSessionPointer();
-      return;
-    }
-    if (pointer !== undefined && !this.sessionMembershipMatches(pointer.membershipBaseline)) {
-      this.cancelSessionPointer();
-      return;
-    }
-    if (move === undefined) return;
-    if (this.liveSessionEntryForKey(move.sourceKey, move.sourceOrderKey) === undefined) {
-      this.clearSessionMoveState();
-      return;
-    }
-    if (move.targetKey !== undefined
-      && this.liveSessionEntryForKey(move.targetKey, move.targetOrderKey) === undefined) {
-      // Only the previewed position is retired; the interaction itself stays, so
-      // the operator picks a new destination instead of losing the move.
-      move.targetKey = undefined;
-      move.targetOrderKey = undefined;
-      move.placement = undefined;
-      move.endDrop = false;
-    }
-  }
-
-  /**
-   * Collision-safe signature of the session cards this rebuild produced. It is
-   * only compared with a transient move baseline; it never stores an order and
-   * never becomes a second roster.
-   */
-  private sessionMembershipSignature(): string {
-    const keys: string[] = [];
-    for (const entry of this.entries) {
-      const owner = ownerKeyForSessionEntry(entry);
-      if (owner !== undefined) keys.push(sessionOrderKey(owner));
-    }
-    keys.sort();
-    return keys.map((key) => `${key.length}:${key}`).join("");
-  }
-
-  /** True only while the roster still has exactly the baseline members and runs. */
-  private sessionMembershipMatches(baseline: string): boolean {
-    return this.sessionMembershipSignature() === baseline;
-  }
-
-  /** The live session card one frozen move side still names, or undefined. */
-  private liveSessionEntryForKey(key: string | undefined, orderKey: string | undefined): SidebarEntry | undefined {
-    if (key === undefined || orderKey === undefined) return undefined;
-    const entry = this.entries.find((candidate) => candidate.key === key);
-    if (!isSessionRosterEntry(entry)) return undefined;
-    const owner = ownerKeyForSessionEntry(entry);
-    if (owner === undefined || sessionOrderKey(owner) !== orderKey) return undefined;
-    return entry;
-  }
-
-  /**
-   * One typed card per observed remote roster row. `rows: null` means "no
-   * complete observation" and contributes no cards at all; a `stale` host
-   * projection is marked stale rather than refreshed, reconnected, or guessed.
-   * This derives every rebuild from the existing snapshot and keeps no second
-   * authoritative row store.
-   */
-  private projectRemoteEntries(): SidebarEntry[] {
-    const snapshot = this.peerUiSnapshot;
-    if (snapshot === undefined) return [];
-    const entries: SidebarEntry[] = [];
-    for (const host of snapshot.hosts ?? []) {
-      const rows = host.roster.rows;
-      if (rows === null) continue;
-      const rosterState: "current" | "stale" = host.roster.state === "stale" ? "stale" : "current";
-      const hostRunId = peerHostRosterRunId(host);
-      for (const row of rows) {
-        entries.push({
-          key: remoteRosterEntryKey(host.id, row.id),
-          kind: "remote",
-          remote: {
-            hostId: host.id,
-            hostLabel: host.label,
-            hostRunId,
-            rosterState,
-            row,
-            ...(host.relayLabel === undefined ? {} : { relayLabel: host.relayLabel }),
-            ...(host.roster.backendReported === false ? { backendReported: false } : {}),
-          },
-        });
-      }
-    }
-    return entries;
-  }
-
-  /**
-   * A remote card that a metadata update removed or replaced loses only the
-   * left highlight. Focus, visibility, an open pane/draft, Main's actual
-   * content owner, and every local row are untouched, and nothing is
-   * retargeted to whatever now happens to sit near the old position.
-   */
-  private pruneVanishedRemoteSelection(): void {
-    const key = this.selectedEntryKey;
-    if (key === undefined || !key.startsWith(REMOTE_ENTRY_KEY_PREFIX)) return;
-    if (this.entries.some((entry) => entry.key === key)) return;
-    this.selectedEntryKey = undefined;
-  }
-
-  /** Keeps per-card expansion memory bounded to the currently projected cards. */
-  private pruneRemoteExpansionMemory(): void {
-    if (this.collapsedRemoteEntryKeys.size === 0) return;
-    const live = new Set(
-      this.entries.filter((entry) => entry.kind === "remote").map((entry) => entry.key),
-    );
-    for (const key of [...this.collapsedRemoteEntryKeys]) {
-      if (!live.has(key)) this.collapsedRemoteEntryKeys.delete(key);
-    }
-  }
-
-  private findItemEntry(id: string): SidebarEntry | undefined {
-    return this.entries.find(
-      (entry) => entry.kind === "item" && entry.item !== undefined && entry.item.id === id,
-    );
-  }
-
-  /**
-   * Whether the `e edit name` hint applies to the current highlight. Local rows
-   * and every non-remote highlight keep their existing behavior; a REMOTE
-   * highlight shows the hint when a name edit could actually be requested for that
-   * drawn card, on either of its two independent lanes: a Pi rename (current
-   * observation, exact owner run, connected owner that reports rename support, and
-   * an observed native tuple), a proved Codex selection with negotiated support,
-   * or read-only Claude Edit. All require the current observation and exact owner run. An ineligible card shows no affordance it cannot honor. A remembered native
-   * placeholder is the local case of the same rule: `E` there would only refuse, so
-   * the hint is not drawn for it (issue #277).
-   */
-  private editHintAppliesToHighlight(): boolean {
-    const entry = this.currentEntry();
-    if (entry === undefined || entry.kind !== "remote") {
-      // A remembered native placeholder is not a session this Edit can open,
-      // so it advertises no naming affordance it would refuse (issue #277).
-      const item = entry?.kind === "item" ? entry.item : undefined;
-      return !(item !== undefined && isNativeCliBackend(item.backend) && item.unavailable === true);
-    }
-    const remote = entry.remote;
-    if (remote === undefined) return false;
-    if (remote.rosterState !== "current") return false;
-    if (typeof remote.hostRunId !== "string" || remote.hostRunId.length === 0) return false;
-    if (isNativeCliBackend(remote.row.backend)) {
-      return this.remoteNativeEditRowStillProjected({
-        hostId: remote.hostId, hostRunId: remote.hostRunId, rowId: remote.row.id,
-        backend: remote.row.backend,
-        ...(remote.row.nativeNameSelection === undefined ? {} : { nativeNameSelection: remote.row.nativeNameSelection }),
-      });
-    }
-    if (remote.row.nativeSession === null) return false;
-    return this.remoteRenameHost(remote.hostId, remote.hostRunId) !== undefined;
-  }
-
   // --- Rendering. ---
 
   private renderTooSmall(cols: number, rows: number): { lines: string[]; tooSmall: true } {
@@ -14340,636 +10674,6 @@ export class SidebarController {
       lines.push("");
     }
     return { lines, tooSmall: true };
-  }
-
-  /**
-   * The Sessions title. With remote cards in the roster it also shows a total:
-   * local sessions plus remote ones not marked `[stale]`. It counts every entry,
-   * not the drawn window. A pane too narrow for the total keeps the local count.
-   */
-  private rosterHeader(cols: number): string {
-    const local = this.rowStore.length;
-    const localOnly = ` Sessions (${local}) `;
-    const remotes = this.entries.filter((entry) => entry.kind === "remote");
-    if (remotes.length === 0) return localOnly;
-    const total = local + remotes.filter((entry) => entry.remote?.rosterState === "current").length;
-    const header = ` Sessions (${local} local, ${total} total) `;
-    return visibleWidth(header) <= cols ? header : localOnly;
-  }
-
-  private renderRosterPane(cols: number, rows: number): { lines: string[] } {
-    const header = this.rosterHeader(cols);
-    // While the keyboard move mode owns the roster its hints replace the row
-    // actions it deliberately does not act on, so the operator always sees what
-    // the keys in front of them do. Nothing else about the pane changes.
-    const moveHints = this.sessionMoveMode;
-    let noticeLines = this.noticeError === undefined
-      ? []
-      : wrapHintLines([`! ${this.noticeError}`], cols);
-    // #912: a notice that cannot be word-wrapped at this width (a single word
-    // wider than the pane) must not hide the flagged Retry card that reported
-    // it. The exception is limited to the notice `failRowResume` set for THIS
-    // highlighted row's Retry: the tag carries that row id and is cleared by any
-    // other notice, so an unrelated notice — a host error, or another row's
-    // failure — keeps its existing fallback exactly. The notice stays in state,
-    // the complete-card requirement below still decides what is drawn, and a
-    // pane that fits nothing is still the truthful too-small message.
-    const retryFailureNotice = this.retryFailureNotice;
-    const highlightedRetryItem = this.currentEntry()?.item;
-    if (noticeLines === undefined && retryFailureNotice !== undefined
-      && highlightedRetryItem !== undefined
-      && offersNativeRowRetry(highlightedRetryItem)
-      && highlightedRetryItem.id === retryFailureNotice.rowId) {
-      noticeLines = [];
-    }
-    // The pending-consent band is reserved ABOVE the scrolling list, so a later
-    // selected row can never scroll it out of view. It is the same bounded,
-    // notification-only presentation as renderPeerAlert: no confirmation
-    // control, no authority, and no focus/selection change.
-    const alertLines = this.peerAlertLines(cols, PEER_CONSENT_ALERT_ROWS);
-    // One wrapped hint line, with the move key advertised in its own segment
-    // when that is affordable (below). The move segment sits with the other
-    // row-target actions so it never reorders or displaces another hint.
-    const ordinaryFooter = (withMoveKey: boolean) => [
-      `${this.toggleLabel} toggle`,
-      "enter open",
-      // An ineligible card shows no Edit affordance it cannot honour.
-      ...(this._focus === "sidebar" && this.editHintAppliesToHighlight() ? ["e edit name"] : []),
-      ...(this._focus === "sidebar"
-        ? ["d stop/remove"]
-        : []),
-      ...(withMoveKey ? ["m move"] : []),
-      "esc hide",
-      "q quit",
-      ...(this._focus === "sidebar" && this.hasExpandableCards() ? ["space expand"] : []),
-      // The configured return chord focuses the existing Main owner (roster-only);
-      // it never activates the highlighted row. Shown only while the roster
-      // owns focus, where the key actually acts.
-      ...(this._focus === "sidebar" ? [`${this.returnToMainLabel.toLowerCase()} main`] : []),
-    ];
-    let footerLines = wrapHintLines(
-      moveHints
-        ? [
-            `${this.toggleLabel} toggle`,
-            "up/down place",
-            "enter drop",
-            "esc cancel",
-            ...(this._focus === "sidebar" ? [`${this.returnToMainLabel.toLowerCase()} main`] : []),
-          ]
-        : ordinaryFooter(false),
-      cols,
-    );
-    // `m`/`M` is advertised while the roster owns focus and the list really
-    // holds a movable session card, exactly like the edit, stop/remove, and
-    // expansion hints are. It is width- and height-safe on drawn geometry, not
-    // on roster size: when the extra segment wraps into no additional row the
-    // footer costs nothing at all, so an overflowing roster keeps its
-    // affordance; when it does add rows, they are taken only while the smaller
-    // list window still shows the highlighted entry COMPLETELY and still holds
-    // at least one entry row. The hint therefore never clips the card the
-    // operator is looking at, never drops the highlighted entry below the
-    // complete-card requirement, and never turns a showing pane into the
-    // truthful too-small message (which a pane too narrow for the wrapped hints
-    // still uses instead of a partial one).
-    if (!moveHints && footerLines !== undefined && noticeLines !== undefined
-      && this._focus === "sidebar" && this.hasMovableSessions()) {
-      const withMoveKey = wrapHintLines(ordinaryFooter(true), cols);
-      if (withMoveKey !== undefined) {
-        const listRowsWithMoveKey = rows - 1 - alertLines.length - noticeLines.length
-          - withMoveKey.length;
-        const highlightedHeight = this.entryHeight(this.currentEntry());
-        if (withMoveKey.length <= footerLines.length
-          || (listRowsWithMoveKey >= 1 && listRowsWithMoveKey >= highlightedHeight)) {
-          footerLines = withMoveKey;
-        }
-      }
-    }
-    if (footerLines === undefined || noticeLines === undefined || visibleWidth(header) > cols) {
-      return this.renderRosterTooSmall(cols, rows);
-    }
-    let listRows = rows - 1 - alertLines.length - noticeLines.length - footerLines.length;
-    // The entries THIS render draws: the committed order with at most one
-    // unfinished move applied as a pure projection. The committed list, Main's
-    // order view, and every action identity stay untouched by it.
-    const rosterEntries = this.previewRosterEntries();
-    const move = this.sessionMove;
-    // The card being moved is marked as soon as a move exists, so entering the
-    // keyboard move mode names its source BEFORE any destination is previewed.
-    // A pointer press alone (no motion, no preview) is still an ordinary click
-    // and marks nothing.
-    const movingKey = move !== undefined && (this.sessionMoveMode || move.targetKey !== undefined)
-      ? move.sourceKey
-      : undefined;
-    // The destination card marks which side of IT the moved card lands on. An
-    // end-of-list drop has no destination-card marker: it marks its own blank
-    // row instead (below), and a move onto itself marks nothing.
-    const insertionTargetKey = move !== undefined && !move.endDrop
-      && move.targetKey !== undefined && move.placement !== undefined
-      && move.targetKey !== move.sourceKey
-      ? move.targetKey
-      : undefined;
-    const selectedIndex = rosterEntries.findIndex((entry) => entry.key === this.selectedEntryKey);
-    const selectedHeight = selectedIndex >= 0 ? this.entryHeight(rosterEntries[selectedIndex]) : 1;
-    // #912: a flagged Retry card the pane already showed keeps its place when a
-    // bounded notice arrives after activation. When dropping ONLY that separate
-    // notice is what makes the COMPLETE card fit, the card — with its on-row
-    // affordance and reason — wins, and the notice is retained in state so it
-    // renders on the next frame that has room for both. Unflagged cards, the
-    // alert band, the footer, and the whole-card activation guard below are all
-    // unchanged: this never authorizes acting on a clipped card.
-    const selectedItem = rosterEntries[selectedIndex]?.item;
-    if (selectedItem !== undefined && offersNativeRowRetry(selectedItem)
-      && listRows < selectedHeight && listRows + noticeLines.length >= selectedHeight) {
-      listRows += noticeLines.length;
-      noticeLines = [];
-    }
-    // At least one entry row is required, and the highlighted entry (a local
-    // card is 3 or 5 rows, a remote card 4 or 6) must fit completely: a picker whose selected target is
-    // invisible or clipped would let Enter act on something not shown.
-    if (listRows < 1 || listRows < selectedHeight) {
-      return this.renderRosterTooSmall(cols, rows);
-    }
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    lines.push(...alertLines);
-    const top = this.scrollWindow(selectedIndex, listRows, rosterEntries, cols, rows);
-    const listStart = 1 + alertLines.length;
-    // The scrollbar (#613) describes THIS window and nothing else. Its range is
-    // the roster's own whole-card range: `totalHeight` is every entry's rows,
-    // and the largest representable offset is the cumulative entry rows BEFORE
-    // the last usable `listTop` the renderer's own tail rule lands on — never
-    // `totalHeight - listRows`, which would let the thumb point at a window the
-    // renderer refuses to draw. `offset` is the cumulative rows before the one
-    // viewport position. A list that fits, a window with no travel, or a track
-    // with no room produces `undefined`, and no bar is painted.
-    const bound = this.rosterUsableTopBound(rosterEntries, listRows);
-    let traversed = 0;
-    for (let index = 0; index < bound.lastTop; index += 1) traversed += this.entryHeight(rosterEntries[index]);
-    const maxOffset = traversed;
-    let currentOffset = 0;
-    for (let index = 0; index < top; index += 1) currentOffset += this.entryHeight(rosterEntries[index]);
-    const scrollbar = sidebarScrollbarGeometry(
-      cols - 1, listStart, listRows, bound.totalHeight, currentOffset, maxOffset,
-    );
-    // A held drag is bound to the content and range it was pressed against, not
-    // merely to the existence of a track (#613). A frame that added, removed,
-    // reordered, or resized an entry — or that painted a different track — retires
-    // the gesture HERE, on the render that changed the range, so Main's frame
-    // boundary restores the ordinary mouse reporting immediately instead of
-    // leaving the outer terminal in temporary drag reporting until the next mouse
-    // packet happens to arrive. Colours, the highlight, and the current window
-    // position are deliberately not part of the baseline, so an ordinary repaint
-    // or a live appearance change keeps the hold the operator still has.
-    if (scrollbar === undefined
-      || (this.scrollbarDrag !== undefined
-        && this.scrollbarDrag.baseline !== this.scrollbarDragBaseline(rosterEntries, scrollbar))) {
-      this.cancelScrollbarDrag();
-    }
-    // The last column belongs to the track whenever a track is painted, so the
-    // list's own fixed-height card/action rows are clipped to the remaining
-    // columns. Nothing else moves: the row budget, the footer, the entry
-    // heights, the entry order, and the usable range are exactly what they were,
-    // and no entry is hidden or capped to manufacture the overflow.
-    const listCols = scrollbar === undefined ? cols : cols - 1;
-    const listLines: string[] = [];
-    const displayed = new Map<string, number>();
-    const regions = new Map<string, DisplayedRosterRegion>();
-    let y = 0;
-    let lastDrawnSession: SidebarEntry | undefined;
-    for (let index = top; index < rosterEntries.length; index += 1) {
-      const entry = rosterEntries[index];
-      const entryLines = this.renderEntryLines(
-        entry,
-        index === selectedIndex,
-        listCols,
-        entry.key === movingKey,
-        entry.key === insertionTargetKey ? move?.placement : undefined,
-      );
-      // Only complete entries are drawn; a partially clipped card would
-      // misrepresent its status.
-      if (y + entryLines.length > listRows) {
-        break;
-      }
-      listLines.push(...entryLines);
-      displayed.set(entry.key, entryLines.length);
-      regions.set(entry.key, {
-        row: listStart + listLines.length - entryLines.length,
-        height: entryLines.length,
-        entry,
-      });
-      if (isSessionRosterEntry(entry)) lastDrawnSession = entry;
-      y += entryLines.length;
-    }
-    // A previewed end-of-list drop marks its own position in one row the window
-    // already leaves blank, directly under the drawn session cards. It is drawn
-    // only when the last drawn session card really is the end of the session
-    // list this render draws, so a remainder under a clipped non-final card of
-    // an overflowing window never claims to be the end. No row is added: the
-    // marker replaces blank padding, and the hit map keeps reporting that row
-    // as blank space rather than as an entry.
-    if (move !== undefined && move.endDrop && move.targetKey !== undefined
-      && move.sourceKey !== move.targetKey && lastDrawnSession !== undefined
-      && y < listRows
-      && sessionListTailKey(rosterEntries) === lastDrawnSession.key) {
-      listLines.push(wrapRow(INSERTION_MARKER_END, listCols));
-      y += 1;
-    }
-    if (scrollbar === undefined) {
-      lines.push(...listLines);
-    } else {
-      // The track spans the whole list window — the drawn cards and the blank
-      // remainder below them — and never a header, notice, or footer row. The
-      // thumb sits where this window's offset lands; while the operator holds
-      // it, the same cell is drawn with the block glyph, which is the only
-      // "active" state the drag needs (no hover tracking anywhere).
-      while (listLines.length < listRows) listLines.push(wrapRow("", listCols));
-      const thumbStart = scrollbar.thumbTop - scrollbar.trackTop;
-      for (let row = 0; row < listRows; row += 1) {
-        const inThumb = row >= thumbStart && row < thumbStart + scrollbar.thumbHeight;
-        lines.push(listLines[row] + (inThumb
-          ? this.scrollbarCell(this.scrollbarDragActive
-            ? SCROLLBAR_ACTIVE_THUMB_GLYPH
-            : SCROLLBAR_THUMB_GLYPH, "scrollbarThumb")
-          : this.scrollbarCell(SCROLLBAR_TRACK_GLYPH, "scrollbarTrack")));
-      }
-    }
-    this.displayedRoster = {
-      signature: this.rosterSignature(),
-      heights: displayed,
-      regions,
-      cols,
-      rows,
-      listRows,
-      focus: this._focus,
-      selectedKey: this.selectedEntryKey,
-      selectedIndex,
-      listStart,
-      listTop: top,
-      scrollbar,
-    };
-    for (const noticeLine of noticeLines) {
-      lines.push(wrapRow(noticeLine, cols, this.paint("notice")));
-    }
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const footerLine of footerLines) {
-      lines.push(wrapRow(footerLine, cols, this.paint("hint")));
-    }
-    return { lines };
-  }
-
-  /**
-   * Too-small roster fallback: no entry is displayed (the hit map stays empty,
-   * so no roster target can act), but a pending request keeps its bounded,
-   * notification-only presentation instead of vanishing behind a generic
-   * message. With nothing pending the legacy too-small message is unchanged.
-   */
-  private renderRosterTooSmall(cols: number, rows: number): { lines: string[] } {
-    // No entry row and therefore no painted track exists at this geometry, so no
-    // lane gesture may survive into it: the drag ends on the render that drew the
-    // fallback, not on the next mouse packet.
-    this.cancelScrollbarDrag();
-    this.displayedRoster = {
-      signature: this.rosterSignature(),
-      heights: new Map(),
-      regions: new Map(),
-      cols,
-      rows,
-      // Nothing was showable, so no entry-row window exists at this geometry.
-      listRows: 0,
-      focus: this._focus,
-      selectedKey: undefined,
-      selectedIndex: -1,
-      listStart: 0,
-      listTop: 0,
-      // Nothing was drawn, so no track exists to press.
-      scrollbar: undefined,
-    };
-    const alertLines = this.peerAlertLines(cols, rows);
-    return alertLines.length === 0 ? this.renderTooSmall(cols, rows) : { lines: alertLines };
-  }
-
-  /**
-   * Variable-height scroll: keeps the complete highlighted entry inside the
-   * list window, moves the top only when needed, and pulls the window back
-   * up when the whole tail fits (e.g. after a card collapses).
-   *
-   * `listTop` is the roster's ONE viewport position (an entry index), and this
-   * method is the only place that normalizes it, so no second scroll position
-   * or mirror field exists to keep in sync.
-   */
-  private scrollWindow(
-    selectedIndex: number,
-    listRows: number,
-    entries: readonly SidebarEntry[],
-    cols: number,
-    rows: number,
-  ): number {
-    const heights = entries.map((entry) => this.entryHeight(entry));
-    const maxTop = Math.max(0, entries.length - 1);
-    let top = Math.min(Math.max(this.listTop, 0), maxTop);
-    if (this.sessionPointerScroll) {
-      // A session drag owns the window while it scrolls an overflowing list, so
-      // the moving card may deliberately leave the window and an offscreen
-      // position stays reachable. Bounds stay enforced and nothing else changes;
-      // the ordinary selection-driven behaviour returns with the interaction.
-      this.listTop = top;
-      return top;
-    }
-    const selectedKey = selectedIndex >= 0 ? entries[selectedIndex]?.key : undefined;
-    const shown = this.displayedRoster;
-    // A wheel notch over the drawn roster moves this viewport away from the
-    // highlighted entry on purpose (#439). The selection-following rules below
-    // therefore re-engage only when something OTHER than that deliberate
-    // scroll changed the drawn layout: a different highlighted entry (every
-    // keyboard step), a changed roster projection (a reorder can move the
-    // highlighted entry to a place the retained window would not draw), a pane
-    // size or available list height the previous roster render did not draw, or
-    // a different rendered height for the highlighted card. Nothing else may
-    // silently undo an operator's scroll.
-    // A move preview (#477) is the one projection change the committed-order
-    // signature cannot see, because it never touches the committed order. The
-    // index the retained render recorded for the highlighted entry IN ITS OWN
-    // PROJECTION does tell them apart: a keyboard step or a drag preview moves
-    // that card to a different index than that render had it at, so the window
-    // follows it and the card being moved, with its insertion marker, is never
-    // left off-screen — including after a wheel scroll had moved the window past
-    // it. A wheel notch moves only the window, never the card, so it stays
-    // untouched.
-    const drawnIndex = shown === undefined ? undefined
-      : this.drawnIndexOfKey(shown, selectedKey);
-    const previewMovedSelection = drawnIndex !== undefined
-      ? drawnIndex !== selectedIndex
-      // The retained map drew neither the committed order nor the projection
-      // this render draws, so it is behind the live preview: re-follow rather
-      // than leave an in-progress move invisible.
-      : this.sessionMove !== undefined;
-    const followsSelection = previewMovedSelection
-      || shown === undefined
-      || shown.selectedKey !== selectedKey
-      || shown.signature !== this.rosterSignature()
-      || shown.cols !== cols
-      || shown.rows !== rows
-      || shown.listRows !== listRows
-      || (selectedKey !== undefined
-        && shown.selectedKey === selectedKey
-        && shown.heights.get(selectedKey) !== undefined
-        && shown.heights.get(selectedKey) !== heights[selectedIndex]);
-    if (followsSelection && selectedIndex >= 0) {
-      // While the KEYBOARD move mode previews a move, the window keeps the card
-      // being moved AND the destination card its insertion marker sits on
-      // drawable WHEN BOTH FIT, or the operator could commit a move whose
-      // preview they never saw. The two cards are adjacent in the previewed
-      // projection, so the window budgets from the earlier to the later of them;
-      // when their combined height does not fit, the COMPLETE moving card wins
-      // instead. A pointer drag owns its own viewport anchor rather than this
-      // rule (the early return above and its anchor re-proof), so a drag is
-      // never fought here.
-      const move = this.sessionMove;
-      const targetIndex = move?.via === "keyboard" && move.targetKey !== undefined
-        ? entries.findIndex((entry) => entry.key === move.targetKey)
-        : -1;
-      let followIndex = targetIndex >= 0 ? Math.min(selectedIndex, targetIndex) : selectedIndex;
-      let followEnd = targetIndex >= 0 ? Math.max(selectedIndex, targetIndex) : selectedIndex;
-      const pairHeight = heights
-        .slice(followIndex, followEnd + 1)
-        .reduce((sum, height) => sum + height, 0);
-      if (targetIndex >= 0 && pairHeight > listRows) {
-        followIndex = selectedIndex;
-        followEnd = selectedIndex;
-      }
-      if (followIndex < top) {
-        top = followIndex;
-      }
-      let used = 0;
-      for (let index = top; index <= followEnd; index += 1) {
-        used += heights[index] ?? 1;
-      }
-      while (used > listRows && top < followIndex) {
-        used -= heights[top] ?? 1;
-        top += 1;
-      }
-    }
-    let tail = 0;
-    for (let index = top; index < heights.length; index += 1) {
-      tail += heights[index] ?? 1;
-    }
-    while (top > 0 && tail + (heights[top - 1] ?? 1) <= listRows) {
-      top -= 1;
-      tail += heights[top] ?? 1;
-    }
-    this.listTop = top;
-    return top;
-  }
-
-  /**
-   * One entry's rows. Native-session cards: a title line holding ONLY the
-   * sanitized canonical title, a status line (selection marker plus
-   * observed/unknown agent and input state), an honest background-count
-   * line, and — when expanded — two generic sanitized activity rows. A remote
-   * card inserts exactly one indented owner-host line directly under the title.
-   */
-  private renderEntryLines(
-    entry: SidebarEntry,
-    selected: boolean,
-    cols: number,
-    moving = false,
-    insertion?: "before" | "after",
-  ): string[] {
-    const marker = moving ? ">>" : selected ? "> " : "  ";
-    // The insertion marker of a previewed move reuses the destination card's own
-    // marker column (the same two cells as the selection marker), so it states
-    // which side the moved card lands on without adding a row, a column, or any
-    // permanent layout, and it can never be clipped or ellipsized away.
-    const insertionMarker = insertion === undefined ? undefined
-      : insertion === "before" ? INSERTION_MARKER_BEFORE : INSERTION_MARKER_AFTER;
-    if (entry.kind === "item" && entry.item !== undefined) {
-      const item = entry.item;
-      // The sidebar-selected navigation target keeps its own highlight even when
-      // the highlighted card is also the conversation that actually owns Main:
-      // the left highlight is what the operator is pointing at, so it wins on the
-      // overlap. As soon as navigation moves to another card the owner reclaims
-      // its brighter owner title, and with Main's focus active the owner is the
-      // only mark. Blue belongs ONLY to the left navigation target and the owner
-      // colour ONLY to the actual owner, so the two never merge on one card and
-      // the existing `>` marker still identifies the target either way. Both
-      // roles come from the host's own palette, so a theme change restyles them
-      // without ever merging or moving the distinction.
-      let titleSgr: string;
-      if (selected && this._focus !== "main") {
-        titleSgr = this.paint("selected");
-      } else if (this.activeMainOwnerID === item.id) {
-        titleSgr = this.paint("activeMain");
-      } else {
-        titleSgr = this.paint("title");
-      }
-      const lines = [
-        wrapRow(cardTitle(item), cols, titleSgr),
-        wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(item, cols)}`, cols),
-      ];
-      // #953: the waiting row's fixed explanation is its own row, directly under
-      // the status line and drawn collapsed or expanded, so the reason is never
-      // hidden by a collapsed card. It is one fixed line of item state: a
-      // pending request, a notice, or a focus change never changes it.
-      if (offersClaudeRestoreWait(item)) lines.push(wrapRow(CLAUDE_RESTORE_WAITING_DETAIL, cols));
-      lines.push(wrapRow(this.cardBackgroundLine(item, cols), cols));
-      const callback = this.cardCallbackLine(item.callbackDelivery, cols);
-      if (callback !== undefined) lines.push(callback);
-      if (!this.collapsedItemIds.has(item.id)) {
-        const activity = renderActivityLines(item.activity, cols);
-        // #912: the flagged restore's first failure row gets the same width-aware
-        // formatting as the collapsed card, in place and without changing height.
-        const restoreReason = item.unavailable === true && offersNativeRowRetry(item)
-          ? rowFailureReason(item)
-          : undefined;
-        if (restoreReason !== undefined && activity.length > 0) {
-          activity[0] = renderNativeRestoreFailure(restoreReason, cols, "    ");
-        }
-        while (activity.length < ACTIVITY_LINES_MAX) {
-          activity.push(wrapRow("", cols));
-        }
-        lines.push(...activity);
-      }
-      // The dedicated affordance is the card's last row (with the failure reason
-      // as its own row when the card is collapsed), and it never replaces
-      // another row.
-      lines.push(...this.cardRetryLines(item, cols));
-      return lines;
-    }
-    if (entry.kind === "remote") {
-      // A projected remote card always carries its structured facts; if one
-      // somehow does not, draw an honest placeholder instead of falling
-      // through to a host action row that could be mistaken for Quit host.
-      if (entry.remote === undefined) {
-        return [wrapRow(`${marker}Remote session unavailable`, cols)];
-      }
-      return this.renderRemoteEntryLines(entry, entry.remote, selected, cols, moving, insertion);
-    }
-    if (entry.kind === "diagnostics" && entry.warning !== undefined) {
-      const warning = entry.warning;
-      const count = warning.count > 9999 ? "9999+" : String(warning.count);
-      const title = warning.count > 0 ? `! Terminal diagnostics (${count})` : "! Terminal diagnostics";
-      // Appends are queued asynchronously with no per-record acknowledgement,
-      // so a healthy status only points at the log and never claims a save
-      // completed. A known persistence failure is shown explicitly.
-      const status = warning.logStatus === "ok"
-        ? "details: diagnostics log"
-        : `NOT saved: ${terminalDiagnosticsFailurePhrase(warning.logFailure)}`;
-      return [
-        wrapRow(`${marker}${title}`, cols,
-          selected && this._focus !== "main" ? this.paint("selected") : this.paint("title")),
-        wrapRow(`  ${status}`, cols, this.paint("secondary")),
-        wrapRow("  enter clears warning", cols),
-      ];
-    }
-    // ONE grouped Settings row (#613): there is no independent Network or Host
-    // shortcuts row any more. Pending-request discoverability stays where it
-    // already was — the roster's own bounded alert band — and the Network
-    // submenu row inside Settings carries the same request count annotation
-    // the old top-level row did.
-    const text = entry.kind === "saved"
-      ? `${marker}Saved conversations`
-      : entry.kind === "new"
-        ? `${marker}New session`
-        : entry.kind === "settings"
-          ? `${marker}Settings`
-          : `${marker}Quit host`;
-    // Host-owned action rows take the palette's selection target while a
-    // sidebar-owned surface has focus; they are never the native active owner.
-    return [wrapRow(text, cols, selected && this._focus !== "main" ? this.paint("selected") : undefined)];
-  }
-
-  /**
-   * One projected remote card at the local card shape plus exactly one line:
-   * an ordinary indented owner-host line directly under the canonical title.
-   * It reuses the existing bounded title/status/background/activity helpers
-   * through the remote display-facts adapter, keeps the honest current-vs-stale
-   * mark on the host line ahead of the variable-length friendly label, and
-   * never draws the owner workspace path, invents a local status, agent dir,
-   * or current file.
-   */
-  private renderRemoteEntryLines(
-    entry: SidebarEntry,
-    remote: SidebarRemoteEntry,
-    selected: boolean,
-    cols: number,
-    moving = false,
-    insertion?: "before" | "after",
-  ): string[] {
-    const marker = moving ? ">>" : selected ? "> " : "  ";
-    const insertionMarker = insertion === undefined ? undefined
-      : insertion === "before" ? INSERTION_MARKER_BEFORE : INSERTION_MARKER_AFTER;
-    const facts = remoteSessionStatusFacts(remote.row, remote.backendReported);
-    // Same owner/navigation split as local cards, with the same precedence: the
-    // navigation highlight wins while it sits on the owner card under sidebar
-    // focus, and the actual remote content owner reclaims its brighter owner
-    // title as soon as the highlight moves or Main's focus is active. The
-    // structured owner identity is never inferred from the left highlight.
-    let titleSgr: string;
-    if (selected && this._focus !== "main") {
-      titleSgr = this.paint("selected");
-    } else if (this.remoteIsActiveMainOwner(remote)) {
-      titleSgr = this.paint("activeMain");
-    } else {
-      titleSgr = this.paint("title");
-    }
-    const hostLabel = sanitizeBounded(remote.hostLabel, PEER_LABEL_MAX_CODEPOINTS);
-    // Staleness leads the variable-length owner label so clipping can never
-    // hide the honest observation behind a long friendly name. Only the actual
-    // sanitized hostname takes the palette's remote-host foreground; the
-    // indentation, the `host ` word, and `[stale] ` stay ordinary pane text.
-    const stale = remote.rosterState === "stale" ? "[stale] " : "";
-    // The marker stays visible at every width. Only the optional hub name
-    // yields space to the owner and its stale indicator.
-    const relayLabel = remote.relayLabel === undefined
-      ? undefined
-      : sanitizeBounded(remote.relayLabel, PEER_LABEL_MAX_CODEPOINTS);
-    const via = relayLabel === undefined ? "" : ` via ${relayLabel}`;
-    // Leave space for the ellipsis after both markers on narrow overlays.
-    let prefix = `  host ${stale}`;
-    if (relayLabel !== undefined && stale !== "" && visibleWidth(`${prefix}~...`) > cols) {
-      prefix = visibleWidth(`  ${stale}~...`) <= cols ? `  ${stale}` : stale;
-    }
-    const relayFits = relayLabel !== undefined && visibleWidth(`${prefix}~${hostLabel}${via}`) <= cols;
-    const relayMarker = relayLabel === undefined ? "" : this.relayMarker();
-    // The explicit reset closes the name's own run before the row's padding.
-    const paintedHostLabel = `${this.paint("remoteHost")}${hostLabel}\x1b[0m`;
-    const lines = [
-      wrapRow(remoteCardTitle(remote), cols, titleSgr),
-      wrapRow(`${prefix}${relayMarker}${paintedHostLabel}${relayFits ? via : ""}`, cols),
-      wrapRow(`${insertionMarker ?? marker}${this.cardStatusRuns(facts, cols)}`, cols),
-      wrapRow(this.cardBackgroundLine(facts, cols), cols),
-    ];
-    const callback = this.cardCallbackLine(remote.row.callbackDelivery, cols);
-    if (callback !== undefined) lines.push(callback);
-    const recovery = remoteRecoveryOffer(remote);
-    if (recovery !== undefined) lines.push(wrapRow(recoveryWords(recovery).affordance, cols));
-    if (!this.collapsedRemoteEntryKeys.has(entry.key)) {
-      const activity = renderActivityLines(remote.row.activity, cols);
-      while (activity.length < ACTIVITY_LINES_MAX) {
-        activity.push(wrapRow("", cols));
-      }
-      lines.push(...activity);
-    }
-    return lines;
-  }
-
-  /** True only when Main reports this exact remote card as the actual content owner. */
-  private remoteIsActiveMainOwner(remote: SidebarRemoteEntry): boolean {
-    const owner = this.activeMainOwner_;
-    return owner !== undefined && owner.kind === "remote"
-      && owner.hostId === remote.hostId
-      && owner.hostRunId === remote.hostRunId
-      && owner.rowId === remote.row.id;
-  }
-
-  /** True when at least one left-roster card can be moved with `m`/`M`. */
-  private hasMovableSessions(): boolean {
-    return this.entries.some((entry) => isSessionRosterEntry(entry)
-      && ownerKeyForSessionEntry(entry) !== undefined);
-  }
-
-  /** True when at least one left-roster card can be expanded/collapsed with Space. */
-  private hasExpandableCards(): boolean {
-    return this.entries.some((entry) => entry.kind === "item" || entry.kind === "remote");
   }
 
   /**
@@ -15362,7 +11066,7 @@ export class SidebarController {
       return this.renderRemoteCloseConfirmPane(cols, rows);
     }
     const header = " Quit host? ";
-    const liveCount = this.rowStore.filter(requiresQuitConfirmation).length;
+    const liveCount = this.roster.items.filter(requiresQuitConfirmation).length;
     const countLines = wrapHintLines(
       [`${liveCount} session(s) starting, alive, or host-owned`],
       cols,
@@ -15385,13 +11089,13 @@ export class SidebarController {
   private renderStopRemoveConfirmPane(cols: number, rows: number): { lines: string[] } {
     const header = " Stop session? ";
     const target = this.stopRemoveTargetId !== undefined
-      ? this.findItemEntry(this.stopRemoveTargetId)
+      ? this.roster.item(this.stopRemoveTargetId)
       : undefined;
     // The title truncates to the pane so it can never push the warning or
     // hints out of the dialog.
     const targetLines = wrapHintLines(
-      [target?.item !== undefined
-        ? truncateToWidth(cardTitle(target.item), cols, "...", true)
+      [target !== undefined
+        ? truncateToWidth(cardTitle(target), cols, "...", true)
         : "The session no longer exists"],
       cols,
     );
@@ -15483,16 +11187,6 @@ export class SidebarController {
     this.remoteCloseRendered = true;
     return { lines };
   }
-}
-
-function renderActivityLines(activity: readonly string[], cols: number): string[] {
-  return activity
-    .map((line) => sanitizeCellText(line))
-    .filter((line) => line.length > 0)
-    .slice(0, ACTIVITY_LINES_MAX)
-    .map((line) =>
-      wrapRow(`    ${sanitizeBounded(line, ACTIVITY_INPUT_MAX_CODEPOINTS)}`, cols),
-    );
 }
 
 /**

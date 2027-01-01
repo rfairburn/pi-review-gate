@@ -1,0 +1,1 @@
+- Group Claude transcript title selection and read coverage in one ledger. Title precedence, publication timing, and session resets are unchanged.

@@ -3714,6 +3714,13 @@
         "a preferences publication refuses a substituted destination and never overwrites it"
       ]
     },
+    "tests/domain-viewer.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Viewer exchange ownership.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/ownership-exchanges.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Roster bridge Saved and review settings exchanges.",

@@ -135,6 +135,7 @@ import {
   BrowserConsoleEvent,
   BrowserNetworkEvent,
 } from "./browser-tab-diagnostics.js";
+import { BrowserTabHistory } from "./browser-tab-history.js";
 import { handleLiveWebSocket, type WebSocketAdmissionDeps } from "./browser-websocket-admission.js";
 import {
   accountInteractionEffects,
@@ -503,9 +504,7 @@ interface BrowserTab {
   generation: string;
   page: Page;
   semanticRefs: Map<string, { generation: string; playwrightRef: string; semantic: CapturedAriaSemantic }>;
-  history: Array<{ id: number; index: number; url: string; generation: string }>;
-  historyIndex: number;
-  historyOmitted?: number;
+  history: BrowserTabHistory;
   documentStatus?: number;
   documentRequestPending: boolean;
   closing: boolean;
@@ -1007,8 +1006,7 @@ export class InteractiveBrowserManager {
         generation: this.uniqueHandle("generation"),
         page,
         semanticRefs: new Map(),
-        history: [],
-        historyIndex: -1,
+        history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.uniqueHandle("generation")),
         documentRequestPending: false,
         closing: false,
         diagnosticsActive: true,
@@ -2873,12 +2871,10 @@ export class InteractiveBrowserManager {
       const operation = new OperationDeadline("BrowserHistory", deadlineMs, operationSignal);
       let started = false;
       try {
-        await operation.run(this.refreshHistory(session, tab), "browser history read");
+        await operation.run(tab.history.refresh(session, tab), "browser history read");
         if (operationName !== "list") {
-          const current = tab.history[tab.historyIndex];
-          const target = operationName === "back" ? tab.history[tab.historyIndex - 1]
-            : operationName === "forward" ? tab.history[tab.historyIndex + 1] : current;
-          if (!current || !target || (operationName !== "reload" && Math.abs(target.index - current.index) !== 1)) {
+          const target = tab.history.target(operationName);
+          if (!target) {
             throw new Error(`BrowserHistory cannot go ${operationName}; no bounded session-local entry exists.`);
           }
           this.consumeNavigation(session);
@@ -2888,21 +2884,19 @@ export class InteractiveBrowserManager {
           } else {
             // Address the observed entry ID, not URL equality or Chromium's
             // user-activation-based back/forward skip heuristics.
-            await operation.run(this.withHistoryProtocol(session, tab, async protocol => {
-              await protocol.send("Page.navigateToHistoryEntry", { entryId: target.id });
-            }), `history ${operationName}`);
+            await operation.run(tab.history.navigateTo(session, tab, target.id), `history ${operationName}`);
           }
-          await operation.run(this.waitForHistoryEntry(session, tab, target.id, operation), "history commit");
+          await operation.run(tab.history.waitForEntry(session, tab, target.id, operation), "history commit");
           await operation.run(tab.page.waitForLoadState("networkidle", {
             timeout: Math.min(2_000, operation.remainingMs()),
           }).catch(() => undefined), "history rendering settle");
-          await operation.run(this.refreshHistory(session, tab), "settled browser history read");
+          await operation.run(tab.history.refresh(session, tab), "settled browser history read");
           if (session.fatalError) throw session.fatalError;
         }
         const generation = tab.generation;
         const url = tab.page.url();
         const title = bounded(this.outputPrivacy.text(await operation.run(tab.page.title(), "browser title read")), 500);
-        const current = tab.history[tab.historyIndex];
+        const current = tab.history.current;
         if (tab.documentRequestPending || generation !== tab.generation || url !== tab.page.url()
           || current?.generation !== generation || current.url !== publicPageUrl(url)) {
           throw new Error("Browser document changed during history read; result rejected.");
@@ -3362,7 +3356,7 @@ export class InteractiveBrowserManager {
         "browser rendering settle",
       );
       if (session.fatalError) throw session.fatalError;
-      await operation.run(this.refreshHistory(session, tab), "browser history read");
+      await operation.run(tab.history.refresh(session, tab), "browser history read");
       const generation = tab.generation;
       const finalUrl = publicPageUrl(tab.page.url());
       const title = bounded(this.outputPrivacy.text(await operation.run(tab.page.title(), "browser title read")), 500);
@@ -3871,41 +3865,6 @@ export class InteractiveBrowserManager {
     session.navigations += 1;
   }
 
-  private async withHistoryProtocol<T>(session: Session, tab: BrowserTab, read: (protocol: CDPSession) => Promise<T>): Promise<T> {
-    // Fixed internal commands only; no caller-supplied CDP or page-world hooks.
-    const protocol = await session.context.newCDPSession(tab.page);
-    try { return await read(protocol); }
-    finally { await protocol.detach(); }
-  }
-
-  private async refreshHistory(session: Session, tab: BrowserTab): Promise<void> {
-    const observed = await this.withHistoryProtocol(session, tab, protocol => protocol.send("Page.getNavigationHistory"));
-    const previous = new Map(tab.history.map(entry => [entry.id, entry]));
-    const publicEntries = observed.entries.flatMap((entry, index) => {
-      try {
-        return [{ id: entry.id, index, url: publicPageUrl(entry.url),
-          generation: index === observed.currentIndex ? tab.generation
-            : previous.get(entry.id)?.generation ?? this.uniqueHandle("generation") }];
-      } catch { return []; }
-    });
-    const current = publicEntries.findIndex(entry => entry.index === observed.currentIndex);
-    // Keep a bounded window containing the current entry and both neighbors
-    // when capacity permits, including after page-initiated traversal.
-    const start = Math.max(0, Math.min(current - Math.floor(this.limits.maxHistoryEntries / 2), publicEntries.length - this.limits.maxHistoryEntries));
-    tab.history = publicEntries.slice(start, start + this.limits.maxHistoryEntries);
-    tab.historyIndex = current < 0 ? -1 : current - start;
-    tab.historyOmitted = publicEntries.length - tab.history.length;
-  }
-
-  private async waitForHistoryEntry(session: Session, tab: BrowserTab, id: number, operation: OperationDeadline): Promise<void> {
-    do {
-      await this.refreshHistory(session, tab);
-      if (tab.history[tab.historyIndex]?.id === id) return;
-      await operation.run(tab.page.waitForTimeout(10), "history entry wait");
-    } while (operation.remainingMs() > 0);
-    throw new Error("BrowserHistory did not commit the requested entry.");
-  }
-
   private historyResult(
     session: Session,
     tab: BrowserTab,
@@ -3913,9 +3872,7 @@ export class InteractiveBrowserManager {
     maxEntries: number,
     title: string,
   ): BrowserHistoryResult {
-    const start = Math.max(0, Math.min(tab.historyIndex - Math.floor(maxEntries / 2), tab.history.length - maxEntries));
-    const entries = tab.history.slice(start, start + maxEntries);
-    const omittedEntries = (tab.historyOmitted ?? 0) + tab.history.length - entries.length;
+    const { entries, omittedEntries } = tab.history.window(maxEntries);
     return {
       session: session.handle,
       tab: tab.handle,
@@ -3923,12 +3880,7 @@ export class InteractiveBrowserManager {
       operation,
       url: publicPageUrl(tab.page.url()),
       title,
-      entries: entries.map((entry, offset) => ({
-        index: entry.index,
-        url: entry.url,
-        generation: entry.generation,
-        current: start + offset === tab.historyIndex,
-      })),
+      entries,
       truncated: omittedEntries > 0,
       omittedEntries,
       navigationsRemaining: this.limits.maxNavigations === null ? null : Math.max(0, this.limits.maxNavigations - session.navigations),
@@ -3981,8 +3933,7 @@ export class InteractiveBrowserManager {
       generation: this.uniqueHandle("generation"),
       page,
       semanticRefs: new Map(),
-      history: [],
-      historyIndex: -1,
+      history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.uniqueHandle("generation")),
       documentRequestPending: false,
       closing: false,
       diagnosticsActive: true,

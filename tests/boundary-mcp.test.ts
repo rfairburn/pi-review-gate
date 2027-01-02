@@ -1426,6 +1426,9 @@ test("inbox Windows: a mismatch keeps the start, and a mint is published only wh
 
 test("manager inbox: a clear rebinds on its own announcement, and a stop ends the lane before the slot", async (t) => {
   new DarwinSpace(t);
+  // Match the synthetic socket: an unmanaged Windows launch withdraws its inbox before spawn.
+  instancesTest.setShutdownPlatform("darwin");
+  t.after(() => instancesTest.setShutdownPlatform(undefined));
   const binds: string[] = [];
   instancesTest.setClaudeInboxBindListenerForTests((event) => { binds.push(event); });
   t.after(() => instancesTest.setClaudeInboxBindListenerForTests(undefined));

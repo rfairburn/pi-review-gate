@@ -1099,6 +1099,9 @@ test("the coordinator keeps the call orders that only it can enforce", () => {
 	assert.match(source, /#destinations\.reconcileRoutes\(\);\s+this\.#snapshot = this\.#buildSnapshot\(/);
 	assert.match(source, /#destinations\.retire\(hostId\);\s+(?:\/\/.*\s+)*if \(!this\.#destinations\.hasRoute\(hostId\)\)/);
 	ordered(/#destinations\.releaseRoutes\(\)/, /#routes\?\.close\(\)/, /#destinations\.stop\(\)/, /#destinations\.stop\(\)/);
-	const creates = source.match(/\)\?\.refreshing\) return \{ kind: "not-sent", reason: "busy" \};[\s\S]{0,600}?#destinations\.borrow\(/g);
-	assert.equal(creates?.length, 2);
+	// Every create lane takes the requester's one admission path.
+	const requester = readFileSync(join(SOURCES, "peer-requester-operations.ts"), "utf8");
+	const creates = requester.match(/\)\?\.refreshing\) return BUSY;[\s\S]{0,600}?#destinations\.borrow\(/g);
+	assert.equal(creates?.length, 1);
+	assert.equal(requester.match(/\.refreshing\b/g)?.length, 1);
 });

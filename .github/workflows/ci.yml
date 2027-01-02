@@ -1911,6 +1911,8 @@ jobs:
           --test-name-pattern="^Codex projector retains redacted SessionSend input and withholds SessionSpawn payloads$"
           --test-name-pattern="^Claude executor forwards SDK tool_use and tool_result blocks with their call identity$"
           dist-test/tests/executor-adapters.test.js
+      - name: Peer requester admission and settlement (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-requester.test.js
       - name: Selected peer content stream (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-stream.test.js
       - name: Outgoing peer connections and retirement (Node 24)

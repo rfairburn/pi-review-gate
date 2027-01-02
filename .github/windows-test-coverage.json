@@ -2441,6 +2441,13 @@
         }
       ]
     },
+    "tests/boundary-evidence.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Native review evidence basis.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/domain-hook.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Native review hook transactions.",

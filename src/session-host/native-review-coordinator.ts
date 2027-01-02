@@ -183,14 +183,13 @@ import {
   ReviewEvidenceCaptureFailure,
   primaryEvidencePolicy,
   toolReviewBaseline,
-  type PrimaryEvidenceSession,
-  type ReviewEvidencePolicy,
 } from "../review-evidence";
 import {
   recordReviewTransmissionPass,
   renderReviewTransmissionMessage,
 } from "../review-transmission-pass";
 import { logAcceptedSteer, NativeReviewTrace } from "./native-review-application-events";
+import { NativeReviewEvidenceBasis, type ArmBasis, type ScopeProof } from "./native-review-evidence-basis";
 import { isUserGuidance } from "./native-review-guidance";
 import { queueModelDelivery, reconcileDeliveryReceipt } from "../durable-delivery";
 import {
@@ -440,14 +439,12 @@ interface OwnedDescriptor {
   supersededByCommittedFallback?: boolean;
 }
 
-/**
- * Why one prompt failed to arm its window, and why no later prompt may capture
- * into that window either (see `Conversation.reviewDisabled`).
- * `tools_only` is the configured method without a proved observation scope,
- * `capture` is an eligible snapshot failure, and `aborted` is a prompt arm the
- * provider hang-up or the request's own deadline ended before it armed.
- */
-type ReviewDisabledReason = "tools_only" | "capture" | "aborted";
+/** The held scope as evidence proof. An object scope is re-proved on each call. */
+function scopeProof(scope: NativeReviewCaptureScope | undefined): ScopeProof {
+  if (scope === undefined) return "unscoped";
+  if (exactCaptureScope(scope)) return "exact";
+  return scope === "provisional" ? "provisional" : "unproved";
+}
 
 /** In-flight work that supersession and disposal end with their own reason. */
 type Cancellable = Pick<AbortController, "abort">;
@@ -480,16 +477,10 @@ interface Conversation {
   saveError?: unknown;
   readonly state: ReviewGateState;
   readonly observations: NativeReviewObservations;
-  /** The reviewer's materialized config omits `review.evidence`. Keep the
-   * configured preference distinct from any automatic fallback basis. */
-  captureWindow?: { readonly window: ReviewWindow; readonly config: Pick<ReviewGateConfig, "review"> };
-  /** A legacy route cannot arm Tools only, but can switch an armed snapshot
-   * window to it. Remember the choice even if a later capture fails. */
-  unscopedToolOnly?: boolean;
+  /** Which evidence method governs the window, and whether it can still arm. */
+  readonly evidenceBasis: NativeReviewEvidenceBasis;
   pendingMethodNotice?: string;
   pendingMethodSave?: symbol;
-  /** An arm-time fallback whose Codex turn has not yet been proved. */
-  provisionalFallbackTurn?: string;
   /** This conversation's serialized request chain; never shared across ids. */
   chain: Promise<unknown>;
   /** The last hook still holding that chain, for operational events only. */
@@ -535,14 +526,6 @@ interface Conversation {
    * about this one's review. It is disclosure only and changes no pending work.
    */
   readonly owedFailures: Map<AutomaticReviewFailure["kind"], string>;
-  /**
-   * The window whose prompt arm failed to attach a baseline, mirroring Pi's
-   * `reviewDisabledWindow`: a later arm of THAT window never captures, so work
-   * the failed turn left unreviewed can never be certified by a later baseline.
-   * Per window, so once the window closes (its `Stop` retires a window with no
-   * baseline) the next window arms normally. Runtime-only, like Pi's.
-   */
-  reviewDisabled?: { readonly window: ReviewWindow; readonly reason: ReviewDisabledReason };
   /** #1211: the exchange whose review response was interrupted, and the activity
    * count then. Anything reported since is the new prompt's own work. */
   interruptedResponse?: { readonly exchange: ActiveReviewExchange; readonly activity: number };
@@ -985,12 +968,13 @@ export function createNativeReviewCoordinator(
   const progressCount = (sessionId: string): number => activityCount(sessionId) - discoveryCount(sessionId);
 
   function intakeMetadata(c: Conversation, window: ReviewWindow) {
+    const { structured, toolOnly, provisional, disabled } = c.evidenceBasis.snapshot(window);
     return {
       version: 1 as const, mark: c.mark, activity: c.detachedActivity ?? activityCount(c.sessionId), tracked: activityTracked,
       discovery: (c.detachedDiscovery ?? discoveryCount(c.sessionId)) || undefined,
-      structured: c.captureWindow?.window === window, toolOnly: configuredToolOnly(c, window),
-      captureFailed: reviewCheckpointFailureFor(window) !== undefined, provisional: c.provisionalFallbackTurn,
-      disabled: c.reviewDisabled?.window === window ? c.reviewDisabled.reason : undefined,
+      structured, toolOnly,
+      captureFailed: reviewCheckpointFailureFor(window) !== undefined, provisional,
+      disabled,
       interrupted: c.interruptedResponse && c.interruptedResponse.exchange === window.activeExchange
         ? c.interruptedResponse.activity : undefined,
       failures: [...c.owedFailures], methodNotice: c.pendingMethodNotice,
@@ -1058,14 +1042,11 @@ export function createNativeReviewCoordinator(
         toolActivity.set(c.sessionId, saved.activity + activityCount(c.sessionId));
         discoveryActivity.set(c.sessionId, (saved.discovery ?? 0) + discoveryCount(c.sessionId));
         activityTracked ||= saved.tracked;
-        if (saved.structured) c.captureWindow = { window, config: { review: { evidence: { primaryToolOnly: saved.toolOnly } } } };
-        else c.unscopedToolOnly = saved.toolOnly;
+        c.evidenceBasis.restore(window, saved);
         if (saved.captureFailed) rememberReviewCheckpointFailure(window, "capturing baseline failed before restart (snapshot unavailable)");
-        if (saved.disabled) c.reviewDisabled = { window, reason: saved.disabled };
         if (saved.interrupted !== undefined && window.activeExchange) {
           c.interruptedResponse = { exchange: window.activeExchange, activity: saved.interrupted };
         }
-        c.provisionalFallbackTurn = saved.provisional;
         for (const turn of saved.turns) observationScopes.add(JSON.stringify([c.sessionId, turn]));
         for (const [kind, notice] of saved.failures) c.owedFailures.set(kind, notice);
         c.pendingMethodNotice = saved.methodNotice;
@@ -1189,6 +1170,10 @@ export function createNativeReviewCoordinator(
       scope,
       state,
       observations: new NativeReviewObservations(deps.workspace),
+      evidenceBasis: new NativeReviewEvidenceBasis({
+        latched: () => state.primarySnapshotFallback === true,
+        latch: () => { latchPrimarySnapshotFallback(state); },
+      }),
       chain: Promise.resolve(),
       controllers: new Set(),
       closed: false,
@@ -1289,20 +1274,14 @@ export function createNativeReviewCoordinator(
     });
   }
 
-  function configuredToolOnly(conversation: Conversation, window: ReviewWindow): boolean {
-    return conversation.captureWindow?.window === window
-      ? effectiveReviewEvidenceSettings(conversation.captureWindow.config).primaryToolOnly
-      : conversation.unscopedToolOnly === true;
-  }
-
   /** Called only from the conversation chain. The preceding request has
    * finished using its evidence, including undoing any temporary promotion. */
   async function applyEvidenceMethod(conversation: Conversation, config: ReviewGateConfig, signal: AbortSignal,
     lostBoundary?: () => boolean): Promise<string[]> {
     const window = conversation.state.reviewWindow;
-    if (!window?.baseline || conversation.reviewDisabled?.window === window) return [];
+    if (!window?.baseline || conversation.evidenceBasis.isDisabled(window)) return [];
     const evidence = effectiveReviewEvidenceSettings(config);
-    const previousToolOnly = configuredToolOnly(conversation, window);
+    const previousToolOnly = conversation.evidenceBasis.toolOnly(window);
     if (previousToolOnly === evidence.primaryToolOnly) return [];
     const notices: string[] = [];
     trackOwners(conversation);
@@ -1314,16 +1293,12 @@ export function createNativeReviewCoordinator(
       ownsWindow: () => !conversation.closed && conversation.state.reviewWindow === window && !lostBoundary?.(),
       persist: async () => {
         // Publish the method and its provider-side intake at the same boundary
-        // as the shared baseline swap. A retained intake belongs to this same
-        // exchange and must survive the switch back to workspace evidence.
-        if (conversation.captureWindow?.window === window) conversation.captureWindow = { window, config: { review: { evidence } } };
-        else conversation.unscopedToolOnly = evidence.primaryToolOnly;
-        if (evidence.primaryToolOnly) {
+        // as the shared baseline swap.
+        if (conversation.evidenceBasis.publishMethod(window, evidence) === "reset") {
           conversation.observations.resetEvidence();
           if (conversation.queuedClaude) conversation.queuedClaude.observations.length = 0;
           conversation.mark = activityCount(conversation.sessionId);
           conversation.interruptedResponse = undefined;
-          conversation.provisionalFallbackTurn = undefined;
         }
         trackOwners(conversation);
       },
@@ -1549,13 +1524,8 @@ export function createNativeReviewCoordinator(
     conversation.pendingUserTurn = undefined;
     conversation.steeredStop = undefined;
     conversation.queuedClaude = undefined;
-    conversation.captureWindow = undefined;
-    conversation.unscopedToolOnly = undefined;
-    conversation.provisionalFallbackTurn = undefined;
-    // The window this conversation's arm-failure marker names is the one closing
-    // here, so the marker closes with it: the next window arms normally.
-    conversation.reviewDisabled = undefined;
-    // #736 R-fix: so is a reconcile notice that window never got to say. The
+    conversation.evidenceBasis.closeWindow();
+    // #736 R-fix: a reconcile notice that window never got to say closes too. The
     // next window opens with its own frozen selection and its own notice.
     conversation.pendingReconcileNotice = undefined;
     conversation.release = undefined;
@@ -1629,21 +1599,6 @@ export function createNativeReviewCoordinator(
   }
 
   /**
-   * Mark the window a prompt just failed to arm, so no later arm captures into
-   * it. A window that already owns a baseline is never marked: the later prompts
-   * of an armed window must keep reusing that baseline, which is what they do.
-   * The FIRST reason is kept for the window's whole life — nothing in a disabled
-   * window retries the capture, so a later prompt under different settings can
-   * only answer for the failure this window actually had.
-   */
-  function disableWindow(conversation: Conversation, reason: ReviewDisabledReason): void {
-    const window = conversation.state.reviewWindow;
-    if (window && window.baseline === undefined && conversation.reviewDisabled?.window !== window) {
-      conversation.reviewDisabled = { window, reason };
-    }
-  }
-
-  /**
    * The disclosure for a turn this conversation cannot review because its
    * snapshot failed, chosen by the CURRENT setting and this conversation's
    * notice flags: with the fallback Off every such turn warns, as Pi does, and
@@ -1658,7 +1613,7 @@ export function createNativeReviewCoordinator(
    */
   function captureFailureAnswer(
     conversation: Conversation,
-    policy: ReviewEvidencePolicy,
+    policy: ArmBasis["policy"],
     detail?: string,
   ): NativeReviewVerdict {
     const cause = detail ?? reviewCheckpointFailureFor(conversation.state.reviewWindow);
@@ -1702,7 +1657,7 @@ export function createNativeReviewCoordinator(
     // capture into, so there is nothing to protect.
     if (!cancelledReviewEnabled()) return false;
     beginAgentRun(conversation.state);
-    disableWindow(conversation, "aborted");
+    conversation.evidenceBasis.disable(conversation.state.reviewWindow, "aborted");
     return true;
   }
 
@@ -1784,36 +1739,28 @@ export function createNativeReviewCoordinator(
     const { signal, trace } = tx;
     beginAgentRun(state);
     const window = state.reviewWindow;
-    const captureWindow = captureScope !== undefined && window && conversation.captureWindow?.window !== window
-      ? { window, config: { review: { evidence: effectiveReviewEvidenceSettings(config) } } }
-      : conversation.captureWindow;
-    // Do not freeze a new policy on the shared window until this arm finishes
-    // with ownership. A previously published policy still belongs to the window.
-    if (captureWindow !== undefined && captureWindow !== conversation.captureWindow) {
-      tx.stageCapturePolicy({ window: captureWindow.window, commit: () => { conversation.captureWindow = captureWindow; } });
-    }
+    const { evidenceBasis } = conversation;
+    const { structured, policy, disabled, publication } = evidenceBasis.planArm(window, config, captureScope !== undefined);
+    if (publication) tx.stageCapturePolicy(publication);
     // Idempotent for a run that is already armed (a queued follow-up shares the
     // exchange its predecessor armed): never a second capture for one window.
     if (activeExchangeHasBaseline(state)) return undefined;
     const existing = window?.baseline;
-    const structured = captureWindow !== undefined && captureWindow.window === window;
     const scoped = () => (exactCaptureScope(captureScope) || captureScope === "provisional")
       && conversation.observations.canBindPrompt(tx.cut);
-    const policy = structured ? primaryEvidencePolicy(captureWindow.config, state) : primaryEvidencePolicy(config);
     const capturedAt = now().toISOString();
-    const disabled = conversation.reviewDisabled;
     if (signal.aborted) {
-      disableWindow(conversation, "aborted");
+      evidenceBasis.disable(state.reviewWindow, "aborted");
       return { action: "allow" };
     }
     // A failed arm owns its gap until Stop; a later prompt never arms over it.
-    if (structured && disabled?.window === window) return { action: "allow" };
+    if (structured && disabled) return { action: "allow" };
     if (!existing && policy.toolOnly) {
       if (scoped()) {
         armToolWindow(conversation, config, policy.sessionFallback === true);
         return undefined;
       }
-      disableWindow(conversation, "tools_only");
+      evidenceBasis.disable(state.reviewWindow, "tools_only");
       if (structured) return { action: "allow", userMessage: NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE };
       if (conversation.toolsOnlyNoticed) return undefined;
       conversation.toolsOnlyNoticed = true;
@@ -1827,8 +1774,8 @@ export function createNativeReviewCoordinator(
     // the rules above and by `captureFailureAnswer`, not silenced. The mark is
     // per window, and a window with no baseline closes at its `Stop`, so the next
     // window arms normally.
-    if (window && disabled?.window === window) {
-      return disabled.reason === "capture"
+    if (disabled) {
+      return disabled === "capture"
         ? captureFailureAnswer(conversation, policy)
         : { action: "allow" };
     }
@@ -1859,7 +1806,7 @@ export function createNativeReviewCoordinator(
         // #736 R-fix (review pass 1): this answer can never carry a notice, so a
         // release that failed here is retained for the next request that can.
         if (captured?.status === "ok") await releaseUnpublishedCapture(conversation, captured.value);
-        if (!tx.lostBoundary()) disableWindow(conversation, "aborted");
+        if (!tx.lostBoundary()) evidenceBasis.disable(state.reviewWindow, "aborted");
         return { action: "allow" };
       }
     }
@@ -1868,25 +1815,24 @@ export function createNativeReviewCoordinator(
       const eligible = !captureRejection && captured !== undefined && isEligibleReviewCaptureFailure(captured);
       const bound = structured && scoped();
       const { detail, warning } = initialReviewCheckpointFailure(failure, policy.snapshotFailureFallback,
-        exactCaptureScope(captureScope) && state.primarySnapshotFallback !== true, false);
+        exactCaptureScope(captureScope) && !evidenceBasis.sessionFallbackLatched(), false);
       if (bound && window && policy.snapshotFailureFallback) {
         // Pi's initial-capture policy applies to every non-cancelled failure.
         // Publish only the tool basis, with the warning, at prompt delivery.
         tx.stageFallbackArm({ window, commit: () => {
           armToolWindow(conversation, config, true);
           rememberReviewCheckpointFailure(window, detail);
-          if (captureScope === "provisional") conversation.provisionalFallbackTurn = tx.cut.turnId;
-          else latchPrimarySnapshotFallback(state);
+          evidenceBasis.commitFallback(captureScope === "provisional", tx.cut.turnId);
         } });
         return { action: "allow", userMessage: warning };
       }
       if (window !== undefined) rememberReviewCheckpointFailure(window, detail);
       if (bound) {
-        disableWindow(conversation, "capture");
+        evidenceBasis.disable(state.reviewWindow, "capture");
         return { action: "allow", userMessage: warning };
       }
       if (eligible && !structured && policy.snapshotFailureFallback) return armSnapshotFallbackWindow(conversation, config, detail);
-      disableWindow(conversation, "capture");
+      evidenceBasis.disable(state.reviewWindow, "capture");
       if (eligible && !structured) return captureFailureAnswer(conversation, policy, detail);
       if (eligible && structured) return { action: "allow", userMessage: policy.snapshotFailureFallback
         ? boundedUserMessage([NATIVE_TOOL_SCOPE_UNAVAILABLE_NOTICE, detail]) : warning };
@@ -1899,7 +1845,7 @@ export function createNativeReviewCoordinator(
       // Defensive: every arm above either published a basis or answered. The same
       // rule as the capture failures just handled — having no baseline is a reason
       // to disable this window and say so, never a reason to block the provider.
-      disableWindow(conversation, "capture");
+      evidenceBasis.disable(state.reviewWindow, "capture");
       return { action: "allow", userMessage: boundedUserMessage([CAPTURE_FAILED_NOTICE]) };
     }
     try {
@@ -1916,7 +1862,7 @@ export function createNativeReviewCoordinator(
         // it never saw — and the window is marked so no later prompt certifies this
         // turn's work with a baseline of its own.
         if (captured?.status === "ok") await releaseUnpublishedCapture(conversation, captured.value);
-        if (!tx.lostBoundary()) disableWindow(conversation, "aborted");
+        if (!tx.lostBoundary()) evidenceBasis.disable(state.reviewWindow, "aborted");
         return { action: "allow" };
       }
       setReviewWindowCheckpointBaseline(state, baseline);
@@ -2031,8 +1977,8 @@ export function createNativeReviewCoordinator(
     // fact, so the no-review outcome completes the exchange and decides the
     // window's fate instead of an early return leaving both open.
     const qualifying = activityCount(conversation.sessionId) > conversation.mark;
-    const captureConfig = conversation.captureWindow?.window === window ? conversation.captureWindow.config : undefined;
-    const structured = captureScope !== undefined || captureConfig !== undefined;
+    const stopBasis = conversation.evidenceBasis.openStop(window, captureScope !== undefined);
+    const { structured } = stopBasis;
     const scopeLost = (): boolean => (boundaryGuarded && tx.lostBoundary()) || tx.scopeRevoked();
     const unowned = (): NativeReviewVerdict => {
       trace.note("unavailable", "ownership");
@@ -2049,11 +1995,13 @@ export function createNativeReviewCoordinator(
       && !effectiveReviewEvidenceSettings(config).primaryToolOnly;
     const mutationAttempt = (matched || unscopedInitial)
       && conversation.observations.hasMutationAttempt(observationCut, window);
-    if (conversation.provisionalFallbackTurn !== undefined
-      && (!matched || observationCut.turnId !== conversation.provisionalFallbackTurn)) {
+    const ownership = stopBasis.ownership({
+      matched, turnId: observationCut.turnId, exact: () => exactCaptureScope(captureScope),
+    });
+    if (ownership !== "owned") {
       // Only a proved different root turn settles this provisional window as
       // unreviewed. An unproved Stop cannot spend the matching Stop's retry.
-      if (exactCaptureScope(captureScope) && observationCut.turnId !== conversation.provisionalFallbackTurn) await retireWindow(conversation);
+      if (ownership === "foreign") await retireWindow(conversation);
       return unowned();
     }
     // #1211: an interrupted turn's write is owed to a matched Stop. A Stop that
@@ -2119,28 +2067,11 @@ export function createNativeReviewCoordinator(
     // The window's frozen selection, now reconciled above, and frozen here on
     // the first `Stop` of a window that somehow reaches settlement unfrozen.
     const reviewConfig = window.reviewConfig ?? freezeReviewWindowConfig(state, config, reviewerScope());
-    // The shared run evaluates the latch and its warning using a private session
-    // fact. Commit it only once this request can deliver its outcome. A retained
-    // checkpoint still has to verify on retry, even if an earlier no-review
-    // settlement latched the session for subsequent windows.
-    const session: PrimaryEvidenceSession = { primarySnapshotFallback: state.primarySnapshotFallback };
-    const evidencePolicy = !structured ? primaryEvidencePolicy(config)
-      : window.baseline.kind === "tool" ? primaryEvidencePolicy(window.baseline.fallback ? captureConfig ?? config : config, session)
-      : {
-        ...primaryEvidencePolicy(captureConfig ?? config),
-        // Keep the armed method and basis; a new checkpoint failure is decided
-        // by this Stop's fallback setting, not by the prompt's setting.
-        ...(window.baseline.kind === "checkpoint"
-          ? { snapshotFailureFallback: effectiveReviewEvidenceSettings(config).snapshotFailureFallback } : {}),
-        ...(matched ? { session } : {}),
-      };
+    const settlement = stopBasis.settle({ baseline: window.baseline, config, matched });
+    const evidencePolicy = settlement.policy;
     const stageFallbackLatch = (): void => {
-      if (structured && matched && !signal.aborted && !scopeLost() && session.primarySnapshotFallback) {
-        tx.stageFallbackLatch(() => {
-          latchPrimarySnapshotFallback(state);
-          conversation.provisionalFallbackTurn = undefined;
-        });
-      }
+      const latch = settlement.fallbackLatch(() => !signal.aborted && !scopeLost());
+      if (latch) tx.stageFallbackLatch(latch);
     };
     const qualifyingObservation = matched && writerCensusIdle && conversation.observations.hasReviewablePair(observationCut, window);
     // #316 under #754: the special post-pass fact, from this exchange's
@@ -3025,7 +2956,7 @@ export function createNativeReviewCoordinator(
         currentWindow: () => conversation.state.reviewWindow,
         identityLost: () => conversation.durableWindow === true && !deps.recovery?.verified(conversation.sessionId),
         intervalOpened: () => attachPeerMessages(conversation),
-        disableUnarmedWindow: () => disableWindow(conversation, "aborted"),
+        disableUnarmedWindow: () => conversation.evidenceBasis.disable(conversation.state.reviewWindow, "aborted"),
         steeredStop: (cut) => { if (deps.backend === "codex") conversation.steeredStop = cut; },
         owes: (kind) => conversation.owedFailures.has(kind),
         oweFailure: (kind, notice) => oweFailure(conversation, kind, notice),
@@ -3127,7 +3058,7 @@ export function createNativeReviewCoordinator(
       // Changes made outside this owner have no save signal. Apply them at
       // the first hook that observes the new preference, even on a Stop.
       const armed = conversation.state.reviewWindow;
-      if (armed?.baseline && configuredToolOnly(conversation, armed) !== effectiveReviewEvidenceSettings(config).primaryToolOnly) {
+      if (armed?.baseline && conversation.evidenceBasis.toolOnly(armed) !== effectiveReviewEvidenceSettings(config).primaryToolOnly) {
         // If capture or release is cancelled before ordinary prompt arming,
         // an owned finish still records guidance, without authorizing a correction.
         if (request.event === "UserPromptSubmit" && isUserGuidance(request)) {
@@ -3204,8 +3135,7 @@ export function createNativeReviewCoordinator(
           "review gate: earlier feedback was not sent; this hook could not verify its original review and turn."]);
       }
       if (request.event === "UserPromptSubmit") {
-        if (conversation.provisionalFallbackTurn !== undefined && captureScope === "provisional"
-          && tx.cut.turnId !== undefined && tx.cut.turnId !== conversation.provisionalFallbackTurn) {
+        if (captureScope === "provisional" && conversation.evidenceBasis.replacesProvisional(tx.cut.turnId)) {
           // The provider may end a turn without Stop. A fresh prompt on
           // the owned thread must not inherit the unconfirmed tool basis.
           await retireWindow(conversation);
@@ -3232,9 +3162,7 @@ export function createNativeReviewCoordinator(
         if (conflictsWithLiveTurn !== undefined) tx.stageGuidance(recordPrompt);
         const continuation = conflictsWithLiveTurn === undefined ? recordPrompt() : undefined;
         const blocked = await armConversation(conversation, config, captureScope, tx);
-        if ((exactCaptureScope(captureScope) || captureScope === "provisional"
-          || (captureScope === undefined && conversation.captureWindow === undefined && !primaryEvidencePolicy(config).toolOnly))
-          && (conversation.provisionalFallbackTurn === undefined || conversation.provisionalFallbackTurn === tx.cut.turnId)
+        if (conversation.evidenceBasis.admitsObservations(scopeProof(captureScope), tx.cut.turnId, config)
           && activeExchangeHasBaseline(conversation.state)) {
           tx.stageArmedWindow(conversation.state.reviewWindow);
         }

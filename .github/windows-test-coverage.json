@@ -3663,6 +3663,13 @@
         "owner protected settings that become unavailable after publication fail delete exposure closed, live"
       ]
     },
+    "tests/contract-held.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Held native input readiness and retirement.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/boundary-requester.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Peer requester admission and settlement.",

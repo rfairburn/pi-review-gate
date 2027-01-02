@@ -162,14 +162,20 @@ export class BrowserCapabilityDeniedError extends Error {
   }
 }
 
+/** The ordered, read-only tab facts needed by manager-authored handle errors. */
+export interface BrowserSessionTabView {
+  activeTab(): string;
+  ownedTabs(): Iterable<{ readonly handle: string }>;
+}
+
 /**
  * Minimal structural view of a live session for manager-authored handle
- * errors; the full Session state never leaves the manager.
+ * errors; the full Session state never leaves the manager. The required
+ * projection is the owner's narrow read view, not a second mutable registry.
  */
 export interface BrowserSessionHandleView {
   readonly handle: string;
-  readonly activeTab: string;
-  readonly tabs: ReadonlyMap<string, unknown>;
+  readonly tabOwnership: BrowserSessionTabView;
 }
 
 /** Fixed manager-owned cancellation reasons; never caller-controlled text. */
@@ -241,7 +247,7 @@ export function invalidSessionHandleError(): BrowserRecoveryError {
 }
 
 export function invalidTabHandleError(view: BrowserSessionHandleView): BrowserRecoveryError {
-  const ownedTabs = [...view.tabs.keys()];
+  const ownedTabs = [...view.tabOwnership.ownedTabs()].map((tab) => tab.handle);
   const listing = ownedTabs.length > 0
     ? `Current owned tabs: ${ownedTabs.join(", ")}.`
     : "No other tabs are currently owned by this session.";
@@ -252,9 +258,10 @@ export function invalidTabHandleError(view: BrowserSessionHandleView): BrowserRe
 }
 
 export function duplicateOpenError(existing: BrowserSessionHandleView): BrowserRecoveryError {
+  const activeTab = existing.tabOwnership.activeTab();
   return new BrowserRecoveryError(
-    `A live browser is already open for this Pi session: session=${existing.handle} with active tab=${existing.activeTab}. An earlier successful BrowserOpen result may have been lost to a rewind or Escape. Use BrowserTabs operation=list on that session to recover its handles, then BrowserNavigate or BrowserClose; this BrowserOpen preserved the live session and opened no new browser.`,
-    { kind: "duplicate_open", existingSession: existing.handle, existingTab: existing.activeTab },
+    `A live browser is already open for this Pi session: session=${existing.handle} with active tab=${activeTab}. An earlier successful BrowserOpen result may have been lost to a rewind or Escape. Use BrowserTabs operation=list on that session to recover its handles, then BrowserNavigate or BrowserClose; this BrowserOpen preserved the live session and opened no new browser.`,
+    { kind: "duplicate_open", existingSession: existing.handle, existingTab: activeTab },
   );
 }
 

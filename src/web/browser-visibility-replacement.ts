@@ -17,6 +17,13 @@ import type { HostResolver } from "./network.js";
 import type { InteractiveBrowserLimits } from "./browser-limits.js";
 import type { BrowserPermissionGroup } from "./browser-permissions.js";
 import type { SessionLife } from "./browser-session-lifecycle.js";
+import type {
+  BrowserTabOwnershipView,
+  BrowserTabRestoreCapability,
+  RestoreTicket,
+  TabAccess,
+  TabAdmission,
+} from "./browser-tab-ownership.js";
 
 /** Structural type of a captured Playwright storage-state object; values
  * stay inside the manager and only counts are ever reported. */
@@ -84,29 +91,23 @@ export interface VisibilityRestorePlan {
   notes: string[];
 }
 
-/** Capture view of the session being replaced (the manager's real object). */
+/** Read-only capture view; registry state remains live in the tab owner. */
 export interface VisibilityCaptureSessionView {
-  handle: string;
-  activeTab: string;
-  visible: boolean;
-  serviceWorkers: "allow" | "block";
-  context: BrowserContext;
-  permissionGrants: Map<string, Set<BrowserPermissionGroup>>;
+  readonly handle: string;
+  readonly visible: boolean;
+  readonly serviceWorkers: "allow" | "block";
+  readonly context: BrowserContext;
+  readonly permissionGrants: ReadonlyMap<string, ReadonlySet<BrowserPermissionGroup>>;
+  readonly tabOwnership: BrowserTabOwnershipView;
 }
 
-export interface VisibilityCaptureTabView {
-  page: Page;
-  handle: string;
-}
+export type VisibilityCaptureTabView = TabAccess;
 
 export interface VisibilityCaptureDeps {
   limits: Readonly<InteractiveBrowserLimits>;
   resolveHostname: HostResolver;
   /** Live effective local-network permission; re-read per validation. */
   allowLocalNetworks(): boolean;
-  /** Live iteration over the owned tab registry (handle/page access only). */
-  tabs: Iterable<{ page: Page; handle: string }>;
-  tabForPage(page: Page): VisibilityCaptureTabView | undefined;
 }
 
 /** The captured replacement plan, applied by the manager after validation. */
@@ -122,46 +123,36 @@ export interface VisibilityCapturePlan {
   notes: string[];
 }
 
-/** Restore view of the freshly launched session (the manager's real object). */
+/** Read-only restore view with atomic, ticket-scoped ownership commands. */
 export interface VisibilityRestoreSessionView {
-  handle: string;
-  activeTab: string;
-  visible: boolean;
-  serviceWorkers: "allow" | "block";
-  context: BrowserContext;
-  /** Restore-creation window state; the module arms it while its own page
-   * creation is in flight so unrelated pages cannot steal that admission. */
-  restoreCreationArmed: boolean;
+  readonly handle: string;
+  readonly visible: boolean;
+  readonly serviceWorkers: "allow" | "block";
+  readonly context: BrowserContext;
+  readonly tabOwnership: BrowserTabRestoreCapability;
   /** A session that failed aborts the restore. */
   readonly life: Pick<SessionLife, "fatalError">;
 }
 
-export interface VisibilityRestoreTabView {
-  page: Page;
-  handle: string;
-}
-
-/** Narrow host interface for the restore loop: the manager owns the tab
- * registry, navigation core, popup policy, deferred-page settlement, page
- * containment, carried-grant re-application, and foreground mechanics. */
-export interface VisibilityRestoreHost {
+/** Narrow host interface for the restore loop: the tab owner owns registry
+ * transitions; the manager owns navigation, popup effects, deferred-page
+ * settlement, containment, carried grants, and foreground mechanics. */
+export interface VisibilityRestoreHost<Tab extends TabAccess = TabAccess> {
   limits: Readonly<InteractiveBrowserLimits>;
   navigate(
     session: VisibilityRestoreSessionView,
-    tab: VisibilityRestoreTabView,
+    tab: Tab,
     href: string,
     deadline: OperationDeadline,
     isPrimaryTab: boolean,
     onDispatch?: () => void,
   ): Promise<{ url: string }>;
-  tabForPage(session: VisibilityRestoreSessionView, page: Page): VisibilityRestoreTabView | undefined;
   adoptPage(
     session: VisibilityRestoreSessionView,
     page: Page,
-    popup: boolean,
-    restoringOwnedTab: boolean,
-  ): VisibilityRestoreTabView | undefined;
-  settleDeferredRestorePages(session: VisibilityRestoreSessionView): void;
+    admission: TabAdmission,
+  ): Tab | undefined;
+  settleDeferredRestorePages(session: VisibilityRestoreSessionView, ticket: RestoreTicket): void;
   containRefusedPage(session: VisibilityRestoreSessionView, page: Page, label: string): Promise<void>;
   trackLatePageCreation(session: VisibilityRestoreSessionView, creation: Promise<Page>, label: string): void;
   reapplyCarriedPermissionGrants(session: VisibilityRestoreSessionView, restore: VisibilityRestorePlan): Promise<void>;
@@ -202,7 +193,7 @@ export async function captureVisibilityPlan(
         // Pages without owned-tab membership were contained at the tab cap and
         // are reported, never silently dropped.
         for (const page of existing.context.pages()) {
-          const tab = deps.tabForPage(page);
+          const tab = existing.tabOwnership.find(page);
           const reportedUrl = boundedVisibilityUrl(page.url());
           if (!tab) {
             overflowPopups += 1;
@@ -220,7 +211,7 @@ export async function captureVisibilityPlan(
         // states (headless, multiple, read failure) fall back to the recorded
         // active tab.
         const foreground: string[] = [];
-        for (const tab of deps.tabs) {
+        for (const tab of existing.tabOwnership.ownedTabs()) {
           if (tab.page.isClosed()) continue;
           try {
             const state = await boundedCleanup(
@@ -233,8 +224,8 @@ export async function captureVisibilityPlan(
             // Foreground state unobservable for this tab; recorded active stays the fallback.
           }
         }
-        let intendedHandle = existing.activeTab;
-        if (foreground.length === 1 && foreground[0] !== existing.activeTab) {
+        let intendedHandle = existing.tabOwnership.activeTab();
+        if (foreground.length === 1 && foreground[0] !== intendedHandle) {
           intendedHandle = foreground[0];
           notes.push("The tab currently foregrounded in the browser window differs from the model's recorded active tab; the foregrounded tab is restored as active.");
         }
@@ -299,11 +290,11 @@ export async function captureVisibilityPlan(
  * itself became fatal. The manager marks the opening ready through the
  * lifecycle and protects the output after restoration.
  */
-export async function restoreVisibilityTabs(
+export async function restoreVisibilityTabs<Tab extends TabAccess>(
   session: VisibilityRestoreSessionView,
-  primaryTab: VisibilityRestoreTabView,
+  primaryTab: Tab,
   restore: VisibilityRestorePlan,
-  host: VisibilityRestoreHost,
+  host: VisibilityRestoreHost<Tab>,
   operationSignal: AbortSignal,
   onDispatch?: () => void,
 ): Promise<BrowserVisibilityResult> {
@@ -312,7 +303,7 @@ export async function restoreVisibilityTabs(
     for (const entry of restore.restoreOrder) {
       const outcome = restore.outcomes[entry.index]!;
       const deadline = new OperationDeadline("BrowserVisibility restore", host.limits.navigationMs, operationSignal);
-      let tab: VisibilityRestoreTabView | undefined;
+      let tab: Tab | undefined;
       try {
         if (!primaryUsed) {
           tab = primaryTab;
@@ -329,21 +320,22 @@ export async function restoreVisibilityTabs(
           // While the creation is in flight, arriving unowned pages are
           // deferred (settleDeferredRestorePages) so a racing page-created
           // popup can never steal this admission.
-          session.restoreCreationArmed = true;
+          const ticket = session.tabOwnership.beginRestore();
           // Always through a promise: even a synchronous throw from newPage()
           // must reach the catch below so the armed window is settled and no
           // deferred page is stranded.
           const creation = Promise.resolve().then(() => session.context.newPage());
+          session.tabOwnership.trackCreation(ticket, creation);
           let page: Page;
           try {
             page = await deadline.run(creation, "browser tab creation");
           } catch (error) {
             host.trackLatePageCreation(session, creation, "late visibility restore page creation");
-            host.settleDeferredRestorePages(session);
+            host.settleDeferredRestorePages(session, ticket);
             throw asError(error);
           }
-          const adopted = host.tabForPage(session, page) ?? host.adoptPage(session, page, false, true);
-          host.settleDeferredRestorePages(session);
+          const adopted = host.adoptPage(session, page, { kind: "restore", ticket });
+          host.settleDeferredRestorePages(session, ticket);
           if (!adopted) {
             await host.containRefusedPage(session, page, "refused visibility restore page");
             throw new Error("visibility restore tab could not be owned within the session tab limit.");
@@ -383,7 +375,7 @@ export async function restoreVisibilityTabs(
     }
     if (activeIndex >= 0) {
       const activeHandle = restoredHandles.get(activeIndex)!;
-      session.activeTab = activeHandle;
+      session.tabOwnership.recordSelection(activeHandle);
       restore.outcomes[activeIndex]!.active = true;
       // Best-effort foreground: in a headed window this makes the restored
       // active tab the tab the human sees. Bounded and non-fatal.
@@ -424,7 +416,7 @@ export async function restoreVisibilityTabs(
     return {
       previousSession: restore.previousSession,
       session: session.handle,
-      activeTab: session.activeTab,
+      activeTab: session.tabOwnership.activeTab(),
       headless: !session.visible,
       serviceWorkers: session.serviceWorkers,
       relaunched: true,

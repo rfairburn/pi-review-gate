@@ -77,10 +77,10 @@ import {
   validateNavigationUrl,
 } from "./browser-url-policy.js";
 // Issue #46 browser responsibility decomposition: cohesive browser modules now
-// hold the authoritative definitions; the manager keeps tab ownership, launch,
-// navigation, and per-operation approval orchestration behind the same public
-// facade. Session lifetime and operation serialization belong to
-// browser-session-lifecycle.ts.
+// hold the authoritative definitions; the manager keeps launch, navigation,
+// and per-operation approval orchestration behind the same public facade.
+// browser-tab-ownership.ts owns each session's tab registry and selection;
+// Session lifetime and operation serialization belong to browser-session-lifecycle.ts.
 import {
   assertBoundedInteractionCapability,
   assertCoordinateClickInput,
@@ -197,10 +197,17 @@ import {
 } from "./browser-session-lifecycle.js";
 import { cleanupSession, cleanupPartial, installRoutePolicy, interactiveChromiumArgs } from "./browser-session-cleanup.js"
 import {
+  BrowserTabOwnership,
+  type RestoreTicket,
+  type TabAdmission,
+} from "./browser-tab-ownership.js";
+import {
   captureVisibilityPlan,
   restoreVisibilityTabs,
   type VisibilityCapturePlan,
   type VisibilityRestorePlan,
+  type VisibilityCaptureSessionView,
+  type VisibilityRestoreSessionView,
   type BrowserVisibilityResult,
 } from "./browser-visibility-replacement.js";
 import { asError, bounded, throwIfAborted } from "./browser-primitives.js";
@@ -505,19 +512,8 @@ interface Session {
   readonly handle: string;
   /** Live lifetime view; every transition belongs to BrowserSessionLifecycle. */
   readonly life: SessionLife;
-  activeTab: string;
-  tabs: Map<string, BrowserTab>;
-  pendingPageClosures: Map<Page, Promise<void>>;
-  pendingPageCreations: Set<Promise<void>>;
-  /** Issue #27 integration: true only while a visibility-restore page
-   * creation is in flight. Unowned pages arriving during that window are
-   * deferred (never adopted, never refused) so an unrelated page-created
-   * popup cannot steal the identity-scoped restore admission; they are
-   * re-evaluated under the ordinary popup policy when the window closes
-   * (settleDeferredRestorePages). */
-  restoreCreationArmed: boolean;
-  /** Unowned pages deferred while restoreCreationArmed was set. */
-  deferredRestorePages: Page[];
+  /** Sole owner of registry, selection, restore and pending-page state. */
+  readonly tabOwnership: BrowserTabOwnership<BrowserTab>;
   /** In-flight page-initiated WebSocket admissions; settled on teardown. */
   pendingWebSocketAdmissions: Set<Promise<void>>;
   /** Aborted when teardown begins so pending admissions stop waiting at once. */
@@ -645,7 +641,8 @@ export class InteractiveBrowserManager {
     });
     this.lifecycle = new BrowserSessionLifecycle<Session>(this.limits, {
       retire: (session) => {
-        for (const tab of session.tabs.values()) this.tabDiagnostics.clear(tab);
+        session.tabOwnership.beginTeardown();
+        for (const tab of session.tabOwnership.ownedTabs()) this.tabDiagnostics.clear(tab);
         // Pending WebSocket admissions stop waiting immediately on teardown and
         // can never reach connectToServer after this point.
         session.admissionAbort.abort();
@@ -654,7 +651,13 @@ export class InteractiveBrowserManager {
         // cleanup at context close is the backstop).
         revokePendingDownloads(session);
       },
-      cleanup: (session) => cleanupSession(session, this.limits.cleanupMs),
+      cleanup: (session) => cleanupSession({
+        tabOwnership: session.tabOwnership,
+        pendingWebSocketAdmissions: session.pendingWebSocketAdmissions,
+        context: session.context,
+        browser: session.browser,
+        broker: session.broker,
+      }, this.limits.cleanupMs),
       receipt: (session, summary) => {
         // Audit against the admission this broker actually used at any point:
         // entries validly dialed while local networks were permitted stay
@@ -929,7 +932,7 @@ export class InteractiveBrowserManager {
       await operation.run(installRoutePolicy(context, broker, (request, reason) => {
         if (pendingSession) {
           const session = pendingSession;
-          this.tabDiagnostics.policyBlocked(session, (page) => this.tabForPage(session, page), request, reason);
+          this.tabDiagnostics.policyBlocked(session, (page) => session.tabOwnership.find(page), request, reason);
         }
       }), "network route policy installation");
 
@@ -940,31 +943,19 @@ export class InteractiveBrowserManager {
       const humanInputVerifier = new HumanInputVerifier(randomBytes(32).toString("hex"));
 
       const page = await operation.run(context.newPage(), "browser tab creation");
-      const primaryTab: BrowserTab = {
-        handle: this.randomHandle("tab"),
-        generation: this.randomHandle("generation"),
-        page,
-        semanticRefs: new Map(),
-        history: new BrowserTabHistory(this.limits.maxHistoryEntries, () => this.randomHandle("generation")),
-        documentRequestPending: false,
-        closing: false,
-        diagnosticsActive: true,
-        consoleDiagnostics: new DiagnosticRing(this.limits.maxConsoleEvents, this.consoleQuota),
-        networkDiagnostics: new DiagnosticRing(this.limits.maxNetworkEvents, this.networkQuota),
-        networkStartedAt: new WeakMap(),
-        networkPolicy: new WeakMap(),
-      };
+      const primaryTab = this.createBrowserTab(page);
+      const tabOwnership = new BrowserTabOwnership<BrowserTab>({
+        initialTab: primaryTab,
+        maxTabs: () => this.limits.maxTabsPerSession,
+        popupOverride: () => this.effectivePolicy.modelPopupRestrictionOverride,
+        createTab: (candidate) => this.createBrowserTab(candidate),
+      });
       const resources = { browser, context, broker };
       // The opening holds the session's busy lock until ready() or abandon().
       const session = opening.bind(({ handle, life }): Session => ({
         handle,
         life,
-        activeTab: primaryTab.handle,
-        tabs: new Map([[primaryTab.handle, primaryTab]]),
-        pendingPageClosures: new Map(),
-        pendingPageCreations: new Set(),
-        restoreCreationArmed: false,
-        deferredRestorePages: [],
+        tabOwnership,
         pendingWebSocketAdmissions: new Set(),
         admissionAbort: new AbortController(),
         ...resources,
@@ -988,7 +979,7 @@ export class InteractiveBrowserManager {
         if (!session.life.teardown) this.lifecycle.fail(session, new Error("Browser process disconnected unexpectedly; teardown started."));
       });
       context.on("page", (candidate) => {
-        if (this.tabForPage(session, candidate)) return;
+        if (session.tabOwnership.find(candidate)) return;
         // Issue #27 integration: while a visibility-restore page creation is
         // in flight, an arriving unowned page cannot yet be identity-checked
         // against the manager's own creation. Defer it instead of adopting or
@@ -996,10 +987,7 @@ export class InteractiveBrowserManager {
         // never steal the scoped restore admission; settleDeferredRestorePages
         // re-evaluates it under the ordinary popup policy when the window
         // closes.
-        if (session.restoreCreationArmed) {
-          session.deferredRestorePages.push(candidate);
-          return;
-        }
+        if (session.tabOwnership.deferRestorePage(candidate)) return;
         this.evaluateUnownedPage(session, candidate);
       });
       // A settings save can land while Chromium is starting (before this
@@ -1015,26 +1003,36 @@ export class InteractiveBrowserManager {
           opening.ready(session);
           return this.protectOutput({ ...navigation, limits: this.limits });
         }
-        const restoreResult = await restoreVisibilityTabs(session, primaryTab, plan.restore, {
+        const restoreSession: VisibilityRestoreSessionView = {
+          handle: session.handle,
+          visible: session.visible,
+          serviceWorkers: session.serviceWorkers,
+          context: session.context,
+          life: session.life,
+          tabOwnership: session.tabOwnership,
+        };
+        const restoreResult = await restoreVisibilityTabs(restoreSession, primaryTab, plan.restore, {
           limits: this.limits,
-          navigate: (restoreSession, restoreTab, href, deadline, isPrimaryTab, onDispatch) =>
-            this.navigateSession(restoreSession as Session, restoreTab as BrowserTab, href, deadline, isPrimaryTab, onDispatch),
-          tabForPage: (restoreSession, page) => this.tabForPage(restoreSession as Session, page),
-          adoptPage: (restoreSession, page, popup, restoringOwnedTab) => this.adoptPage(restoreSession as Session, page, popup, restoringOwnedTab),
-          settleDeferredRestorePages: (restoreSession) => this.settleDeferredRestorePages(restoreSession as Session),
-          containRefusedPage: (restoreSession, page, label) => this.containRefusedPage(restoreSession as Session, page, label),
-          trackLatePageCreation: (restoreSession, creation, label) => this.trackLatePageCreation(restoreSession as Session, creation, label),
-          reapplyCarriedPermissionGrants: (restoreSession, restore) => reapplyCarriedPermissionGrants(
-            restoreSession as Session,
+          navigate: (_restoreSession, tab, href, deadline, isPrimaryTab, onDispatch) =>
+            this.navigateSession(session, tab, href, deadline, isPrimaryTab, onDispatch),
+          adoptPage: (_restoreSession, page, admission) =>
+            session.tabOwnership.find(page) ?? this.adoptPage(session, page, admission),
+          settleDeferredRestorePages: (_restoreSession, ticket) => this.settleDeferredRestorePages(session, ticket),
+          containRefusedPage: (_restoreSession, page, label) => this.containRefusedPage(session, page, label),
+          trackLatePageCreation: (_restoreSession, creation, label) => this.trackLatePageCreation(session, creation, label),
+          reapplyCarriedPermissionGrants: (_restoreSession, restore) => reapplyCarriedPermissionGrants(
+            session,
             () => this.effectivePolicy,
             restore,
-            (error) => this.lifecycle.fail(restoreSession as Session, error),
+            (error) => this.lifecycle.fail(session, error),
           ),
-          foregroundRestoredTab: (_restoreSession, handle) => boundedCleanup(
-            session.tabs.get(handle)!.page.bringToFront(),
-            this.limits.actionMs,
-            "active tab foreground",
-          ),
+          foregroundRestoredTab: (_restoreSession, handle) => {
+            return boundedCleanup(
+              session.tabOwnership.resolve(handle)!.page.bringToFront(),
+              this.limits.actionMs,
+              "active tab foreground",
+            );
+          },
         }, operationSignal, () => {
           navigationDispatched = true;
         });
@@ -2837,7 +2835,7 @@ export class InteractiveBrowserManager {
           if (tabHandle !== undefined || url !== undefined) throw new Error("BrowserTabs list does not accept tab or url.");
         } else if (operationName === "open") {
           if (tabHandle !== undefined || !url) throw new Error("BrowserTabs open requires url and does not accept tab.");
-          if (session.tabs.size >= this.limits.maxTabsPerSession) throw new Error(`Browser tab limit (${this.limits.maxTabsPerSession}) reached.`);
+          if (session.tabOwnership.size() >= this.limits.maxTabsPerSession) throw new Error(`Browser tab limit (${this.limits.maxTabsPerSession}) reached.`);
           const requested = await operation.run(
             validateNavigationUrl(url, this.resolveHostname, { allowLocalNetworks: this.effectivePolicy.localNetworks }),
             "URL validation",
@@ -2854,18 +2852,18 @@ export class InteractiveBrowserManager {
               asError(error),
             );
           }
-          const tab = this.tabForPage(session, page) ?? this.adoptPage(session, page, false);
+          const tab = session.tabOwnership.find(page) ?? this.adoptPage(session, page, { kind: "model" });
           if (!tab) {
             await this.containRefusedPage(session, page, "refused BrowserTabs page");
             throw new Error("Browser tab could not be owned within the session tab limit.");
           }
-          const previousActiveTab = session.activeTab;
+          const previousActiveTab = session.tabOwnership.activeTab();
           openedTab = tab.handle;
           try {
             await this.navigateSession(session, tab, requested.href, operation, false);
-            session.activeTab = tab.handle;
+            session.tabOwnership.recordSelection(tab.handle);
           } catch (error) {
-            tab.closing = true;
+            session.tabOwnership.markClosing(tab);
             let rollbackFailure: Error | undefined;
             try {
               await boundedCleanup(
@@ -2883,22 +2881,22 @@ export class InteractiveBrowserManager {
                 rollbackFailure ? new AggregateError([error, rollbackFailure]) : asError(error),
               );
             }
-            session.tabs.delete(tab.handle);
-            if (session.tabs.has(previousActiveTab)) session.activeTab = previousActiveTab;
-            else if (session.tabs.size > 0) session.activeTab = session.tabs.keys().next().value!;
-            else return this.failUncertainTabClosure(session, "BrowserTabs open rollback left no owned tab", asError(error));
+            session.tabOwnership.remove(tab.handle, "rollback", previousActiveTab);
+            if (session.tabOwnership.size() === 0) {
+              return this.failUncertainTabClosure(session, "BrowserTabs open rollback left no owned tab", asError(error));
+            }
             throw error;
           }
         } else {
           if (!tabHandle || url !== undefined) throw new Error(`BrowserTabs ${operationName} requires tab and does not accept url.`);
-          const tab = session.tabs.get(tabHandle);
+          const tab = session.tabOwnership.resolve(tabHandle);
           if (!tab) throw invalidTabHandleError(session);
           if (operationName === "switch") {
             await operation.run(tab.page.bringToFront(), "tab switch");
-            session.activeTab = tab.handle;
+            session.tabOwnership.recordSelection(tab.handle);
           } else {
             closedTab = tab.handle;
-            tab.closing = true;
+            session.tabOwnership.markClosing(tab);
             let closeFailure: Error | undefined;
             try {
               await operation.run(tab.page.close({ runBeforeUnload: false }), "tab close");
@@ -2912,11 +2910,11 @@ export class InteractiveBrowserManager {
                 closeFailure ?? new Error("Playwright returned without closing the selected tab."),
               );
             }
-            session.tabs.delete(tab.handle);
+            session.tabOwnership.remove(tab.handle, "explicit");
             // The tab's retained downloads are unusable once the tab is gone;
             // release them so they cannot evict live tabs' pending downloads.
             releaseTabDownloads(session, tab.handle);
-            if (session.tabs.size === 0) {
+            if (session.tabOwnership.size() === 0) {
               await this.lifecycle.retire(session);
               return {
                 session: session.handle,
@@ -2929,18 +2927,17 @@ export class InteractiveBrowserManager {
                 maxTabs: this.limits.maxTabsPerSession,
               };
             }
-            if (session.activeTab === tab.handle) session.activeTab = session.tabs.keys().next().value!;
           }
         }
         return {
           session: session.handle,
           operation: operationName,
-          activeTab: session.activeTab,
+          activeTab: session.tabOwnership.activeTab(),
           tabs: this.tabInventory(session),
           ...(openedTab ? { openedTab } : {}),
           ...(closedTab ? { closedTab } : {}),
           sessionClosed: false,
-          tabsRemaining: session.tabs.size,
+          tabsRemaining: session.tabOwnership.size(),
           maxTabs: this.limits.maxTabsPerSession,
         };
       } finally {
@@ -2988,12 +2985,18 @@ export class InteractiveBrowserManager {
     const release = hold instanceof Promise ? await hold : hold;
     let plan: VisibilityCapturePlan;
     try {
-      plan = await captureVisibilityPlan(existing, {
+      const captureSession: VisibilityCaptureSessionView = {
+        handle: existing.handle,
+        visible: existing.visible,
+        serviceWorkers: existing.serviceWorkers,
+        context: existing.context,
+        permissionGrants: existing.permissionGrants,
+        tabOwnership: existing.tabOwnership,
+      };
+      plan = await captureVisibilityPlan(captureSession, {
         limits: this.limits,
         resolveHostname: this.resolveHostname,
         allowLocalNetworks: () => this.effectivePolicy.localNetworks,
-        tabForPage: (page) => this.tabForPage(existing, page),
-        tabs: existing.tabs.values(),
       });
     } finally {
       release();
@@ -3012,7 +3015,7 @@ export class InteractiveBrowserManager {
       return {
         previousSession: existing.handle,
         session: existing.handle,
-        activeTab: existing.activeTab,
+        activeTab: existing.tabOwnership.activeTab(),
         headless: !existing.visible,
         serviceWorkers: existing.serviceWorkers,
         relaunched: false,
@@ -3178,15 +3181,15 @@ export class InteractiveBrowserManager {
     tab.page.on("crash", () => this.lifecycle.fail(session, new Error("Browser tab crashed; teardown started.")));
     tab.page.on("close", () => {
       this.tabDiagnostics.clear(tab);
-      session.tabs.delete(tab.handle);
+      const wasClosing = tab.closing;
+      if (session.life.teardown) session.tabOwnership.beginTeardown();
+      const removal = session.tabOwnership.remove(tab.handle, "close_event");
       // Release this tab's retained downloads with the tab (see above).
       releaseTabDownloads(session, tab.handle);
-      if (session.life.teardown || tab.closing) return;
-      if (session.tabs.size === 0) {
+      if (session.life.teardown || wasClosing) return;
+      if (removal.last) {
         this.lifecycle.fail(session, new Error("Last browser tab closed unexpectedly; teardown started."));
-        return;
       }
-      if (session.activeTab === tab.handle) session.activeTab = session.tabs.keys().next().value!;
     });
     // Detectable genuine human input renewal (issue #22), best-effort: a
     // browser-owned isolated world reports browser-trusted pointer/key/wheel
@@ -3306,7 +3309,7 @@ export class InteractiveBrowserManager {
 
   private requireTab(sessionHandle: string, tabHandle: string): { session: Session; tab: BrowserTab } {
     const session = this.lifecycle.require(sessionHandle);
-    const tab = session.tabs.get(tabHandle);
+    const tab = session.tabOwnership.resolve(tabHandle);
     // Forged/cross-session tab handles stay indistinguishable. Authenticated
     // closed session handles above can safely receive actionable diagnostics.
     if (!tab) throw invalidTabHandleError(session);
@@ -3430,48 +3433,9 @@ export class InteractiveBrowserManager {
     };
   }
 
-  private tabForPage(session: Session, page: Page): BrowserTab | undefined {
-    for (const tab of session.tabs.values()) if (tab.page === page) return tab;
-    return undefined;
-  }
-
-  private adoptPage(session: Session, page: Page, popup = true, restoringOwnedTab = false): BrowserTab | undefined {
-    const existing = this.tabForPage(session, page);
-    if (existing) return existing;
-    if (page.isClosed()) {
-      session.broker.note(`${popup ? "popup" : "additional tab"} closed before ownership could be established.`);
-      return undefined;
-    }
-    // Issue #27 popup restriction override: while enabled (directly or via
-    // YOLO), page-created popups are adopted as owned explicit tab handles
-    // even beyond the ordinary session tab limit — the current popup limit is
-    // lifted, and no separate popup cap is invented. Every adopted popup still
-    // gets the full guard set (context route backstop plus per-tab routes,
-    // WebSocket admission, and diagnostics) before any untrusted request can
-    // flow, and its destination follows the effective local-network policy at
-    // the broker exactly like every other page. Model-initiated BrowserTabs
-    // opens keep their own cap check, and any page that arrives as a popup
-    // during a replacement (including one deferred by the restore-creation
-    // window) is judged by this same override check.
-    // restoringOwnedTab is narrower: it admits only the exact pages the
-    // visibility restore loop creates to re-adopt tabs the replaced session
-    // already owned — one per validated snapshot tab, identity-scoped, never a
-    // standing over-limit allowance, and unreachable from page-created or
-    // model-created tabs. A replacement must not refuse previously admitted
-    // popup tabs at the ordinary cap while granting no new popup creation
-    // authority.
-    // The decision reads the CURRENT effective policy at adoption time, so an
-    // off transition stops admitting new over-limit popups immediately while
-    // already-adopted popup tabs remain ordinary owned tabs (no silent
-    // destruction).
-    const overLimit = session.tabs.size >= this.limits.maxTabsPerSession;
-    if (session.life.teardown || (overLimit && !(popup && this.effectivePolicy.modelPopupRestrictionOverride) && !restoringOwnedTab)) {
-      const label = `${popup ? "popup" : "additional tab"} refused at the ${this.limits.maxTabsPerSession}-tab session limit`;
-      session.broker.note(`${label}.`);
-      void this.containRefusedPage(session, page, label).catch(() => undefined);
-      return undefined;
-    }
-    const tab: BrowserTab = {
+  /** Construct the manager-private operation record for one owned page. */
+  private createBrowserTab(page: Page): BrowserTab {
+    return {
       handle: this.randomHandle("tab"),
       generation: this.randomHandle("generation"),
       page,
@@ -3485,7 +3449,30 @@ export class InteractiveBrowserManager {
       networkStartedAt: new WeakMap(),
       networkPolicy: new WeakMap(),
     };
-    session.tabs.set(tab.handle, tab);
+  }
+
+  /** Apply manager effects around the owner's atomic admission decision. */
+  private adoptPage(session: Session, page: Page, admission: TabAdmission): BrowserTab | undefined {
+    if (session.life.teardown) session.tabOwnership.beginTeardown();
+    const result = session.tabOwnership.adopt(page, admission);
+    if (result.kind === "existing") return result.tab;
+    if (result.kind === "closed") {
+      const popup = admission.kind === "popup";
+      session.broker.note(`${popup ? "popup" : "additional tab"} closed before ownership could be established.`);
+      return undefined;
+    }
+    if (result.kind === "refused") {
+      // Keep the established broker label for cap and teardown refusals. The
+      // owner has already rejected a restore ticket which does not name this
+      // exact page, so no unrelated page can ride that admission.
+      const popup = admission.kind === "popup";
+      const label = `${popup ? "popup" : "additional tab"} refused at the ${this.limits.maxTabsPerSession}-tab session limit`;
+      session.broker.note(`${label}.`);
+      void this.containRefusedPage(session, page, label).catch(() => undefined);
+      return undefined;
+    }
+
+    const tab = result.tab;
     // The context backstop covers the registration gap; containment only.
     // Issue #27: after the guards attach, issue the device grants for the URL
     // already committed while the listeners were not yet attached (idempotent;
@@ -3496,16 +3483,12 @@ export class InteractiveBrowserManager {
     return tab;
   }
 
-  private adoptPopup(session: Session, page: Page): BrowserTab | undefined {
-    return this.adoptPage(session, page, true);
-  }
-
   /** Adopt an unowned page under the ordinary popup policy and record it in
    * the active interaction capture. Shared by the context "page" event and
    * the restore-creation window settle so a deferred page is judged by
    * exactly the same rules as one arriving outside the window. */
   private evaluateUnownedPage(session: Session, candidate: Page): void {
-    const adopted = this.adoptPopup(session, candidate);
+    const adopted = this.adoptPage(session, candidate, { kind: "popup" });
     const capture = session.interactionCapture;
     if (!capture) return;
     capture.events += 1;
@@ -3513,7 +3496,7 @@ export class InteractiveBrowserManager {
       capture.popupTabs.add(adopted.handle);
     } else {
       capture.overflowPopups += 1;
-      const closure = session.pendingPageClosures.get(candidate);
+      const closure = session.tabOwnership.pendingClosure(candidate);
       if (closure) capture.settlements.push(closure);
     }
   }
@@ -3523,18 +3506,15 @@ export class InteractiveBrowserManager {
    * popup policy. Pages already owned by identity (the restore page itself)
    * are skipped; refused pages are contained as usual, so no unowned page is
    * stranded and no unrelated page rides the restore admission. */
-  private settleDeferredRestorePages(session: Session): void {
-    session.restoreCreationArmed = false;
-    for (const page of session.deferredRestorePages.splice(0)) {
-      if (this.tabForPage(session, page)) continue;
+  private settleDeferredRestorePages(session: Session, ticket: RestoreTicket): void {
+    for (const page of session.tabOwnership.settleRestore(ticket)) {
+      if (session.tabOwnership.find(page)) continue;
       this.evaluateUnownedPage(session, page);
     }
   }
 
   private containRefusedPage(session: Session, page: Page, label: string): Promise<void> {
-    const existing = session.pendingPageClosures.get(page);
-    if (existing) return existing;
-    const closure = (async () => {
+    return session.tabOwnership.contain(page, async (release) => {
       let closeFailure: Error | undefined;
       try {
         await boundedCleanup(page.close({ runBeforeUnload: false }), this.limits.cleanupMs, label);
@@ -3546,30 +3526,21 @@ export class InteractiveBrowserManager {
         this.lifecycle.fail(session, failure);
         throw failure;
       }
-      session.pendingPageClosures.delete(page);
-    })();
-    session.pendingPageClosures.set(page, closure);
-    closure.catch(() => undefined);
-    return closure;
+      release();
+    });
   }
 
   private trackLatePageCreation(session: Session, creation: Promise<Page>, label: string): void {
-    let tracked!: Promise<void>;
-    tracked = creation.then(async (latePage) => {
-      if (!this.tabForPage(session, latePage)) await this.containRefusedPage(session, latePage, label);
-    }, () => undefined).finally(() => {
-      session.pendingPageCreations.delete(tracked);
-    });
-    session.pendingPageCreations.add(tracked);
-    tracked.catch(() => undefined);
+    session.tabOwnership.trackLatePageCreation(creation, (latePage) =>
+      this.containRefusedPage(session, latePage, label));
   }
 
   private tabInventory(session: Session): BrowserTabsResult["tabs"] {
-    return [...session.tabs.values()].map((tab) => ({
+    return session.tabOwnership.inventory().map((tab) => ({
       tab: tab.handle,
       generation: tab.generation,
       url: safePublicPageUrl(tab.page.url()),
-      active: tab.handle === session.activeTab,
+      active: tab.active,
     }));
   }
 

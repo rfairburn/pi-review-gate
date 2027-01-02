@@ -10,7 +10,6 @@
 import type {
   Browser,
   BrowserContext,
-  CDPSession,
   Page,
   Request,
 } from "playwright";
@@ -21,6 +20,7 @@ import type { EgressBroker, EgressSummary } from "./egress-broker";
 import { interactiveRouteDecision } from "./browser-url-policy.js";
 import { bounded } from "./browser-primitives.js";
 import { safely } from "./browser-primitives.js";
+import type { BrowserTabCleanupCapability, TabCleanupTabView } from "./browser-tab-ownership.js";
 
 /** Additional browser-process defenses shared by every interactive session. */
 export function interactiveChromiumArgs(brokerPort: number): string[] {
@@ -62,18 +62,12 @@ export async function installRoutePolicy(
   });
 }
 
-export interface SessionCleanupTabView {
-  page: Page;
-  humanInputCdp?: CDPSession | undefined;
-  closing: boolean;
-}
+export type SessionCleanupTabView = TabCleanupTabView;
 
-/** Delegated lifecycle view of the session being torn down (the manager's real object). */
+/** Read-only resource and ownership views of the session being torn down. */
 export interface SessionCleanupView {
-  tabs: Map<string, SessionCleanupTabView>;
-  pendingPageClosures: Map<Page, Promise<void>>;
-  pendingPageCreations: Set<Promise<void>>;
-  pendingWebSocketAdmissions: Set<Promise<void>>;
+  tabOwnership: BrowserTabCleanupCapability;
+  pendingWebSocketAdmissions: ReadonlySet<Promise<void>>;
   context: BrowserContext;
   browser: Browser;
   broker: EgressBroker;
@@ -87,20 +81,17 @@ export async function cleanupSession(session: SessionCleanupView, deadlineMs: nu
   // teardown.
   // Start every shutdown path immediately and bound them concurrently. Hung
   // tab closes must not delay the broker kill or parent-resource close.
-  const pages = [...new Set([
-    ...[...session.tabs.values()].map((tab) => tab.page),
-    ...session.pendingPageClosures.keys(),
-  ])];
-  const pendingContainments = [...session.pendingPageClosures.values()];
-  const pendingCreations = [...session.pendingPageCreations];
-  for (const tab of session.tabs.values()) tab.closing = true;
+  const cleanupTabs = session.tabOwnership.prepareCleanup();
+  const pages = [...cleanupTabs.pages];
+  const pendingContainments = [...cleanupTabs.pendingClosures.values()];
+  const pendingCreations = [...cleanupTabs.pendingCreations];
   // Detach every per-tab human-input bridge session BEFORE the close batch: an
   // attached, Runtime-enabled DevTools session can delay Chromium's renderer
   // exit, so the detach must complete before the browser close is requested.
   // A hung detach is bounded and never fails the whole cleanup (the browser
   // close below still tears the connection down); this only ever fails toward
   // less renewal, never toward spoofing.
-  for (const cdp of [...session.tabs.values()].map((tab) => tab.humanInputCdp)) {
+  for (const cdp of cleanupTabs.tabs.map((tab) => tab.humanInputCdp)) {
     if (!cdp) continue;
     try {
       await boundedCleanup(cdp.detach().catch(() => undefined), deadlineMs, "human input bridge detach");
@@ -132,8 +123,8 @@ export async function cleanupSession(session: SessionCleanupView, deadlineMs: nu
   // first snapshot. Drain that bounded late-containment tail before checking
   // ownership so settlement cannot miss a close-event race.
   const lateContainments = [
-    ...session.pendingPageClosures.values(),
-    ...session.pendingPageCreations,
+    ...session.tabOwnership.pendingClosures().values(),
+    ...session.tabOwnership.pendingCreations(),
   ];
   const lateOutcomes = await Promise.allSettled(lateContainments.map((containment) =>
     boundedCleanup(containment, deadlineMs, "late settlement page containment")
@@ -144,15 +135,15 @@ export async function cleanupSession(session: SessionCleanupView, deadlineMs: nu
   const brokerOutcome = operations[operations.length - 1];
   const summary = brokerOutcome?.status === "fulfilled" ? brokerOutcome.value as EgressSummary : undefined;
   const stateFailures: unknown[] = [];
-  const allKnownPages = new Set([...pages, ...session.pendingPageClosures.keys()]);
+  const allKnownPages = new Set([...pages, ...session.tabOwnership.pendingClosures().keys()]);
   if ([...allKnownPages].some((page) => !page.isClosed())) stateFailures.push(new Error("browser tab remains open"));
   const contextPages = safely(() => session.context.pages(), [] as Page[]);
   if (contextPages.some((page) => !page.isClosed())) stateFailures.push(new Error("browser context still owns an open page"));
-  if (session.tabs.size > 0) stateFailures.push(new Error("browser tab registry is not empty"));
+  if (session.tabOwnership.size() > 0) stateFailures.push(new Error("browser tab registry is not empty"));
   // A rejected/hung page.close promise is not residual ownership once the
   // page, context, and browser postconditions below independently prove it
   // closed. Late page *creation* can still acquire ownership and must drain.
-  if (session.pendingPageCreations.size > 0) stateFailures.push(new Error("late browser page creation remains unsettled"));
+  if (session.tabOwnership.pendingCreations().size > 0) stateFailures.push(new Error("late browser page creation remains unsettled"));
   if (!ownedBrowserQuiescent(session.browser)) stateFailures.push(new Error("owned browser process disappearance is unconfirmed"));
   if (session.browser.contexts().includes(session.context)) stateFailures.push(new Error("browser context remains registered"));
   if (!session.broker.isQuiescent()) stateFailures.push(new Error("egress broker is not quiescent"));

@@ -1,19 +1,14 @@
 /**
- * Shared pure helpers for the extracted task lifecycles (identity, review
- * status, event snapshots, and persisted-snapshot synchronization). These are
- * the controller's existing pure helpers — moved verbatim to one home so the
- * per-kind runner modules can import them without any controller dependency.
- * Nothing here owns mutable state: identity and review status are applied to
- * task records by reference, the event snapshot clones the group/task pair at
- * the call point, and the sync helper copies the actual persisted revision
- * into that same clone.
+ * Shared pure helpers for the extracted task lifecycles (executor identity and
+ * review status). These are the controller's existing pure helpers — moved
+ * verbatim to one home so the per-kind runner modules can import them without
+ * any controller dependency. Nothing here owns mutable state: both are applied
+ * to task records by reference.
  */
 import { join } from "node:path";
 import type { ExecutorSelection } from "../config";
 import { readOperationRecord } from "./operation-record";
-import type { BackgroundExecutionGroup } from "./background-group-store";
 import type { BackgroundTaskRecord } from "./task-state";
-import type { EventSnapshot, PersistedGroupRevision } from "./task-lifecycle-services";
 
 /**
  * Apply the live executor identity from a progress update before persistence,
@@ -133,30 +128,4 @@ export async function applySettledExecutorIdentity(task: BackgroundTaskRecord): 
   } catch {
     // Best effort: the label falls back to the entry-id lookup.
   }
-}
-
-export function transitionEventSnapshot(
-  group: BackgroundExecutionGroup,
-  task: BackgroundTaskRecord,
-): EventSnapshot {
-  // #228: a transition adds to the timing in place, and the event's runtime is
-  // read from it later, so a task continued before then must not change it.
-  const tasks = group.tasks.map((candidate) => ({
-    ...candidate,
-    ...(candidate.timingAccumulator ? { timingAccumulator: { ...candidate.timingAccumulator } } : {}),
-  }));
-  return {
-    group: { ...group, tasks },
-    task: tasks.find((candidate) => candidate.taskId === task.taskId)!,
-  };
-}
-
-export function synchronizeEventSnapshot(
-  snapshot: EventSnapshot,
-  persisted: PersistedGroupRevision,
-): void {
-  snapshot.group.revision = persisted.revision;
-  snapshot.group.updatedAt = persisted.updatedAt;
-  snapshot.group.peakConcurrency = persisted.peakConcurrency;
-  snapshot.group.integritySha256 = persisted.integritySha256;
 }

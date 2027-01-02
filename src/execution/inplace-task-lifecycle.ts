@@ -10,10 +10,10 @@
  *
  * The controller keeps admission, groups/task records (passed by reference),
  * save/steering tails, command transitions, and fault-hook ownership; worker
- * dispatch keeps runs and leases; this module owns the in-place lifecycle sequencing
- * including its own progress pipeline (dispatch capture → transition →
- * activity → identity → save → persisted-snapshot sync → wake → indicator)
- * with its exact persistence-failure disclosure.
+ * dispatch keeps runs and leases; ./task-event-publication saves and announces
+ * progress and outcomes; this module owns the in-place lifecycle sequencing
+ * including its own progress projection (dispatch capture → transition →
+ * review status → activity → identity → publication).
  */
 import type { ExecutorPoolAssignment, ExecutorPoolLease } from "./executor-pool";
 import { TOOLS_ONLY_LABEL } from "../review-evidence";
@@ -29,10 +29,8 @@ import type { WaveResult, WaveTaskResult } from "./wave-controller";
 import {
   applyExecutorIdentity,
   applyReviewStatus,
-  synchronizeEventSnapshot,
-  transitionEventSnapshot,
 } from "./task-lifecycle-helpers";
-import { publishStoppedTask } from "./task-recovery-notice";
+import type { TaskEventPublication } from "./task-event-publication";
 import type {
   LifecycleActivity,
   LifecycleConfig,
@@ -52,6 +50,7 @@ import type {
  */
 export interface InPlaceLifecycleDeps {
   persistence: LifecyclePersistence;
+  events: Pick<TaskEventPublication, "progress" | "reported" | "stopped">;
   notify: LifecycleNotify;
   wake: LifecycleWake;
   activity: LifecycleActivity;
@@ -223,28 +222,13 @@ export function inPlaceProgress(
   if (isDispatchCapture && update.dispatch) {
     deps.dispatch.record(group, task, update.dispatch);
   }
-  const saved = deps.persistence.save(group);
-  void saved.catch((error) => deps.notify(`review gate: failed to persist in-place progress: ${messageOf(error)}`));
-  const transition = next ? stateTransitionNotice(task, previous, next) : undefined;
-  const snapshot = transition ? transitionEventSnapshot(group, task) : undefined;
-  if (transition) void saved.then((persisted) => {
-    synchronizeEventSnapshot(snapshot!, persisted);
-    return deps.wake.wake(task, "state", transition, snapshot);
-  }).catch(() => undefined);
-  // #596 part 2: an adapter attention notice (a settlement that cannot complete
-  // for a verified reason) is actionable in quiet AND noisy modes, changes no
-  // task state, and retires no watch. Deliver it after its progress is saved.
-  if (update.attention === true
-    && task.state === "running"
-    && (update.subtaskId === undefined || update.subtaskId === task.taskId)) {
-    const attentionSnapshot = transitionEventSnapshot(group, task);
-    void saved.then((persisted) => {
-      if (task.state !== "running") return;
-      synchronizeEventSnapshot(attentionSnapshot, persisted);
-      return deps.wake.wake(task, "attention", update.message, attentionSnapshot);
-    }).catch(() => undefined);
-  }
-  deps.indicator.update();
+  deps.events.progress(group, task, {
+    transition: next ? stateTransitionNotice(task, previous, next) : undefined,
+    attention: update.attention === true && (update.subtaskId === undefined || update.subtaskId === task.taskId)
+      ? update.message
+      : undefined,
+    reportUnsavedAs: "in-place progress",
+  });
 }
 
 /** Settle one in-place task from its lifecycle result. No landing ever happens. */
@@ -294,15 +278,10 @@ export async function finishInPlaceTask(
     task.report = result.summary;
     task.error = undefined;
     transitionTask(group, task, "reported", result.status === "no_changes" ? "no-changes" : undefined);
-    const snapshot = transitionEventSnapshot(group, task);
-    const persisted = await deps.persistence.save(group);
-    await deps.persistence.publishAssociations();
-    synchronizeEventSnapshot(snapshot, persisted);
     const verdictLine = completionLines.join("\n");
-    await deps.wake.wake(task, undelivered.length > 0 ? "failure" : "completion", undelivered.length > 0
-      ? `${verdictLine}\n${undelivered.length} queued steering instruction(s) were not applied.`
-      : verdictLine);
-    deps.indicator.update();
+    await deps.events.reported(group, task, undelivered.length > 0
+      ? { kind: "failure", content: `${verdictLine}\n${undelivered.length} queued steering instruction(s) were not applied.` }
+      : { kind: "completion", content: verdictLine }, "live");
     return;
   }
   if (result.status === "cancelled" || task.interruptionMode) {
@@ -332,7 +311,7 @@ export async function finishInPlaceTask(
   }
   task.updatedAt = new Date().toISOString();
   const notice = task.state === "interrupted" && !task.interruptionMode ? task.summary : undefined;
-  await publishStoppedTask(group, task, deps, notice);
+  await deps.events.stopped(group, task, notice);
   deps.indicator.update();
 }
 

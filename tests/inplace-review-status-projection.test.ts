@@ -26,6 +26,7 @@ import { BackgroundExecutionController } from "../src/execution/background-contr
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import { inPlaceProgress, type InPlaceLifecycleDeps } from "../src/execution/inplace-task-lifecycle";
 import { researchProgress, type ResearchLifecycleDeps } from "../src/execution/research-task-lifecycle";
+import { TaskEventPublication } from "../src/execution/task-event-publication";
 import {
   isActiveTaskState,
   newTask,
@@ -114,7 +115,7 @@ function indicatorCapture(group: BackgroundExecutionGroup, task: BackgroundTaskR
 
 /** Narrow synthetic lifecycle capabilities; no controller authority is used. */
 function syntheticDeps(render: () => void, config: ReviewGateConfig): InPlaceLifecycleDeps & ResearchLifecycleDeps {
-  return {
+  const shared = {
     persistence: {
       save: async () => ({ revision: 1, updatedAt: new Date().toISOString(), peakConcurrency: 1, integritySha256: "0".repeat(64) }),
       publishAssociations: async () => undefined,
@@ -122,8 +123,14 @@ function syntheticDeps(render: () => void, config: ReviewGateConfig): InPlaceLif
     notify: () => undefined,
     wake: { wake: async () => undefined },
     activity: { add: () => undefined },
-    dispatch: { record: () => undefined },
     indicator: { update: render },
+  };
+  return {
+    ...shared,
+    events: new TaskEventPublication({
+      ...shared, ...shared.persistence, ...shared.wake, bookkeeping: { tolerate: async (_task, _step, run) => { await run(); } },
+    }),
+    dispatch: { record: () => undefined },
     config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: { acquireAfterRoute: async () => undefined, routeOf: () => [] },
     steering: {

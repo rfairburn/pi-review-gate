@@ -168,6 +168,13 @@
         }
       ]
     },
+    "tests/boundary-publication.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Worker event publication and durability.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/domain-owner.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Background owner lifecycle.",

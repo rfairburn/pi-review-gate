@@ -2345,6 +2345,8 @@ jobs:
         # #1288: a real open read handle makes Windows refuse the rename.
         timeout-minutes: 3
         run: node scripts/test-scratch.cjs -- node --test --test-name-pattern="^#1288 " dist-test/tests/settings-config-write-publication.test.js
+      - name: Worker event publication and durability (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-publication.test.js
       - name: Background owner lifecycle (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-owner.test.js
       - name: Manual recovery commands and ownership handoff (Node 24)

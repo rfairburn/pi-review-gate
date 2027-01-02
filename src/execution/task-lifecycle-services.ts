@@ -16,7 +16,7 @@ import type { ExecutorLiveControl, SubtaskDispatchRecord } from "./types";
 import type { SubtaskWakeKind } from "./subtask-notifications";
 import type { WorkerRunReports } from "./worker-dispatch";
 
-/** The save() result shape the runners observe for persisted-snapshot sync. */
+/** What one save made durable. Only ./task-event-publication applies it to an event. */
 export interface PersistedGroupRevision {
   revision: number;
   updatedAt: string;
@@ -31,15 +31,13 @@ export interface PersistedGroupRevision {
  */
 export type WakeKind = SubtaskWakeKind;
 
-/** Persistence-aware event snapshot handed to state wakes. */
-export interface EventSnapshot {
-  group: BackgroundExecutionGroup;
-  task: BackgroundTaskRecord;
-}
-
-/** Durable save and association publication (the controller's tail orderings). */
+/**
+ * Durable save and association publication (the controller's tail orderings),
+ * for steps that announce no result. The save's receipt is deliberately opaque
+ * here: only ./task-event-publication matches one to an event.
+ */
 export interface LifecyclePersistence {
-  save(group: BackgroundExecutionGroup): Promise<PersistedGroupRevision>;
+  save(group: BackgroundExecutionGroup): Promise<unknown>;
   publishAssociations(): Promise<void>;
 }
 
@@ -61,9 +59,9 @@ export interface LifecycleDispatch {
   record(group: BackgroundExecutionGroup, task: BackgroundTaskRecord, record: SubtaskDispatchRecord): void;
 }
 
-/** Result/state wake delivery (wake-delivery module sequencing). */
+/** Wakes that report the live record (wake-delivery module sequencing). */
 export interface LifecycleWake {
-  wake(task: BackgroundTaskRecord, kind: WakeKind, content: string, eventSnapshot?: EventSnapshot): Promise<void>;
+  wake(task: BackgroundTaskRecord, kind: WakeKind, content: string): Promise<void>;
 }
 
 /** Live worker-launch configuration, read at each use (never captured). */

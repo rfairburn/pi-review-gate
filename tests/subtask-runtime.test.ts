@@ -33,7 +33,7 @@ import {
   type BackgroundTaskRecord,
   type BackgroundTaskState,
 } from "../src/execution/task-state";
-import { transitionEventSnapshot } from "../src/execution/task-lifecycle-helpers";
+import { TaskEventPublication, type EventSnapshot } from "../src/execution/task-event-publication";
 import { renderSubtaskEventCollapsed } from "../src/message-expansion";
 import { visibleLineWidth } from "../src/presentation-hints";
 import { createState } from "../src/state";
@@ -366,12 +366,27 @@ test("completion notification reports the live row's final total for every worke
   }
 });
 
-test("a waiting completion keeps its total when the task continues before delivery", () => {
+test("a waiting completion keeps its total when the task continues before delivery", async () => {
   const task = taskAt("Continued", [["running", 10], ["landed", 60]]);
-  const snapshot = transitionEventSnapshot(groupOf("execute", task), task);
+  let written!: () => void;
+  const writing = new Promise<void>((resolve) => { written = resolve; });
+  const delivered: Array<EventSnapshot | undefined> = [];
+  const landing = new TaskEventPublication({
+    save: async () => { await writing; return { revision: 2, updatedAt: at(60), peakConcurrency: 1, integritySha256: "" }; },
+    publishAssociations: async () => undefined,
+    wake: async (_task, _kind, _content, event) => { delivered.push(event); },
+    notify: () => undefined,
+    activity: { add: () => undefined },
+    bookkeeping: { tolerate: async (_task, _step, run) => { await run(); } },
+    indicator: { update: () => undefined },
+  }).landed(groupOf("execute", task), task, { kind: "completion", content: "Done." });
   transitionTaskState(task, "queued", at(100));
   transitionTaskState(task, "failed", at(500));
-  assert.match(formatExecutionEvent(snapshot.group, snapshot.task, "completion", "Done."), /^Runtime: 1m00s$/m);
+  written();
+  await landing;
+  const [event] = delivered;
+  assert.ok(event);
+  assert.match(formatExecutionEvent(event.group, event.task, "completion", "Done."), /^Runtime: 1m00s$/m);
 });
 
 /** A failure notice exactly as the wake path delivers it. */

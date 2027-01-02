@@ -27,6 +27,7 @@ import {
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import type { ContinuationProgressUpdate, SubtaskProgressUpdate } from "../src/execution/types";
 import { inPlaceProgress, type InPlaceLifecycleDeps } from "../src/execution/inplace-task-lifecycle";
+import { TaskEventPublication } from "../src/execution/task-event-publication";
 import {
   waveContinuationProgress,
   waveProgress,
@@ -137,8 +138,10 @@ function lifecycleDeps(
     dispatch: { record: () => undefined },
     indicator: { update: () => undefined },
   };
+  const events = new TaskEventPublication({ ...shared, ...persistence, ...wake, bookkeeping: { tolerate: async (_task, _step, run) => { await run(); } } });
   const waveDeps: WaveLifecycleDeps = {
     ...shared,
+    events,
     config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as WaveLifecycleDeps["executor"],
     steering: {} as unknown as WaveLifecycleDeps["steering"],
@@ -151,6 +154,7 @@ function lifecycleDeps(
   };
   const inPlaceDeps: InPlaceLifecycleDeps = {
     ...shared,
+    events,
     config: { forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as InPlaceLifecycleDeps["executor"],
     steering: {} as unknown as InPlaceLifecycleDeps["steering"],

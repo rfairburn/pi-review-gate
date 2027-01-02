@@ -1603,6 +1603,8 @@ jobs:
           node --test
           --test-name-pattern="^an ordinary wave bounds concurrency, refills slots, integrates in declared order, and leaves the source alone$"
           dist-test/tests/wave-controller.test.js
+      - name: Staged review basis commit and rollback (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/contract-basis.test.js
       - name: Native review evidence basis (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-evidence.test.js
       - name: Native review hook transactions (Node 24)

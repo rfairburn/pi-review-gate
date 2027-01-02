@@ -31,6 +31,7 @@ import { CAPTURE_TIMEOUT_REASON, describeReviewCheckpointFailure, reviewCaptureT
 import { startReviewCaptureDeadline } from "./review-capture-deadline";
 import { relativeByFullName } from "./short-names";
 import { isLostLocalGitReviewCheckpoint } from "./review-checkpoint-transition";
+import { PrivateReviewBasis, StagedReviewBasis } from "./staged-review-basis";
 import {
   acquireReviewWorkspaceSnapshot,
   ephemeralCheckpointReleaseWarning,
@@ -1303,11 +1304,6 @@ export async function settleReviewEvidence(
       // descriptor is still not this run's interval.
       && (boundExchange === undefined
         || (boundExchange.baseline === boundExchangeBaseline && provenLost(boundExchangeBaseline)));
-    // The completion this run produced is recorded by the caller. Promotion and
-    // rollback may act on that exact record only — never on another completion
-    // that merely matches its sequence or position, and never on another owner's
-    // or a replacement exchange's record.
-    let completedGapExchange: ReviewExchangeContext | undefined;
     const ownsCumulativeBasis = (): boolean => ownsWindowBasis() && ownsLiveExchange();
     const requireLiveGapOwnership = (): void => {
       if (!ownsCumulativeBasis()) {
@@ -1405,14 +1401,6 @@ export async function settleReviewEvidence(
         }
       }
     };
-    // At the promotion boundary after the exchange was completed, no exchange may
-    // be active at all, and the last completion must be the exact record this
-    // run produced — never a newer one that took its place.
-    const ownsCompletedExchange = (): boolean => window !== undefined
-      && window.activeExchange === undefined
-      && (boundExchange === undefined
-        ? window?.exchanges.length === boundExchangeCount
-        : completedGapExchange !== undefined && window.exchanges.at(-1) === completedGapExchange);
     if (mayRebase && !ownsCumulativeBasis()) {
       // Refused before any note, capture, staging or review: the window and its
       // exchange keep their own baselines, and the proven loss keeps the same
@@ -1442,18 +1430,10 @@ export async function settleReviewEvidence(
       if (input.evidence) recordReviewEvidenceNote(input.evidence, LOST_GIT_BASELINE_DEFERRED_NOTE);
       return { evidenceUnavailable: failure, evidenceCoverageNotice: warning, noReviewReason: "git_loss_adoption_deferred" };
     };
-    let committed = false;
-    let cancelled = false;
-    let released = false;
-    let releaseForward: (() => Promise<void>) | undefined;
+    // Private until a commit transfers it to the window. Every pre-commit exit
+    // below releases it, including a settlement that was merely cancelled.
+    let replacement: PrivateReviewBasis<UnifiedReviewBaseline> | undefined;
     let captureDeadline: ReturnType<typeof startReviewCaptureDeadline> | undefined;
-    const abandon = async (): Promise<void> => {
-      // Commitment alone owns the record away from this cleanup. A settlement
-      // that was merely cancelled still has to release its private capture.
-      if (committed || released) return;
-      released = true;
-      await releaseForward?.();
-    };
     try {
       if (!mayRebase) {
         // A caller that adopts no replacement — a consultation (a reviewer
@@ -1508,7 +1488,6 @@ export async function settleReviewEvidence(
           },
         };
       }
-      let forward: UnifiedReviewBaseline | undefined;
       // Not ready is not a failed capture: tracked background work must not
       // reach either fallback disposition, because both would settle the live
       // exchange or replace the basis the retry needs in order to prove the
@@ -1546,14 +1525,16 @@ export async function settleReviewEvidence(
         // assessed the gap, and a replacement can be committed without any
         // invocation at all. What it covers is disclosed by the neutral gap
         // notice now and by the durable note at publication.
-        forward = { kind: "checkpoint", descriptor, cwd: input.cwd, capturedAt: new Date().toISOString() };
         // Cleanup only, and only while no owner holds the descriptor: the
         // shared release warns on an unconfirmed release, it never decides
         // this outcome and never replaces the loss itself.
-        releaseForward = releaseEphemeralCheckpoint(
-          () => releaseCheckpoint(descriptor.root, descriptor, input.checkpointScope),
-          "releasing the replacement file-snapshot review baseline",
-          input.notify,
+        replacement = new PrivateReviewBasis(
+          { kind: "checkpoint", descriptor, cwd: input.cwd, capturedAt: new Date().toISOString() },
+          releaseEphemeralCheckpoint(
+            () => releaseCheckpoint(descriptor.root, descriptor, input.checkpointScope),
+            "releasing the replacement file-snapshot review baseline",
+            input.notify,
+          ),
         );
       } else {
         cause = descriptor
@@ -1568,7 +1549,7 @@ export async function settleReviewEvidence(
           await refuse();
         }
       }
-      if (forward && input.evidence) {
+      if (replacement && input.evidence) {
         // The per-file comparison boundary moves with the workspace baseline,
         // so a path written only during the lost interval cannot resurface as
         // a new side effect in a later review. Candidates outside the review
@@ -1578,7 +1559,7 @@ export async function settleReviewEvidence(
         // in-root file by its canonical absolute path while the process reached
         // the same directory through a symlinked ancestor; the checkpoint's
         // verified root and the lexical cwd are one directory under two names.
-        const refreshRoots = workspaceRootSpellings(input.cwd, descriptorWorkspaceRoot(forward.descriptor));
+        const refreshRoots = workspaceRootSpellings(input.cwd, descriptorWorkspaceRoot(replacement.basis.descriptor));
         for (const candidate of input.evidence.candidates.values()) {
           const refreshRoot = refreshRoots.find((root) => insideWorkspaceRoots(candidate.absolutePath, [root]) !== undefined);
           if (refreshRoot === undefined) continue;
@@ -1609,12 +1590,11 @@ export async function settleReviewEvidence(
           // late too: adopt neither part and release the record it published.
           // As for a late record inside the capture itself, an unconfirmed
           // release stops here rather than settling over the retained record.
-          const late = forward.descriptor;
-          forward = undefined;
+          const late = replacement;
+          replacement = undefined;
           refreshedCandidateBaselines = undefined;
-          released = true;
           try {
-            await releaseCheckpoint(input.cwd, late, input.checkpointScope);
+            await late.release(() => releaseCheckpoint(input.cwd, late.basis.descriptor, input.checkpointScope));
           } catch (error) {
             throw new Error(`review gate: the Git-loss replacement capture could not confirm its own cleanup; retry baseline verification (${error instanceof Error ? error.message : String(error)})`);
           }
@@ -1622,12 +1602,14 @@ export async function settleReviewEvidence(
           cause = `${cause}; no verified replacement snapshot could be captured (${describeReviewCheckpointFailure("replacement baseline capture", captureDeadline.signal.reason)})`;
         }
       }
+      // Acquisition is over: this run either holds this exact replacement or none.
+      const forward = replacement;
       // The per-file and workspace boundaries are published together so a
       // persistence callback can never save a mix of the old and new bases. The
       // gap's own review reads a separate view of the original candidates, so
       // no post-gap byte is ever presented to it as a captured before-state.
       const applyRefreshedCandidateBaselines = (): void => {
-        if (!window || !forward || window.baseline !== forward) return;
+        if (!window || !forward || window.baseline !== forward.basis) return;
         if (!refreshedCandidateBaselines || !input.evidence) return;
         for (const [absolutePath, snapshot] of refreshedCandidateBaselines) {
           const candidate = input.evidence.candidates.get(absolutePath);
@@ -1644,7 +1626,9 @@ export async function settleReviewEvidence(
       };
       // A lost Git basis is never a valid response basis, but only a baseline
       // whose exact descriptor was proven lost may move to the replacement.
-      const publish = (exchangeCompleted: boolean): void => {
+      // `completing` is the staged transition whose exchange already completed;
+      // without one the bound exchange is still live and moves with the window.
+      const publish = (completing?: StagedReviewBasis): void => {
         if (!window || !forward) return;
         // The warning and the capture both yield, so the identity the loss was
         // proved at — and the continued ABSENCE of the root-local Git metadata —
@@ -1659,11 +1643,11 @@ export async function settleReviewEvidence(
         // (before this run completes anything) or be exactly the completed one
         // with nothing active any more. A window that no longer owns them is
         // refused, never partly re-baselined.
-        if (!ownsWindowBasis() || !ownsReviewWindow() || !(exchangeCompleted ? ownsCompletedExchange() : ownsLiveExchange())) {
+        if (!ownsWindowBasis() || !ownsReviewWindow() || !(completing ? completing.ownsCompletedExchange() : ownsLiveExchange())) {
           throw new Error("review gate: Git-loss baseline ownership changed before promotion");
         }
-        window.baseline = forward;
-        if (!exchangeCompleted && boundExchange) boundExchange.baseline = forward;
+        window.baseline = forward.basis;
+        if (!completing && boundExchange) boundExchange.baseline = forward.basis;
         applyRefreshedCandidateBaselines();
         // Durable coverage disclosure is recorded by the caller that commits this
         // promotion, not here: `publish` only moves the basis.
@@ -1698,7 +1682,7 @@ export async function settleReviewEvidence(
         const outcome = await evidenceUnavailable(failure, undefined, cause);
         input.signal?.throwIfAborted();
         if (!isUnavailableEvidence(outcome)) {
-          await abandon();
+          await forward?.release();
           throw new Error("review gate: an unreviewed Git-loss settlement was expected");
         }
         // The warning is an await boundary: a callback that completed the bound
@@ -1717,10 +1701,10 @@ export async function settleReviewEvidence(
         // exchange so a later review re-proves the same loss.
         requireReviewWindow();
         if (writerNotReady()) {
-          await abandon();
+          await forward?.release();
           return await adoptionDeferred();
         }
-        publish(false);
+        publish();
         // Only a replacement moves the comparison basis, so only a replacement may
         // own its record away from cleanup or bound this interval's coverage. With
         // none captured the ORIGINAL Git descriptor is still this window's basis:
@@ -1728,7 +1712,7 @@ export async function settleReviewEvidence(
         // review that compares that same before-state never carries a claim that it
         // cannot be compared or that a new baseline is required.
         if (forward !== undefined) {
-          committed = true;
+          forward.transfer();
           recordCommittedGap(true);
         }
         if (input.evidence) {
@@ -1779,7 +1763,7 @@ export async function settleReviewEvidence(
         // only at the guarded completion boundary, against the exact exchange this
         // run owns and the exact completion it produced.
         const toolBasis: ReviewBaseline = { kind: "tool", cwd: input.cwd, capturedAt: new Date().toISOString(), fallback: true };
-        const staged = await tools(true, toolBasis, LOST_GIT_BASELINE_GAP_NOTICE_WITHOUT_REPLACEMENT, undefined, true, failure, { cause, deferSessionLatch: true });
+        const fallback = await tools(true, toolBasis, LOST_GIT_BASELINE_GAP_NOTICE_WITHOUT_REPLACEMENT, undefined, true, failure, { cause, deferSessionLatch: true });
         // The warning is an await boundary: a writer that started while it was
         // pending, or a window the session stopped reviewing, stops this
         // settlement before its staged Tools-only basis is ever committed.
@@ -1795,59 +1779,35 @@ export async function settleReviewEvidence(
         // the window's original basis and the original active exchange, exactly
         // as the raw replacement path does; only the raw path owns a checkpoint
         // record to release.
-        const originalToolWindowBaseline = window?.baseline;
-        const originalToolExchange = window?.activeExchange;
-        const originalToolExchangeBaseline = originalToolExchange?.baseline;
-        const originalToolRequestIndex = window?.nextExchangeRequestIndex ?? 0;
-        const restoreToolOriginals = (): void => {
-          if (!window) return;
-          if (window.baseline === toolBasis) window.baseline = originalToolWindowBaseline;
-          if (originalToolExchange && !window.activeExchange
-            && completedGapExchange !== undefined
-            && window.exchanges.at(-1) === completedGapExchange) {
-            window.exchanges.pop();
-            window.activeExchange = originalToolExchange;
-            window.nextExchangeRequestIndex = originalToolRequestIndex;
-          }
-          const exchange = window.activeExchange;
-          if (exchange !== undefined && exchange === originalToolExchange && exchange.baseline === toolBasis) {
-            exchange.baseline = originalToolExchangeBaseline;
-          }
-        };
-        const stagedTool: SettledBaseline = {
-          ...staged,
+        const staged = new StagedReviewBasis(window, new PrivateReviewBasis(toolBasis), "recorded_exchange");
+        const settled: SettledBaseline = {
+          ...fallback,
           reviewedBaseline: toolBasis,
           ownershipTransferred: false,
           checkGapExchangeBeforeCompletion: requireGapCommitBoundary,
-          recordGapExchangeCompletion: (completed: ReviewExchangeContext): void => {
-            completedGapExchange = completed;
-          },
+          recordGapExchangeCompletion: (completed) => staged.recordCompletion(completed),
           promoteBaseline: (): void => {
-            if (committed || cancelled) return;
-            if (!ownsWindowBasis() || !ownsCompletedExchange() || !ownsReviewWindow()) {
-              throw new Error("review gate: Git-loss baseline ownership changed before promotion");
-            }
-            requireArmedWorkspaceIdentity();
-            staged.promoteBaseline?.();
-            // The committed Tools-only fallback IS the session transition its
-            // warning announced: with no verified replacement, later turns act
-            // Tools only until a capture recovers, rather than retrying capture
-            // here. A cancelled or refused settlement never reaches this line.
-            if (primarySessionLatchDue()) latchPrimarySnapshotFallback(policy.session);
-            committed = true;
-            stagedTool.ownershipTransferred = true;
+            const outcome = staged.commit(() => {
+              if (!ownsWindowBasis() || !staged.ownsCompletedExchange() || !ownsReviewWindow()) {
+                throw new Error("review gate: Git-loss baseline ownership changed before promotion");
+              }
+              requireArmedWorkspaceIdentity();
+              fallback.promoteBaseline?.();
+              // The committed Tools-only fallback IS the session transition its
+              // warning announced: with no verified replacement, later turns act
+              // Tools only until a capture recovers, rather than retrying capture
+              // here. A cancelled or refused settlement never reaches this line.
+              if (primarySessionLatchDue()) latchPrimarySnapshotFallback(policy.session);
+            });
+            if (outcome !== "committed") return;
+            settled.ownershipTransferred = true;
             recordCommittedGap(false);
           },
-          cancelSettlement: async (): Promise<boolean> => {
-            if (committed || cancelled) return false;
-            cancelled = true;
-            restoreToolOriginals();
-            return true;
-          },
+          cancelSettlement: () => staged.cancel(),
         };
-        return stagedTool;
+        return settled;
       }
-      const staged = await tools(true, forward, LOST_GIT_BASELINE_GAP_NOTICE, undefined, true, failure, { cause, noSessionLatch: true });
+      const fallback = await tools(true, forward.basis, LOST_GIT_BASELINE_GAP_NOTICE, undefined, true, failure, { cause, noSessionLatch: true });
       // The mandatory warning is an await boundary, and the consumed exchange is
       // still active at this point. Its live baseline is verified once more here,
       // before anything completes it: a distinct sound descriptor substituted
@@ -1864,7 +1824,7 @@ export async function settleReviewEvidence(
       // `/review-clear` that detached this window, releases the staged
       // replacement here rather than committing a gap nobody owns any more.
       if (writerNotReady()) {
-        await abandon();
+        await forward.release();
         return await adoptionDeferred();
       }
       requireReviewWindow();
@@ -1879,62 +1839,39 @@ export async function settleReviewEvidence(
       // releases the record; a caller that never promotes releases it through
       // the same cleanup instead of orphaning it. After commitment the window's
       // ordinary baseline ownership and shared close-time cleanup own it.
-      const originalWindowBaseline = window?.baseline;
-      const originalExchange = window?.activeExchange;
-      const originalExchangeBaseline = originalExchange?.baseline;
-      const originalRequestIndex = window?.nextExchangeRequestIndex ?? 0;
-      const restoreOriginals = (): void => {
-        if (!window) return;
-        if (window.baseline === forward) window.baseline = originalWindowBaseline;
-        if (originalExchange && !window.activeExchange
-          && completedGapExchange !== undefined
-          && window.exchanges.at(-1) === completedGapExchange) {
-          window.exchanges.pop();
-          window.activeExchange = originalExchange;
-          window.nextExchangeRequestIndex = originalRequestIndex;
-        }
-        const exchange = window.activeExchange;
-        if (exchange !== undefined && exchange === originalExchange && exchange.baseline === forward) exchange.baseline = originalExchangeBaseline;
-      };
+      const staged = new StagedReviewBasis(window, forward, "recorded_exchange");
       const settled: SettledBaseline = {
-        ...staged,
-        reviewedBaseline: forward,
+        ...fallback,
+        reviewedBaseline: forward.basis,
         ownershipTransferred: false,
-        releaseOrphan: abandon,
+        releaseOrphan: () => forward.release(),
         gapBundleCandidates,
         checkGapExchangeBeforeCompletion: requireGapCommitBoundary,
-        recordGapExchangeCompletion: (completed: ReviewExchangeContext): void => {
-          completedGapExchange = completed;
-        },
+        recordGapExchangeCompletion: (completed) => staged.recordCompletion(completed),
         promoteBaseline: (): void => {
-          if (committed || cancelled) return;
-          publish(true);
-          if (completedGapExchange !== undefined) {
-            completedGapExchange.activityCutoff = true;
-            retainGapPassActivity(completedGapExchange);
-          }
-          // Same boundary as the fallback-Off path: with no gap exchange to
-          // complete, the window itself carries the forward-only boundary.
-          else if (window !== undefined) window.forwardOnlyGap = window.nextExchangeSequence - 1;
-          committed = true;
+          const outcome = staged.commit((completed) => {
+            publish(staged);
+            if (completed !== undefined) {
+              completed.activityCutoff = true;
+              retainGapPassActivity(completed);
+            }
+            // Same boundary as the fallback-Off path: with no gap exchange to
+            // complete, the window itself carries the forward-only boundary.
+            else if (window !== undefined) window.forwardOnlyGap = window.nextExchangeSequence - 1;
+          });
+          if (outcome !== "committed") return;
           settled.ownershipTransferred = true;
           settled.releaseOrphan = undefined;
           recordCommittedGap(true);
         },
-        cancelSettlement: async (): Promise<boolean> => {
-          if (committed || cancelled) return false;
-          cancelled = true;
-          restoreOriginals();
-          await abandon();
-          return true;
-        },
+        cancelSettlement: () => staged.cancel(),
       };
       return settled;
     } catch (error) {
       // Every pre-commit exit — a rejected or aborted mandatory warning, a
       // cancellation boundary, or any later failure — releases the private
       // replacement before the original failure keeps its own identity.
-      await abandon();
+      await replacement?.release();
       throw error;
     } finally {
       captureDeadline?.dispose();
@@ -2051,74 +1988,47 @@ export async function settleReviewEvidence(
       if (failure instanceof ReviewEvidenceUnavailable && !input.signal?.aborted) return evidenceUnavailable(failure.failure, toolBaseline, failure.localCause);
       throw failure;
     }
-    const baseline: UnifiedReviewBaseline = { kind: "checkpoint", descriptor: captured.value, cwd: input.cwd, capturedAt: new Date().toISOString(), toolOnlyHistory: true };
     // Cleanup is warning-only, so neither a cancellation nor a genuine failure
     // below is replaced by an unconfirmed release of the recovered capture, and
     // the same refusal is disclosed rather than swallowed.
     const releaseRecovered = (): Promise<void> => releaseRecovery(captured.value);
-    // The recovered basis is staged until the warning/cancellation boundary
-    // succeeds. Until promotion, the original tool window/exchange identities
-    // are untouched; any cancellation restores them and releases this capture.
-    const originalWindowBaseline = input.window?.baseline;
-    const originalExchange = input.window?.activeExchange;
-    const originalExchangeBaseline = originalExchange?.baseline;
-    const originalExchangeCount = input.window?.exchanges.length;
-    const originalRequestIndex = input.window?.nextExchangeRequestIndex;
-    const restoreOriginalBaselines = (): void => {
-      const window = input.window;
-      if (!window) return;
-      if (window.baseline === baseline) window.baseline = originalWindowBaseline;
-      // The delayed Primary warning runs after completeActiveExchange. Undo
-      // only this staged recovery's derived completion, keeping the original
-      // exchange and retained evidence available to the next prompt.
-      if (originalExchange && !window.activeExchange
-        && window.exchanges.length === originalExchangeCount! + 1
-        && window.exchanges.at(-1)?.sequence === originalExchange.sequence) {
-        window.exchanges.pop();
-        window.activeExchange = originalExchange;
-        window.nextExchangeRequestIndex = originalRequestIndex!;
-      }
-      const exchange = window.activeExchange;
-      if (exchange === originalExchange && exchange?.baseline === baseline) exchange.baseline = originalExchangeBaseline;
-    };
+    const recovered = new PrivateReviewBasis<UnifiedReviewBaseline>(
+      { kind: "checkpoint", descriptor: captured.value, cwd: input.cwd, capturedAt: new Date().toISOString(), toolOnlyHistory: true },
+      releaseRecovered,
+    );
     // The recovered descriptor and its promoted basis stay private to this run
-    // until the caller commits them at the pre-invocation boundary. A shared
-    // persistence save cannot observe a descriptor that a later rollback is
-    // still allowed to release.
-    let recoveryCommitted = false;
-    let recoveryCancelled = false;
-    let staged: SettledBaseline | undefined;
-    const commitRecoveredBaseline = (): void => {
-      if (recoveryCommitted) return;
-      if (recoveryCancelled) throw new Error("review gate: a cancelled recovery baseline cannot be committed");
-      if (!staged?.promoteBaseline) throw new Error("review gate: staged recovery promotion is unavailable");
-      staged.promoteBaseline();
-      recoveryCommitted = true;
-    };
-    const cancelSettlement = async (): Promise<boolean> => {
-      if (recoveryCommitted || recoveryCancelled) return false;
-      recoveryCancelled = true;
-      restoreOriginalBaselines();
-      await releaseRecovered();
-      return true;
-    };
+    // until the warning/cancellation boundary succeeds and the caller commits
+    // them at the pre-invocation boundary. A shared persistence save cannot
+    // observe a descriptor that a later rollback is still allowed to release.
+    // The delayed Primary warning runs after completeActiveExchange, so a
+    // cancellation also undoes this recovery's derived completion, keeping the
+    // original exchange and retained evidence available to the next prompt.
+    const staged = new StagedReviewBasis(input.window, recovered, "next_bound_sequence");
     try {
-      staged = await tools(false, baseline, `Snapshot capture recovered; a NEW baseline was established for subsequent captures. ${TOOL_ONLY_HISTORY_NOTICE}`, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, true);
+      const settled = await tools(false, recovered.basis, `Snapshot capture recovered; a NEW baseline was established for subsequent captures. ${TOOL_ONLY_HISTORY_NOTICE}`, PRIMARY_SNAPSHOT_RECOVERED_USER_NOTE, true);
+      const commitRecoveredBaseline = (): void => {
+        const outcome = staged.commit(() => {
+          if (!settled.promoteBaseline) throw new Error("review gate: staged recovery promotion is unavailable");
+          settled.promoteBaseline();
+        });
+        if (outcome === "cancelled") throw new Error("review gate: a cancelled recovery baseline cannot be committed");
+      };
       input.signal?.throwIfAborted();
       const ownershipTransferred = Boolean(input.window);
       const deferred = ownershipTransferred && options.deferRecoveredBaselinePromotion === true;
       if (ownershipTransferred && !deferred) commitRecoveredBaseline();
       return {
-        ...staged,
-        reviewedBaseline: baseline,
+        ...settled,
+        reviewedBaseline: recovered.basis,
+        // Without a window the caller owns cleanup, including any retry after an unconfirmed release.
         releaseOrphan: ownershipTransferred ? undefined : releaseRecovered,
         ownershipTransferred,
-        ...(ownershipTransferred ? { cancelSettlement } : {}),
+        ...(ownershipTransferred ? { cancelSettlement: () => staged.cancel() } : {}),
         ...(deferred ? { promoteBaseline: commitRecoveredBaseline } : {}),
       };
     } catch (error) {
-      restoreOriginalBaselines();
-      return rethrowAfterRelease(error, releaseRecovered);
+      staged.revert();
+      return rethrowAfterRelease(error, () => recovered.release());
     }
   }
   try {

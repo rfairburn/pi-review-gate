@@ -135,7 +135,6 @@ import type {
   PeerUiSnapshot,
 } from "./peer-ui-protocol";
 import {
-  isValidNativeSessionId,
   type SessionHostsEntry,
   type SessionHostsSnapshot,
   type SessionSpawnInput,
@@ -160,6 +159,12 @@ import {
   type OwningHostServiceDependencies,
   type StartedNewSessionOutcome,
 } from "./owning-host-service";
+import {
+  RowReplacementReadinessOwner,
+  rowReplacementReadiness,
+  type RowReplacementReadiness,
+  type RowReplacementReadinessRequest,
+} from "./row-replacement-readiness";
 import {
   assertHostShortcutsDistinct,
   DEFAULT_HOST_SHORTCUTS,
@@ -450,11 +455,6 @@ const CREATE_ON_PEER_REFUSED_MESSAGE =
   "The remote host did not accept that create; nothing was started";
 /** One wording source for uncertainty: the sidebar's own fixed notice. */
 const CREATE_ON_PEER_UNKNOWN_MESSAGE = CREATE_ON_PEER_UNCERTAIN_NOTICE;
-// One bounded readiness deadline for a just-spawned exited-row replacement:
-// PTY spawn is not native readiness, and startup/disconnect uncertainty must
-// fail closed rather than hang the restart forever.
-const ROW_RESUME_READY_DEADLINE_MS = 60_000;
-
 /** Public options for the optional standalone native session host. */
 export interface SessionHostOptions {
   packageRoot: string;
@@ -730,8 +730,6 @@ class MainFailure extends Error {
 
 class HostShortcutStartupFailure extends Error {}
 
-type RowResumeReadiness = "ready" | "pending" | "failed";
-
 /**
  * The rectangle a native frame actually filled inside the native pane (#474).
  *
@@ -752,34 +750,6 @@ function nativeContentRect(pane: HostPaneRect, frame: { cols: number, rows: numb
 function sameCanonicalGeometry(a: CanonicalSessionGeometry | undefined, b: CanonicalSessionGeometry | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   return a.cols === b.cols && a.rows === b.rows && a.revision === b.revision;
-}
-
-/**
- * Readiness of an exited-row replacement child: an owned live process AND a
- * genuine authenticated CURRENT conversation observed on the manager's live
- * field. PTY spawn, the retained `lastNativeSession`, an original reservation,
- * or a launch/name guess are never readiness. `expectedSessionId` is the exact
- * branded saved admission for a saved restart; a fresh restart leaves it
- * undefined and accepts any safe new current id. A row with no live process or
- * a confirmed error/exit can never become ready.
- */
-function rowResumeReadiness(
-  view: NativeInstanceView | undefined,
-  expectedSessionId: string | undefined,
-): RowResumeReadiness {
-  if (!view) return "failed";
-  if (view.lifecycle === "error") return "failed";
-  // Only a positively dead replacement child is an actual exit; missing or
-  // unknown liveness is never accepted as one.
-  if (view.lifecycle === "exited" && view.hasLiveProcess === false) return "failed";
-  if (view.lifecycle !== "alive" || view.hasLiveProcess !== true) return "pending";
-  const current = view.nativeSession;
-  if (!current || !isValidNativeSessionId(current.sessionId)
-    || !Number.isSafeInteger(current.epoch) || current.epoch < 1) {
-    return "pending";
-  }
-  if (expectedSessionId !== undefined && current.sessionId !== expectedSessionId) return "failed";
-  return "ready";
 }
 
 function snapshotOptions(options: SessionHostOptions): HostSnapshot {
@@ -1486,11 +1456,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
   const rowResumeTasks = new Map<string, RowResumeAttempt>();
   const rowResumeTaskSet = new Set<Promise<void>>();
   const rowResumeRequests = new Map<number, { readonly oldId: string; readonly controller: AbortController }>();
-  // Exited-row restart native readiness is event-driven only: the manager's
-  // existing onChange callback wakes these waiters (there is no polling, timer
-  // loop, PID scan, or additional terminal owner). Each waiter is registered
-  // for exactly one replacement child id and removed on settlement.
-  const rowReadinessWaiters = new Map<string, Set<(forced: RowResumeReadiness | undefined) => void>>();
   const deferredRowResumes = new Map<number, { readonly requestId: number; readonly id: string; readonly retryNative?: true }>();
   // A recovery no sidebar asked for (automatic or from a paired viewer) uses a
   // negative request id, which never names a sidebar request.
@@ -1584,6 +1549,10 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // remembered sessions no manager row stands for.
     rosterRecoveryFor: (view) => roster.recoveryFor(view),
     rosterUnavailableRows: (listedSlots) => unavailableInventoryRows(listedSlots),
+  });
+  const replacementReadiness = new RowReplacementReadinessOwner({
+    host: hostService,
+    shutdownRequested: () => shutdownRequested,
   });
   // The one owner of the LOCAL Saved picker's catalog, listings, opens, and
   // deletions (issue 323). Main routes its actions and lends it live views.
@@ -4200,79 +4169,11 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       // for this row's sender go out here too.
       nativeManagedLane?.recheckCallbackDelivery?.(id);
       messaging.changed(id);
-      const waiters = rowReadinessWaiters.get(id);
-      if (waiters !== undefined) {
-        for (const notify of [...waiters]) {
-          try { notify(undefined); } catch { /* one readiness waiter never disturbs the roster */ }
-        }
-      }
+      replacementReadiness.changed(id);
     }
     // A manager change (parsed child output, status, lifecycle) is drawn by the
     // next composition the writer can actually take.
     syncRosterAndSchedule(true);
-  }
-
-  /** Forced settlement of every outstanding readiness wait (shutdown only). */
-  function settleRowReadinessWaiters(outcome: RowResumeReadiness): void {
-    for (const waiters of [...rowReadinessWaiters.values()]) {
-      for (const notify of [...waiters]) {
-        try { notify(outcome); } catch { /* per-waiter shutdown settlement is best-effort */ }
-      }
-    }
-  }
-
-  /**
-   * Event-driven readiness wait for one just-created replacement child. The
-   * waiter is published BEFORE the current-state check so a readiness change
-   * (even a synchronous one that lands before create() returns) is never lost,
-   * and it is woken by the manager's existing onChange callback. Exactly one
-   * 60s deadline bounds unknown startup; a UI/listing cancellation never
-   * settles it (an already-started child still completes), while shutdown does.
-   * The listener and timer are always removed on settlement.
-   */
-  function awaitRowReadiness(id: string, expectedSessionId: string | undefined,
-    read = () => rowResumeReadiness(hostService.readRow(id), expectedSessionId)): Promise<RowResumeReadiness> {
-    return new Promise<RowResumeReadiness>((resolve) => {
-      let finished = false;
-      let timer: NodeJS.Timeout | undefined;
-      const waiters = rowReadinessWaiters.get(id) ?? new Set<(forced: RowResumeReadiness | undefined) => void>();
-      rowReadinessWaiters.set(id, waiters);
-      function finish(outcome: RowResumeReadiness): void {
-        if (finished) return;
-        finished = true;
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        waiters.delete(notify);
-        if (waiters.size === 0) rowReadinessWaiters.delete(id);
-        resolve(outcome);
-      }
-      function notify(forced: RowResumeReadiness | undefined): void {
-        if (finished) return;
-        if (forced !== undefined) {
-          finish(forced);
-          return;
-        }
-        let outcome: RowResumeReadiness;
-        try {
-          outcome = read();
-        } catch {
-          // A throwing metadata read is a readiness failure, never a leak: the
-          // listener and deadline timer settle through the same path, so no
-          // waiter outlives a failed/aborted evaluation.
-          outcome = "failed";
-        }
-        if (outcome !== "pending") finish(outcome);
-      }
-      waiters.add(notify);
-      if (shutdownRequested) {
-        finish("failed");
-        return;
-      }
-      timer = setTimeout(() => finish("failed"), ROW_RESUME_READY_DEADLINE_MS);
-      notify(undefined);
-    });
   }
 
   /**
@@ -4453,14 +4354,11 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     if (keepHighlight && adoptedRow !== undefined && adoptedRow !== itemId) ui.followRowReplacement(adoptedRow);
     try {
       const id = await launch.created;
-      const readiness = (): RowResumeReadiness => {
-        const view = owner.list().find((entry) => entry.id === id);
-        if (backend === undefined) return rowResumeReadiness(view, identity);
-        if (view === undefined || view.lifecycle === "error" || view.lifecycle === "exited") return "failed";
-        return view.lifecycle === "alive" && owner.hasProvedNativeConversation?.(id) === true
-          && owner.readNativeConversationIdentity?.(id)?.conversationId === identity ? "ready" : "pending";
-      };
-      if (await awaitRowReadiness(id, undefined, readiness) !== "ready" || readiness() !== "ready") {
+      const readinessRequest: RowReplacementReadinessRequest = backend === undefined
+        ? { id, backend: "pi", expectedSessionId: identity }
+        : { id, backend, expectedConversationId: identity };
+      if (await replacementReadiness.wait(readinessRequest, owner) !== "ready"
+        || replacementReadiness.read(readinessRequest, owner) !== "ready") {
         // Still running, for example at a sign-in or trust prompt: neither outcome is known.
         const waiting = owner.list().find((entry) => entry.id === id);
         if (waiting?.hasLiveProcess === true && (waiting.lifecycle === "alive" || waiting.lifecycle === "starting")) {
@@ -4609,7 +4507,12 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // exited placeholder may be replaced. This wait is event-driven through the
     // manager's existing onChange callback, bounded by one deadline, and is not
     // settled by a UI/listing cancellation.
-    const readiness = await awaitRowReadiness(createdId, expectedSessionId);
+    const readinessRequest: RowReplacementReadinessRequest = {
+      id: createdId,
+      backend: "pi",
+      expectedSessionId,
+    };
+    const readiness = await replacementReadiness.wait(readinessRequest);
     if (readiness !== "ready") {
       if (shutdownRequested || !sidebar) return;
       sidebar.failRowResume(requestId, ROW_RESUME_FAILURE);
@@ -4622,15 +4525,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // status frames can clear or change the current binding (or the saved id)
     // after the waiter resolved but before this continuation ran.
     if (shutdownRequested || !sidebar) return;
-    let createdView: NativeInstanceView | undefined;
+    let finalReadiness: RowReplacementReadiness;
     try {
-      createdView = owner.list().find((candidate) => candidate.id === createdId);
-    } catch {
-      createdView = undefined;
-    }
-    let finalReadiness: RowResumeReadiness;
-    try {
-      finalReadiness = rowResumeReadiness(createdView, expectedSessionId);
+      finalReadiness = replacementReadiness.read(readinessRequest, owner);
     } catch {
       finalReadiness = "failed";
     }
@@ -7371,7 +7268,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // Native readiness waits are settled before the restart tasks are
         // awaited: shutdown must never hang for the readiness deadline, and a
         // pending replacement child is left owned and untouched.
-        settleRowReadinessWaiters("failed");
+        replacementReadiness.settle("failed");
         await Promise.allSettled([...createTasks, ...localSavedOperations.pendingOpens(), ...rowStopTasks.values(), ...rowResumeTaskSet]);
       }
 
@@ -8240,10 +8137,7 @@ export const __test = Object.freeze({
   /** Exact production manager-view to sidebar-item mapping, for wiring regressions. */
   toSidebarItem,
   /** Pure readiness decision exposed for source regressions (no runtime effect). */
-  rowResumeReadiness: (
-    view: NativeInstanceView | undefined,
-    expectedSessionId: string | undefined,
-  ): "ready" | "pending" | "failed" => rowResumeReadiness(view, expectedSessionId),
+  rowResumeReadiness: rowReplacementReadiness,
   runWithDependencies(options: SessionHostOptions, overrides: Partial<MainDependencies>): Promise<number> {
     let snapshot: HostSnapshot;
     try {

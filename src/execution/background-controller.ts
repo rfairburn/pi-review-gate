@@ -125,6 +125,7 @@ import { runResearchContinuation, runResearchFresh, researchWorktree } from "./r
 import { assertWorktreeBelongsToRepo, requireResearchContinuationCheckpoint, requireUnchangedResearchWorkspace } from "./wave-worker";
 import { runInPlaceTaskContinuation, runInPlaceTaskFresh } from "./inplace-task-lifecycle";
 import { runWaveTaskContinuation, runWaveTaskFresh } from "./wave-task-lifecycle";
+import { TaskEventPublication } from "./task-event-publication";
 import type {
   LifecycleActivity,
   LifecycleBookkeeping,
@@ -978,7 +979,7 @@ export class BackgroundExecutionController {
     this.caps = {
       persistence: { save: (group) => this.save(group), publishAssociations: () => this.publishAssociations() },
       notify: (message) => this.input.notify?.(message),
-      wake: { wake: (task, kind, content, snapshot) => this.wake(task, kind, content, snapshot) },
+      wake: { wake: (task, kind, content) => this.wake(task, kind, content) },
       activity: { add: (task, phase, message) => this.addActivity(task, phase, message) },
       dispatch: { record: (group, task, record) => this.recordDispatch(group, task, record) },
       indicator: { update: () => this.updateIndicator() },
@@ -1045,8 +1046,18 @@ export class BackgroundExecutionController {
         faults: () => this.input.faults,
       },
     });
+    const events = new TaskEventPublication({
+      save: (group) => this.save(group),
+      publishAssociations: this.caps.persistence.publishAssociations,
+      wake: (task, kind, content, event) => this.wake(task, kind, content, event),
+      notify: this.caps.notify,
+      activity: this.caps.activity,
+      bookkeeping: this.caps.bookkeeping,
+      indicator: this.caps.indicator,
+    });
     this.researchDeps = {
       persistence: this.caps.persistence,
+      events,
       notify: this.caps.notify,
       wake: this.caps.wake,
       activity: this.caps.activity,
@@ -1070,6 +1081,7 @@ export class BackgroundExecutionController {
     };
     this.inplaceDeps = {
       persistence: this.caps.persistence,
+      events,
       notify: this.caps.notify,
       wake: this.caps.wake,
       activity: this.caps.activity,
@@ -1094,6 +1106,7 @@ export class BackgroundExecutionController {
     };
     this.waveDeps = {
       persistence: this.caps.persistence,
+      events,
       notify: this.caps.notify,
       wake: this.caps.wake,
       activity: this.caps.activity,

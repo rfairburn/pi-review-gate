@@ -3,15 +3,15 @@
  * background controller (#237). A research task owns a private wave capture,
  * a disposable read-only worktree, and a session-resumable worker; it never
  * lands, so it receives no conflict-gate or parent-checkpoint authority: only
- * the narrow lifecycle capabilities it uses (persistence, wake/activity,
+ * the narrow lifecycle capabilities it uses (persistence, events, wake/activity,
  * dispatch provenance, indicator, live config/executor, steering).
  *
  * The controller keeps admission, groups/task records (passed by reference),
  * save/steering tails, command transitions, and fault-hook ownership; worker
- * dispatch keeps runs and leases; this module owns the research lifecycle sequencing
- * including its own progress pipeline (dispatch capture → transition →
- * activity → identity → save → persisted-snapshot sync → wake → indicator)
- * with its exact persistence-failure disclosure.
+ * dispatch keeps runs and leases; ./task-event-publication saves and announces
+ * progress and outcomes; this module owns the research lifecycle sequencing
+ * including its own progress projection (dispatch capture → transition →
+ * activity → identity → publication).
  */
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
@@ -34,12 +34,8 @@ import { captureWaveBase, discoverWaveSource, readWaveCaptureRecord, type WaveCa
 import { createWorkerWorktree, type WorkerWorktree } from "./wave-worktrees";
 import { researchWorkspaceChanges } from "./wave-commits";
 import { sourceMutationCoordinator } from "./source-mutation-lease";
-import {
-  applyExecutorIdentity,
-  synchronizeEventSnapshot,
-  transitionEventSnapshot,
-} from "./task-lifecycle-helpers";
-import { publishStoppedTask } from "./task-recovery-notice";
+import { applyExecutorIdentity } from "./task-lifecycle-helpers";
+import type { TaskEventPublication } from "./task-event-publication";
 import type {
   LifecycleActivity,
   LifecycleConfig,
@@ -59,6 +55,7 @@ import type {
  */
 export interface ResearchLifecycleDeps {
   persistence: LifecyclePersistence;
+  events: Pick<TaskEventPublication, "progress" | "reported" | "stopped">;
   notify: LifecycleNotify;
   wake: LifecycleWake;
   activity: LifecycleActivity;
@@ -252,15 +249,10 @@ export function researchProgress(
   if (isDispatchCapture && update.dispatch) {
     deps.dispatch.record(group, task, update.dispatch);
   }
-  const saved = deps.persistence.save(group);
-  void saved.catch((error) => deps.notify(`review gate: failed to persist research progress: ${messageOf(error)}`));
-  const transition = next ? stateTransitionNotice(task, previous, next) : undefined;
-  const snapshot = transition ? transitionEventSnapshot(group, task) : undefined;
-  if (transition) void saved.then((persisted) => {
-    synchronizeEventSnapshot(snapshot!, persisted);
-    return deps.wake.wake(task, "state", transition, snapshot);
-  }).catch(() => undefined);
-  deps.indicator.update();
+  deps.events.progress(group, task, {
+    transition: next ? stateTransitionNotice(task, previous, next) : undefined,
+    reportUnsavedAs: "research progress",
+  });
 }
 
 export async function finishResearch(
@@ -304,12 +296,10 @@ export async function finishResearch(
     transitionTask(group, task, "reported");
     task.summary = report;
     task.error = undefined;
-    const snapshot = transitionEventSnapshot(group, task);
-    const persisted = await deps.persistence.save(group);
-    await deps.persistence.publishAssociations();
-    synchronizeEventSnapshot(snapshot, persisted);
-    await deps.wake.wake(task, "completion", formatResearchCompletion(task.taskId, report, task.reportPath), snapshot);
-    deps.indicator.update();
+    await deps.events.reported(group, task, {
+      kind: "completion",
+      content: formatResearchCompletion(task.taskId, report, task.reportPath),
+    }, "transition");
     return;
   } else if (result.status === "cancelled" || task.interruptionMode) {
     transitionTask(group, task, "interrupted", "interrupted");
@@ -325,7 +315,7 @@ export async function finishResearch(
   }
   task.updatedAt = new Date().toISOString();
   const notice = task.state === "interrupted" && !task.interruptionMode ? task.summary : undefined;
-  await publishStoppedTask(group, task, deps, notice);
+  await deps.events.stopped(group, task, notice);
   deps.indicator.update();
 }
 

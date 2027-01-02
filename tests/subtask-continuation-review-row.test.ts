@@ -20,6 +20,7 @@ import test from "node:test";
 import { normalizeConfig, type ReviewGateConfig } from "../src/config";
 import type { BackgroundExecutionGroup } from "../src/execution/background-group-store";
 import { inPlaceProgress, type InPlaceLifecycleDeps } from "../src/execution/inplace-task-lifecycle";
+import { TaskEventPublication } from "../src/execution/task-event-publication";
 import { researchProgress } from "../src/execution/research-task-lifecycle";
 import { SubtaskIndicator } from "../src/execution/subtask-indicator";
 import {
@@ -83,8 +84,12 @@ function liveSeam(kind: BackgroundTaskKind, title: string) {
     dispatch: { record: () => undefined },
     indicator: { update: () => indicator.render() },
   };
+  const events = new TaskEventPublication({
+    ...shared, ...shared.persistence, ...shared.wake, bookkeeping: { tolerate: async (_task, _step, run) => { await run(); } },
+  });
   const waveDeps: WaveLifecycleDeps = {
     ...shared,
+    events,
     config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as WaveLifecycleDeps["executor"],
     steering: {} as unknown as WaveLifecycleDeps["steering"],
@@ -97,6 +102,7 @@ function liveSeam(kind: BackgroundTaskKind, title: string) {
   };
   const inPlaceDeps = {
     ...shared,
+    events,
     config: { base: () => config, forGroup: () => config, scopedModels: () => [] },
     executor: {} as unknown as InPlaceLifecycleDeps["executor"],
     steering: {} as unknown as InPlaceLifecycleDeps["steering"],

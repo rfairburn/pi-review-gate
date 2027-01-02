@@ -10,10 +10,10 @@
  *
  * The controller keeps admission, groups/task records (passed by reference),
  * save/steering tails, command transitions, gate installation, and fault-hook
- * ownership; worker dispatch keeps runs and leases; this module owns the wave lifecycle
- * sequencing including its two progress pipelines, each verbatim with its own
- * save/error/activity/wake ordering (the continuation pipeline keeps its
- * swallowed persistence errors unchanged).
+ * ownership; worker dispatch keeps runs and leases; ./task-event-publication saves
+ * and announces progress and outcomes; this module owns the wave lifecycle sequencing
+ * including its two progress projections (the continuation one leaves a failed save
+ * unreported).
  */
 import { join } from "node:path";
 import type { ExecutorPoolLease } from "./executor-pool";
@@ -43,10 +43,8 @@ import {
   applyExecutorIdentity,
   applyReviewStatus,
   applySettledExecutorIdentity,
-  synchronizeEventSnapshot,
-  transitionEventSnapshot,
 } from "./task-lifecycle-helpers";
-import { publishStoppedTask } from "./task-recovery-notice";
+import type { TaskEventPublication } from "./task-event-publication";
 import type {
   LifecycleActivity,
   LifecycleBookkeeping,
@@ -60,7 +58,6 @@ import type {
   LifecyclePersistence,
   LifecycleSteering,
   LifecycleWake,
-  PersistedGroupRevision,
 } from "./task-lifecycle-services";
 
 /**
@@ -72,6 +69,7 @@ import type {
  */
 export interface WaveLifecycleDeps {
   persistence: LifecyclePersistence;
+  events: Pick<TaskEventPublication, "progress" | "landed" | "reconfirmLanded" | "stopped">;
   notify: LifecycleNotify;
   wake: LifecycleWake;
   activity: LifecycleActivity;
@@ -240,23 +238,9 @@ export async function runWaveTaskFresh(
       await deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, paths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task));
     });
     transitionTask(group, task, "landed", worker?.status === "no_changes" ? "no-changes" : undefined);
-    const completionSnapshot = transitionEventSnapshot(group, task);
-    deps.indicator.update();
-    let persisted: PersistedGroupRevision | undefined;
-    await deps.bookkeeping.tolerate(task, "durable save", async () => {
-      persisted = await deps.persistence.save(group);
-    });
-    await deps.bookkeeping.tolerate(task, "association publish", () => deps.persistence.publishAssociations());
-    if (persisted) synchronizeEventSnapshot(completionSnapshot, persisted);
-    await deps.bookkeeping.tolerate(task, "completion wake", () =>
-      deps.wake.wake(
-        task,
-        undeliveredSteering.length > 0 ? "failure" : "completion",
-        undeliveredSteering.length > 0
-          ? `Task ${task.taskId} landed, but ${undeliveredSteering.length} queued steering instruction(s) were not applied.`
-          : `Task ${task.taskId} landed independently in the main workspace.`,
-        completionSnapshot,
-      ));
+    await deps.events.landed(group, task, undeliveredSteering.length > 0
+      ? { kind: "failure", content: `Task ${task.taskId} landed, but ${undeliveredSteering.length} queued steering instruction(s) were not applied.` }
+      : { kind: "completion", content: `Task ${task.taskId} landed independently in the main workspace.` });
   } else if (result.landing?.status === "conflicted") {
     // #25 settlement race: markClean may have validated the materialized
     // conflict and landed this task while executeWave was still settling;
@@ -286,14 +270,8 @@ export async function runWaveTaskFresh(
   }
   preserveWorkerEvidenceWarnings(task);
   task.updatedAt = new Date().toISOString();
-  if (task.state === "landed") {
-    await deps.bookkeeping.tolerate(task, "durable save", async () => {
-      await deps.persistence.save(group);
-    });
-    await deps.bookkeeping.tolerate(task, "association publish", () => deps.persistence.publishAssociations());
-  } else {
-    await publishStoppedTask(group, task, deps, failureNotice);
-  }
+  if (task.state === "landed") await deps.events.reconfirmLanded(group, task);
+  else await deps.events.stopped(group, task, failureNotice);
   deps.indicator.update();
 }
 
@@ -441,23 +419,9 @@ export async function runWaveTaskContinuation(
         await deps.ledger.checkpointParent(reviewWindowId, parentBaseline, landingGuard, group.cwd, paths, { executionId: group.executionId, taskId: task.taskId }, landedReviewStatus(task));
       });
       transitionTask(group, task, "landed", result.lifecycle?.status === "no_changes" ? "no-changes" : undefined);
-      const completionSnapshot = transitionEventSnapshot(group, task);
-      deps.indicator.update();
-      let persisted: PersistedGroupRevision | undefined;
-      await deps.bookkeeping.tolerate(task, "durable save", async () => {
-        persisted = await deps.persistence.save(group);
-      });
-      await deps.bookkeeping.tolerate(task, "association publish", () => deps.persistence.publishAssociations());
-      if (persisted) synchronizeEventSnapshot(completionSnapshot, persisted);
-      await deps.bookkeeping.tolerate(task, "completion wake", () =>
-        deps.wake.wake(
-          task,
-          undeliveredSteering.length > 0 ? "failure" : "completion",
-          undeliveredSteering.length > 0
-            ? `Task ${task.taskId} continuation landed, but ${undeliveredSteering.length} queued steering instruction(s) were not applied.`
-            : `Task ${task.taskId} continuation landed.`,
-          completionSnapshot,
-        ));
+      await deps.events.landed(group, task, undeliveredSteering.length > 0
+        ? { kind: "failure", content: `Task ${task.taskId} continuation landed, but ${undeliveredSteering.length} queued steering instruction(s) were not applied.` }
+        : { kind: "completion", content: `Task ${task.taskId} continuation landed.` });
     } else if (result.landing?.status === "conflicted") {
       // Same settlement race as runFresh: never regress a task that markClean
       // already landed while the continuation was still settling.
@@ -495,14 +459,8 @@ export async function runWaveTaskContinuation(
   } finally {
     preserveWorkerEvidenceWarnings(task);
     task.updatedAt = new Date().toISOString();
-    if (task.state === "landed") {
-      await deps.bookkeeping.tolerate(task, "durable save", async () => {
-        await deps.persistence.save(group);
-      });
-      await deps.bookkeeping.tolerate(task, "association publish", () => deps.persistence.publishAssociations());
-    } else {
-      await publishStoppedTask(group, task, deps, failureNotice);
-    }
+    if (task.state === "landed") await deps.events.reconfirmLanded(group, task);
+    else await deps.events.stopped(group, task, failureNotice);
     deps.indicator.update();
   }
 }
@@ -594,26 +552,11 @@ export function waveProgress(group: BackgroundExecutionGroup, task: BackgroundTa
   if (isDispatchCapture && update.subtask?.dispatch) {
     deps.dispatch.record(group, task, update.subtask.dispatch);
   }
-  const saved = deps.persistence.save(group);
-  void saved.catch((error) => deps.notify(`review gate: failed to persist task progress: ${messageOf(error)}`));
-  const transition = next ? stateTransitionNotice(task, previous, next) : undefined;
-  const snapshot = transition ? transitionEventSnapshot(group, task) : undefined;
-  if (transition) void saved.then((persisted) => {
-    synchronizeEventSnapshot(snapshot!, persisted);
-    return deps.wake.wake(task, "state", transition, snapshot);
-  }).catch(() => undefined);
-  // #596 part 2: an adapter attention notice (a settlement that cannot complete
-  // for a verified reason) is actionable in quiet AND noisy modes, changes no
-  // task state, and retires no watch. Deliver it after its progress is saved.
-  if (isAttentionProgress(update.subtask, task.taskId) && task.state === "running") {
-    const attentionSnapshot = transitionEventSnapshot(group, task);
-    void saved.then((persisted) => {
-      if (task.state !== "running") return;
-      synchronizeEventSnapshot(attentionSnapshot, persisted);
-      return deps.wake.wake(task, "attention", update.message, attentionSnapshot);
-    }).catch(() => undefined);
-  }
-  deps.indicator.update();
+  deps.events.progress(group, task, {
+    transition: next ? stateTransitionNotice(task, previous, next) : undefined,
+    attention: isAttentionProgress(update.subtask, task.taskId) ? update.message : undefined,
+    reportUnsavedAs: "task progress",
+  });
 }
 
 /** Continuation progress → the same projection (see `waveProgress`). */
@@ -646,24 +589,11 @@ export function waveContinuationProgress(group: BackgroundExecutionGroup, task: 
     deps.dispatch.record(group, task, update.dispatch);
   }
   task.updatedAt = new Date().toISOString();
-  const saved = deps.persistence.save(group);
-  void saved.catch(() => undefined);
-  const transition = stateTransitionNotice(task, previous, task.state);
-  const snapshot = transition ? transitionEventSnapshot(group, task) : undefined;
-  if (transition) void saved.then((persisted) => {
-    synchronizeEventSnapshot(snapshot!, persisted);
-    return deps.wake.wake(task, "state", transition, snapshot);
-  }).catch(() => undefined);
-  // #596 part 2: same actionable notice on the continuation path.
-  if (isAttentionProgress(update, task.taskId) && task.state === "running") {
-    const attentionSnapshot = transitionEventSnapshot(group, task);
-    void saved.then((persisted) => {
-      if (task.state !== "running") return;
-      synchronizeEventSnapshot(attentionSnapshot, persisted);
-      return deps.wake.wake(task, "attention", update.message, attentionSnapshot);
-    }).catch(() => undefined);
-  }
-  deps.indicator.update();
+  // A failed continuation-progress save is not reported.
+  deps.events.progress(group, task, {
+    transition: stateTransitionNotice(task, previous, task.state),
+    attention: isAttentionProgress(update, task.taskId) ? update.message : undefined,
+  });
 }
 
 /** #596 part 2: a worker progress update carrying an actionable adapter notice. */

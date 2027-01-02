@@ -34,7 +34,6 @@ import {
   listCandidateBinaryPaths,
   CandidateReviewPatchAcquisitionFailure,
   pinReviewCycleCandidate,
-  reviewCycleAliasRefName,
   verifyReviewCycleIdentity,
   verifyCandidateCommitIdentity,
   waveLineageOf,
@@ -89,7 +88,7 @@ import {
 import { atomicWriteExclusive } from "./durable-write";
 import { persistObservedToolEvidence, restoreObservedToolEvidence } from "./observed-evidence";
 import { normalizeWorkerReviewEvidencePolicy } from "./review-evidence-policy";
-import type { SubtaskProgressUpdate } from "./types";
+import type { ExecutorLiveControl, SubtaskProgressUpdate } from "./types";
 import { createWorkspaceSnapshot, settleReadOnlyChild, settleWritingChild, type WorkspaceSnapshot } from "../capture";
 import { isCleanupUnconfirmed } from "../checkpoint/errors";
 import { ReviewCaptureTimeoutError } from "../review-capture-deadline";
@@ -1010,70 +1009,267 @@ function executionMetadata(result: WaveWorkerResult): Pick<
   };
 }
 
+// ── review attempt ───────────────────────────────────────────────────────────
+
+/** One steering instruction queued for the executor by a review attempt. */
+interface ReviewSteeringInstruction {
+  instruction: string;
+  instructionId: string;
+}
+
 /**
- * #803: settle a fallback-Off review-evidence stop. Execution finished and the
- * verified candidate stays retained under its canonical recovery checkpoint;
- * the existing stopped/recoverable `review_error` status (paused_recoverable,
- * never integration-eligible) carries a truthful warning. No accepted/worker
- * ref, review cycle, review record, or reviewer feedback is created, so
- * ordinary landing still requires a completed review.
- *
- * The cycle alias and checkpoint are verified again after the failure. Any
- * suspect identity is the ordinary blocking identity failure, never this
- * handled outcome. A Git child that may still be live is thrown to the caller.
+ * #803: a handled fallback-Off evidence stop, staged until the review control
+ * closes. Either the candidate is proven retained and carries the truthful
+ * warning, or its identity is suspect and blocks the ordinary way.
  */
-async function settleReviewEvidenceUnavailable(input: {
-  error: IsolatedReviewEvidenceUnavailable;
+type ReviewEvidenceStop =
+  | { kind: "evidence_unavailable"; warning: string }
+  | { kind: "identity_unverified"; error: unknown };
+
+/** How one review attempt ended. Only `reviewed` carries a recordable verdict. */
+type ReviewAttemptDisposition =
+  | { kind: "reviewed"; cycle: number; candidateRef: string; output: ReviewRunOutput }
+  /** Queued steering won. The attempt consumed its cycle number without a cycle. */
+  | { kind: "steered"; instructions: readonly ReviewSteeringInstruction[] }
+  | { kind: "cancelled" }
+  | ReviewEvidenceStop
+  /** A pin or review failure, already published while the control was open. */
+  | { kind: "failure_published"; result: WaveWorkerLifecycleResult };
+
+/** What a review invocation produced before steering and cancellation are arbitrated. */
+type StagedReview =
+  | { kind: "output"; output: ReviewRunOutput }
+  | { kind: "interrupted" }
+  | ReviewEvidenceStop
+  | Extract<ReviewAttemptDisposition, { kind: "failure_published" }>;
+
+type ReviewAttemptProgress = Pick<SubtaskProgressUpdate, "message" | "reviewCycle" | "reviewers" | "reviewEvidenceWarning">;
+
+/** What the reviewers need from the attempt that runs them. */
+interface ReviewInvocation {
+  candidateRef: string;
+  signal: AbortSignal;
+  /** Announces the numbered cycle; retries of the same attempt stay silent. */
+  onReady: () => void;
+  onMessage: (message: string) => void;
+  onEvidenceWarning: (message: string) => void;
+}
+
+interface ReviewAttemptRequest {
+  candidate: CandidateCommit;
+  /** Checkpoint that must still retain the candidate for a handled evidence stop. */
+  checkpoint?: RecoveryCheckpoint;
+  /** Executor turn that would apply steering queued during this attempt. */
+  handoffTurn: number;
+  reviewers: string[];
+  review: (invocation: ReviewInvocation) => Promise<ReviewRunOutput>;
+}
+
+interface ReviewAttemptScope {
   capture: WaveIdentityCapture;
   taskId: string;
-  title: string;
-  reviewAliasRef: string;
-  candidate: CandidateCommit;
-  checkpoint?: RecoveryCheckpoint;
-  adapter: string;
-  model?: string;
-  reviewCycles: ReviewCycle[];
-  artifactDir: string;
-}): Promise<WaveWorkerLifecycleResult> {
-  const { capture, taskId, candidate, checkpoint } = input;
-  try {
-    await verifyReviewCycleIdentity(capture, taskId, input.reviewAliasRef, {
-      commitSha: candidate.commitSha,
-      treeSha: candidate.treeSha,
+  signal?: AbortSignal;
+  publishControl: (control: ExecutorLiveControl | undefined) => void;
+  flushSteering: () => Promise<void>;
+  report: (update: ReviewAttemptProgress) => void;
+  /** Settle a pin failure, or rethrow one that is not a handled outcome. */
+  publishPinFailure: (error: unknown) => Promise<WaveWorkerLifecycleResult>;
+  publishReviewFailure: (error: unknown) => Promise<WaveWorkerLifecycleResult>;
+}
+
+/**
+ * Owns each review attempt of one worker lifecycle: its cycle number and
+ * immutable alias, the live control that queues steering, and the decision
+ * between steering, cancellation, an evidence stop, and a verdict. The
+ * lifecycle loop acts on the returned disposition; it owns reviewer selection,
+ * executor turns, verdict policy, and all records and results.
+ */
+class ReviewAttempts {
+  /**
+   * Every attempt, including one interrupted before its verdict was accepted,
+   * consumes one number, so a steered re-review never collides with a prior
+   * attempt's create-once alias.
+   */
+  private nextCycle = 1;
+
+  constructor(private readonly scope: ReviewAttemptScope) {}
+
+  async run(request: ReviewAttemptRequest): Promise<ReviewAttemptDisposition> {
+    const { capture, taskId, signal, publishControl, flushSteering, report } = this.scope;
+    const { candidate, reviewers } = request;
+    const cycle = this.nextCycle;
+    this.nextCycle += 1;
+    // Keep the resolved reviewer selection visible on the live row during
+    // preparation. The numbered cycle is published only when review is ready;
+    // labels identify the planned reviewers, not a completed invocation.
+    report({ message: "preparing candidate review evidence", reviewers });
+
+    // A change-request steer takes precedence over review. Expose a temporary
+    // control that aborts only this review invocation and queues the
+    // instructions for the resumed executor session.
+    const reviewAbort = new AbortController();
+    const reviewSignal = signal
+      ? AbortSignal.any([signal, reviewAbort.signal])
+      : reviewAbort.signal;
+    const steering: ReviewSteeringInstruction[] = [];
+    const steeringWins = (): boolean => steering.length > 0 && !signal?.aborted;
+    publishControl({
+      adapter: "review-gate",
+      generation: request.handoffTurn,
+      protocol: "review-to-executor-handoff-v1",
+      // Steering during review already interrupts the in-flight review and
+      // resumes the executor with the changed request before a fresh review,
+      // so turn-interrupt steering is honored through that same handoff
+      // (issue #63).
+      capabilities: { steer: true, interrupt: false },
+      steer: async (instruction, instructionId) => {
+        steering.push({ instruction, instructionId });
+        if (!reviewAbort.signal.aborted) reviewAbort.abort(new Error("review_interrupted_for_steering"));
+        return {
+          status: "acknowledged",
+          message: "Review interruption requested; steering will be applied in the next executor turn before review restarts.",
+        };
+      },
+      interrupt: async () => ({
+        status: "blocked",
+        message: "Use the task interrupt action to stop the complete lifecycle, including its active review.",
+      }),
     });
-    if (!checkpoint?.verified || checkpoint.commitSha !== candidate.commitSha || checkpoint.treeSha !== candidate.treeSha) {
-      throw new Error("Recovery checkpoint does not record the verified candidate.");
+
+    // Pin the immutable per-cycle review alias before any reviewer runs. The
+    // alias proves the candidate's tree/base/wave/task identity and is
+    // create-once: re-pinning the same commit is idempotent, mutation fails closed.
+    let candidateRef: string;
+    try {
+      candidateRef = await pinReviewCycleCandidate(capture, taskId, cycle, {
+        commitSha: candidate.commitSha,
+        treeSha: candidate.treeSha,
+      });
+    } catch (error) {
+      const result = await this.scope.publishPinFailure(error);
+      publishControl(undefined);
+      await flushSteering();
+      return { kind: "failure_published", result };
     }
-    const pinned = (await settleReadOnlyChild(execFileAsync("git", ["rev-parse", "--verify", checkpoint.ref], {
-      cwd: capture.repositoryPath, env: { ...process.env, ...GIT_ENV }, timeout: 30_000,
-    }))).stdout.trim();
-    if (pinned !== candidate.commitSha) throw new Error(`Recovery checkpoint ${checkpoint.ref} does not pin the verified candidate.`);
-  } catch (error) {
-    if (isCleanupUnconfirmed(error)) throw error;
+
+    let announced = false;
+    let staged: StagedReview;
+    try {
+      staged = {
+        kind: "output",
+        output: await request.review({
+          candidateRef,
+          signal: reviewSignal,
+          onReady: () => {
+            if (announced) return;
+            announced = true;
+            report({ message: `review cycle ${cycle}`, reviewCycle: cycle, reviewers });
+          },
+          onMessage: (message) => report({ message, reviewCycle: cycle, reviewers }),
+          onEvidenceWarning: (message) => report({
+            message, reviewCycle: cycle,
+            reviewEvidenceWarning: { scope: "worktree", method: "tool-only-fallback", message },
+          }),
+        }),
+      };
+    } catch (thrown) {
+      staged = await this.stageFailure(thrown, { request, cycle, candidateRef, reviewSignal, steeringWins });
+    } finally {
+      publishControl(undefined);
+      await flushSteering();
+    }
+
+    // The control is closed: no further steering is accepted, so an
+    // acknowledged instruction is never dropped for a verdict or an evidence
+    // stop, and cancellation outranks both steering and either of those.
+    if (staged.kind === "failure_published") return staged;
+    if (steeringWins()) return { kind: "steered", instructions: steering };
+    if (signal?.aborted || staged.kind === "interrupted") return { kind: "cancelled" };
+    if (staged.kind !== "output") return staged;
+    const { output } = staged;
+    if (output.result?.error === "aborted") return { kind: "cancelled" };
+
+    // Verify the immutable cycle alias still pins the exact reviewed
+    // candidate identity before the verdict is accepted.
+    try {
+      await verifyReviewCycleIdentity(capture, taskId, candidateRef, {
+        commitSha: candidate.commitSha,
+        treeSha: candidate.treeSha,
+      });
+    } catch (error) {
+      return { kind: "identity_unverified", error };
+    }
+    return { kind: "reviewed", cycle, candidateRef, output };
+  }
+
+  /** Classify a thrown review while its control is still open. */
+  private async stageFailure(thrown: unknown, attempt: {
+    request: ReviewAttemptRequest;
+    cycle: number;
+    candidateRef: string;
+    reviewSignal: AbortSignal;
+    steeringWins: () => boolean;
+  }): Promise<StagedReview> {
+    const { signal, report, publishReviewFailure } = this.scope;
+    let error = thrown;
+    if (thrown instanceof IsolatedReviewEvidenceUnavailable) {
+      if (attempt.reviewSignal.aborted) return { kind: "interrupted" };
+      try {
+        return await this.stageEvidenceStop(thrown, attempt.request, attempt.candidateRef);
+      } catch (settleError) {
+        error = settleError;
+      }
+    }
+    // Only the review signal's own cancellation reason settles as cancelled;
+    // unrelated identity/infrastructure errors still fail closed.
+    const cancelled = signal?.aborted === true && Object.is(error, attempt.reviewSignal.reason);
+    if (!cancelled && !attempt.steeringWins()) {
+      return { kind: "failure_published", result: await publishReviewFailure(error) };
+    }
+    // Steering continues past an unconfirmed Git cleanup, so that is
+    // disclosed here.
+    if (isCleanupUnconfirmed(error)) {
+      report({ message: `WARNING: ${error.message}`, reviewCycle: attempt.cycle });
+    }
+    return { kind: "interrupted" };
+  }
+
+  /**
+   * #803: stage a fallback-Off review-evidence stop. Execution finished and the
+   * verified candidate stays retained under its canonical recovery checkpoint,
+   * so the stop carries a truthful warning instead of a verdict.
+   *
+   * The cycle alias and checkpoint are verified again after the failure. Any
+   * suspect identity is the ordinary blocking identity failure, never this
+   * handled outcome. A Git child that may still be live is thrown to the caller.
+   */
+  private async stageEvidenceStop(
+    unavailable: IsolatedReviewEvidenceUnavailable,
+    { candidate, checkpoint }: ReviewAttemptRequest,
+    candidateRef: string,
+  ): Promise<ReviewEvidenceStop> {
+    const { capture, taskId } = this.scope;
+    try {
+      await verifyReviewCycleIdentity(capture, taskId, candidateRef, {
+        commitSha: candidate.commitSha,
+        treeSha: candidate.treeSha,
+      });
+      if (!checkpoint?.verified || checkpoint.commitSha !== candidate.commitSha || checkpoint.treeSha !== candidate.treeSha) {
+        throw new Error("Recovery checkpoint does not record the verified candidate.");
+      }
+      const pinned = (await settleReadOnlyChild(execFileAsync("git", ["rev-parse", "--verify", checkpoint.ref], {
+        cwd: capture.repositoryPath, env: { ...process.env, ...GIT_ENV }, timeout: 30_000,
+      }))).stdout.trim();
+      if (pinned !== candidate.commitSha) throw new Error(`Recovery checkpoint ${checkpoint.ref} does not pin the verified candidate.`);
+    } catch (error) {
+      if (isCleanupUnconfirmed(error)) throw error;
+      return { kind: "identity_unverified", error };
+    }
     return {
-      status: "review_error",
-      taskId,
-      title: input.title,
-      summary: "Review cycle identity could not be verified.",
-      adapter: input.adapter,
-      model: input.model,
-      error: error instanceof Error ? error.message : "review cycle identity verification failed",
-      reviewCycles: input.reviewCycles,
-      artifactDir: input.artifactDir,
+      kind: "evidence_unavailable",
+      warning: `WARNING: Isolated worktree task ${taskId}: review not run. The ${unavailable.subject} could not be acquired (${unavailable.operation}: ${unavailable.reason}) and the snapshot-failure fallback is Off, so no reviewer and no ${TOOLS_ONLY_LABEL} substitute ran. The candidate is unreviewed and will not land. Execution finished; the verified candidate ${candidate.commitSha} is retained at recovery checkpoint ${checkpoint.ref}. The task is paused and recoverable.`,
     };
   }
-  const warning = `WARNING: Isolated worktree task ${taskId}: review not run. The ${input.error.subject} could not be acquired (${input.error.operation}: ${input.error.reason}) and the snapshot-failure fallback is Off, so no reviewer and no ${TOOLS_ONLY_LABEL} substitute ran. The candidate is unreviewed and will not land. Execution finished; the verified candidate ${candidate.commitSha} is retained at recovery checkpoint ${checkpoint.ref}. The task is paused and recoverable.`;
-  return {
-    status: "review_error",
-    taskId,
-    title: input.title,
-    summary: warning,
-    adapter: input.adapter,
-    model: input.model,
-    error: warning,
-    reviewCycles: input.reviewCycles,
-    artifactDir: input.artifactDir,
-  };
 }
 
 // ── main lifecycle ───────────────────────────────────────────────────────────
@@ -1143,7 +1339,7 @@ async function runLifecycle(
 
   const resolvedArtifactDir = resolve(artifactDir);
   const steeringEvidence = createTaskInstructionEvidenceRecorder(task, resolvedArtifactDir);
-  const publishLiveControl = (control: import("./types").ExecutorLiveControl | undefined): void => {
+  const publishLiveControl = (control: ExecutorLiveControl | undefined): void => {
     input.onLiveControl?.(steeringEvidence.wrap(control));
   };
 
@@ -1504,11 +1700,6 @@ async function runLifecycle(
   let currentResult: WaveWorkerResult = initialResult;
   let currentCandidate: CandidateCommit = candidate;
   let correctionCount = 0;
-  // Monotonic review cycle counter: every review attempt (including one
-  // interrupted by steering before its verdict was accepted) consumes one
-  // immutable cycle alias number, so steered re-reviews never collide with a
-  // prior attempt's create-once alias.
-  let nextReviewCycleNumber = 1;
   // One transient comparison key for what the previous completed review
   // actually assessed (#538). It is derived from canonical identities, is not
   // a result field or a counter, and is replaced wholesale whenever a fresh
@@ -1534,6 +1725,31 @@ async function runLifecycle(
     await writeFailedResult(resolvedArtifactDir, result, error, "pinning");
     return result;
   };
+  const attempts = new ReviewAttempts({
+    capture,
+    taskId,
+    signal,
+    publishControl: publishLiveControl,
+    flushSteering: steeringEvidence.flush,
+    report: (update) => reportProgress(input, { phase: "reviewing", artifactDir: resolvedArtifactDir, ...update }),
+    publishPinFailure: unconfirmedPin,
+    publishReviewFailure: async (error) => {
+      const result: WaveWorkerLifecycleResult = {
+        status: "review_error",
+        taskId,
+        title: task.title,
+        summary: error instanceof Error ? error.message : "Review infrastructure failed.",
+        adapter: currentResult.adapter,
+        model: currentResult.model,
+        error: error instanceof Error ? error.message : "review_error",
+        ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
+        reviewCycles,
+        artifactDir: resolvedArtifactDir,
+      };
+      await writeFailedResult(resolvedArtifactDir, result, error, "reviewing");
+      return result;
+    },
+  });
 
   for (;;) {
     await steeringEvidence.flush();
@@ -1602,92 +1818,18 @@ async function runLifecycle(
       return result;
     }
 
-    const reviewCycle = nextReviewCycleNumber;
-    nextReviewCycleNumber += 1;
-    const reviewerLabels = resolveReviewers(frozen.frozenConfig).reviewers.map(reviewerProgressLabel);
-    // Keep the resolved reviewer selection visible on the live row during
-    // preparation. The numbered cycle is published only when review is ready;
-    // labels identify the planned reviewers, not a completed invocation.
-    reportProgress(input, {
-      phase: "reviewing",
-      message: "preparing candidate review evidence",
-      artifactDir: resolvedArtifactDir,
-      reviewers: reviewerLabels,
-    });
-    let reviewAnnounced = false;
-    const onReviewReady = (): void => {
-      if (reviewAnnounced) return;
-      reviewAnnounced = true;
-      reportProgress(input, {
-        phase: "reviewing",
-        message: `review cycle ${reviewCycle}`,
-        artifactDir: resolvedArtifactDir,
-        reviewCycle,
-        reviewers: reviewerLabels,
-      });
-    };
-
-    // A change-request steer takes precedence over review. Expose a temporary
-    // control that aborts only this review invocation, then hands the collected
-    // instructions to the resumed executor session below.
-    const reviewAbort = new AbortController();
-    const reviewSteering: Array<{ instruction: string; instructionId: string }> = [];
-    const reviewSignal = signal
-      ? AbortSignal.any([signal, reviewAbort.signal])
-      : reviewAbort.signal;
-    publishLiveControl({
-      adapter: "review-gate",
-      generation: nextExecutorTurn,
-      protocol: "review-to-executor-handoff-v1",
-      // Steering during review already interrupts the in-flight review and
-      // resumes the executor with the changed request before a fresh review,
-      // so turn-interrupt steering is honored through that same handoff
-      // (issue #63).
-      capabilities: { steer: true, interrupt: false },
-      steer: async (instruction, instructionId) => {
-        reviewSteering.push({ instruction, instructionId });
-        if (!reviewAbort.signal.aborted) reviewAbort.abort(new Error("review_interrupted_for_steering"));
-        return {
-          status: "acknowledged",
-          message: "Review interruption requested; steering will be applied in the next executor turn before review restarts.",
-        };
-      },
-      interrupt: async () => ({
-        status: "blocked",
-        message: "Use the task interrupt action to stop the complete lifecycle, including its active review.",
-      }),
-    });
-
-    // Pin the immutable per-cycle review alias before any reviewer runs. The
-    // alias proves the candidate's tree/base/wave/task identity and is
-    // create-once: re-pinning the same commit is idempotent, mutation fails closed.
-    const reviewAliasRef = reviewCycleAliasRefName(capture.waveId, taskId, reviewCycle);
-    try {
-      await pinReviewCycleCandidate(capture, taskId, reviewCycle, {
-        commitSha: currentCandidate.commitSha,
-        treeSha: currentCandidate.treeSha,
-      });
-    } catch (error) {
-      const result = await unconfirmedPin(error);
-      publishLiveControl(undefined);
-      await steeringEvidence.flush();
-      return result;
-    }
-
-    // Run review on the current candidate (with error handling).
-    let reviewOutput: ReviewRunOutput;
-    // #803: a fallback-Off evidence stop is staged here and published only
-    // after the review control closes, so steering or cancellation that
-    // arrives during its identity checks is never acknowledged and dropped.
-    let evidenceStop: { staged?: WaveWorkerLifecycleResult } | undefined;
-    try {
-      reviewOutput = await runCandidateReviewWithRecovery(
+    const attempt = await attempts.run({
+      candidate: currentCandidate,
+      checkpoint: currentResult.checkpoint,
+      handoffTurn: nextExecutorTurn,
+      reviewers: resolveReviewers(frozen.frozenConfig).reviewers.map(reviewerProgressLabel),
+      review: (invocation) => runCandidateReviewWithRecovery(
         () => runCandidateReview(
           frozen.frozenConfig,
           reviewTask,
           capture,
           taskId,
-          reviewAliasRef,
+          invocation.candidateRef,
           { commitSha: currentCandidate.commitSha, treeSha: currentCandidate.treeSha },
           window,
           window.evidence,
@@ -1697,100 +1839,21 @@ async function runLifecycle(
           baseSnapshotFailure,
           config.maxPatchBytes,
           correctionCount,
-          onReviewReady,
-          reviewSignal,
-          (message) => reportProgress(input, {
-            phase: "reviewing",
-            message,
-            artifactDir: resolvedArtifactDir,
-            reviewCycle,
-            reviewers: reviewerLabels,
-          }),
-          (message) => reportProgress(input, {
-            phase: "reviewing", message, artifactDir: resolvedArtifactDir, reviewCycle,
-            reviewEvidenceWarning: { scope: "worktree", method: "tool-only-fallback", message },
-          }),
+          invocation.onReady,
+          invocation.signal,
+          invocation.onMessage,
+          invocation.onEvidenceWarning,
           input.admittedPiCommand,
         ),
         resolvedArtifactDir,
         config,
-        reviewSignal,
-      );
-    } catch (thrown) {
-      let error: unknown = thrown;
-      if (thrown instanceof IsolatedReviewEvidenceUnavailable) {
-        try {
-          evidenceStop = !reviewSignal.aborted
-            ? { staged: await settleReviewEvidenceUnavailable({
-              error: thrown, capture, taskId, title: task.title, reviewAliasRef, candidate: currentCandidate,
-              checkpoint: currentResult.checkpoint, adapter: currentResult.adapter, model: currentResult.model,
-              reviewCycles, artifactDir: resolvedArtifactDir,
-            }) }
-            : {};
-        } catch (settleError) {
-          error = settleError;
-        }
-      }
-      // Only the review signal's own cancellation reason settles as cancelled;
-      // unrelated identity/infrastructure errors still fail closed below.
-      const cancelled = signal?.aborted === true && Object.is(error, reviewSignal.reason);
-      if (evidenceStop || cancelled || (reviewSteering.length > 0 && !signal?.aborted)) {
-        // Cancellation and steering settle below, after the control closes;
-        // an evidence stop never consumes either. Steering continues past an
-        // unconfirmed Git cleanup, so that is disclosed here.
-        if (isCleanupUnconfirmed(error)) {
-          reportProgress(input, {
-            phase: "reviewing", message: `WARNING: ${(error as Error).message}`, artifactDir: resolvedArtifactDir, reviewCycle,
-          });
-        }
-        reviewOutput = {
-          changed: true,
-          changes: [],
-          result: { reviewerId: "gate", verdict: "error", summary: "Review interrupted for steering.", findings: [], error: "aborted" },
-        };
-      } else {
-        const result: WaveWorkerLifecycleResult = {
-          status: "review_error",
-          taskId,
-          title: task.title,
-          summary: error instanceof Error ? error.message : "Review infrastructure failed.",
-          adapter: currentResult.adapter,
-          model: currentResult.model,
-          error: error instanceof Error ? error.message : "review_error",
-          ...(isCleanupUnconfirmed(error) ? { cleanupUnconfirmed: true as const } : {}),
-          reviewCycles,
-          artifactDir: resolvedArtifactDir,
-        };
-        await writeFailedResult(resolvedArtifactDir, result, error, "reviewing");
-        return result;
-      }
-    } finally {
-      publishLiveControl(undefined);
-      await steeringEvidence.flush();
-    }
+        invocation.signal,
+      ),
+    });
 
-    // #803: the review control is closed. Queued steering takes the ordinary
-    // executor handoff below; cancellation settles as cancelled; only then is
-    // the staged evidence stop published.
-    if (evidenceStop && !(reviewSteering.length > 0 && !signal?.aborted)) {
-      const result: WaveWorkerLifecycleResult = signal?.aborted || !evidenceStop.staged
-        ? {
-          status: "cancelled",
-          taskId,
-          title: task.title,
-          summary: "Review was aborted.",
-          adapter: currentResult.adapter,
-          model: currentResult.model,
-          error: "aborted",
-          reviewCycles,
-          artifactDir: resolvedArtifactDir,
-        }
-        : evidenceStop.staged;
-      await writeResult(resolvedArtifactDir, result);
-      return result;
-    }
+    if (attempt.kind === "failure_published") return attempt.result;
 
-    if (reviewSteering.length > 0 && !signal?.aborted) {
+    if (attempt.kind === "steered") {
       reportProgress(input, {
         phase: "correcting",
         message: "review interrupted — applying higher-priority steering",
@@ -1799,7 +1862,7 @@ async function runLifecycle(
       const feedback = [
         "The active review was interrupted because the user or orchestrator changed the requested work.",
         "Apply these newer instructions now; they take precedence over the candidate that was being reviewed:",
-        ...reviewSteering.map((item) => `- [${item.instructionId}] ${item.instruction}`),
+        ...attempt.instructions.map((item) => `- [${item.instructionId}] ${item.instruction}`),
         "Finish the revised work and report it for a fresh review.",
       ].join("\n");
       let steeredResult: WaveWorkerResult;
@@ -1861,8 +1924,7 @@ async function runLifecycle(
       continue;
     }
 
-    // Check for reviewer abort.
-    if (reviewOutput.result?.error === "aborted" || signal?.aborted) {
+    if (attempt.kind === "cancelled") {
       const result: WaveWorkerLifecycleResult = {
         status: "cancelled",
         taskId,
@@ -1878,14 +1940,28 @@ async function runLifecycle(
       return result;
     }
 
-    // Verify the immutable cycle alias still pins the exact reviewed
-    // candidate identity before the verdict is accepted.
-    try {
-      await verifyReviewCycleIdentity(capture, taskId, reviewAliasRef, {
-        commitSha: currentCandidate.commitSha,
-        treeSha: currentCandidate.treeSha,
-      });
-    } catch (error) {
+    // #803: the existing stopped/recoverable `review_error` status
+    // (paused_recoverable, never integration-eligible) carries the warning. No
+    // accepted/worker ref, review cycle, review record, or reviewer feedback is
+    // created, so ordinary landing still requires a completed review.
+    if (attempt.kind === "evidence_unavailable") {
+      const result: WaveWorkerLifecycleResult = {
+        status: "review_error",
+        taskId,
+        title: task.title,
+        summary: attempt.warning,
+        adapter: currentResult.adapter,
+        model: currentResult.model,
+        error: attempt.warning,
+        reviewCycles,
+        artifactDir: resolvedArtifactDir,
+      };
+      await writeResult(resolvedArtifactDir, result);
+      return result;
+    }
+
+    if (attempt.kind === "identity_unverified") {
+      const { error } = attempt;
       const result: WaveWorkerLifecycleResult = {
         status: "review_error",
         taskId,
@@ -1902,13 +1978,14 @@ async function runLifecycle(
       return result;
     }
 
+    const { cycle: reviewCycle, candidateRef, output: reviewOutput } = attempt;
     const verdict = reviewOutput.result?.verdict ?? "error";
     const cycle: ReviewCycle = {
       cycle: reviewCycle,
       baseCommit: capture.baseCommit,
       candidateCommit: currentCandidate.commitSha,
       candidateTreeSha: currentCandidate.treeSha,
-      candidateRef: reviewAliasRef,
+      candidateRef,
       verdict,
       reviewOutput,
       toolObservationRevision: window.evidence.toolObservationRevision ?? 0,
@@ -1929,7 +2006,7 @@ async function runLifecycle(
         baseCommit: capture.baseCommit,
         commitSha: currentCandidate.commitSha,
         treeSha: currentCandidate.treeSha,
-        ref: reviewAliasRef,
+        ref: candidateRef,
       },
       result: reviewOutput.result,
       reviewerResults: reviewOutput.reviewerResults,
@@ -2306,7 +2383,7 @@ async function runLifecycle(
       // The pass is tied to the exact immutable cycle candidate/tree: the
       // cycle alias must still pin the passed commit before acceptance.
       const passedCycle = reviewCycles[reviewCycles.length - 1];
-      if (!passedCycle || passedCycle.candidateRef !== reviewAliasRef) {
+      if (!passedCycle || passedCycle.candidateRef !== candidateRef) {
         const result: WaveWorkerLifecycleResult = {
           status: "review_error",
           taskId,

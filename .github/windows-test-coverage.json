@@ -175,6 +175,13 @@
         }
       ]
     },
+    "tests/contract-attempt.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Worker review attempt lifecycle.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/boundary-publication.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Worker event publication and durability.",

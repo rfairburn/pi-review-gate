@@ -2003,6 +2003,8 @@ jobs:
           dist-test/tests/session-host-native-claude-inbox-delivery.test.js
       - name: Native provider launch transactions (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-launch.test.js
+      - name: Native peer recipient guards (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/contract-recipient.test.js
       - name: Claude conversation continuity and successor selection (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/ownership-continuity.test.js
       # #833: the daemon-attach resolver admits only POSIX normalized-absolute

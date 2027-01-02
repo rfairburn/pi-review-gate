@@ -197,7 +197,7 @@ import {
 	type NativeMcpLaunchOutcome,
 } from "./native-mcp-launch-prep";
 import { encodeNativeMcpServerFrame, parseNativeMcpBootstrap } from "./native-mcp-protocol";
-import { claudeInboxEndpointRule, sendClaudeInboxMessage, type ClaudeInboxSendCapability } from "./native-claude-inbox-delivery";
+import { claudeInboxEndpointRule, type ClaudeInboxSendCapability } from "./native-claude-inbox-delivery";
 import {
 	CLAUDE_INBOX_SOCKET_ENV, CLAUDE_INBOX_TOKEN_ENV, selectClaudeInboxAnnouncement,
 	type ClaudeInboxAnnouncementCandidate,
@@ -209,13 +209,8 @@ import {
 } from "./native-windows-claude-daemon-inbox-announcement";
 import type { NativeClaudeInboxCompatibilityOutcome } from "./native-claude-version-probe";
 import type { NativeSessionToolScope } from "./native-session-tool-delegate";
-import {
-	createNativeSessionPeerTarget,
-	readNativePeerModel,
-	METADATA_ONLY_SESSION_PEER_CLIENT,
-	type NativeSessionPeerHumanInput,
-	type NativeSessionPeerSender,
-} from "./native-session-peer";
+import { ClaudePeerRecipient, CodexPeerRecipient, type CodexPeerSender, type NativePeerRecipient, type NativePeerRecipientHost } from "./native-peer-recipient";
+import { METADATA_ONLY_SESSION_PEER_CLIENT } from "./native-session-peer";
 import {
 	isSessionPeerEnvelope,
 	isSessionPeerResult,
@@ -262,7 +257,6 @@ import {
 } from "./native-codex-callback-readiness";
 import type { NativeCodexRootToolEvidenceSink } from "./native-codex-root-item-evidence";
 import { deliverNativeCodexManagedCallback, type NativeCodexManagedDeliveryResult } from "./native-codex-managed-delivery";
-import { claudeInboxSessionPeerResult, codexCallbackSessionPeerResult } from "./session-peer-handoff";
 import { renameNativeCodexThread } from "./native-codex-name-transport";
 import type { NativeCodexNameEdit, NativeCodexNameEditResult } from "./native-codex-name-edit";
 import { NATIVE_CODEX_RPC_DEFAULT_REQUEST_TIMEOUT_MS } from "./native-codex-rpc";
@@ -2652,22 +2646,13 @@ interface OwnedNativeStatusRun {
 	claudeStatusLinePrepared?: true;
 	/** The one daemon status monitor of this run has started. */
 	monitoringClaudeDaemon?: true;
-	/** Raw observer census; never overwritten by the daemon's row projection. */
-	claudeHookPendingInput?: boolean | null;
-	/**
-	 * #1020 review: the daemon's wait observation FOR THE PEER GUARD, kept
-	 * separate from the sidebar projection: a failed or unavailable poll must
-	 * not erase an observed approval wait. Pinned to the exact conversation
-	 * scope and provider root; a positive wait sticks until the daemon itself
-	 * positively clears it (or the scope/root moves).
-	 */
-	claudeDaemonPeerInput?: {
-		readonly scope: NativeMcpLaneScope;
-		readonly providerId: string;
-		readonly pendingInput: boolean | null;
-	};
 	readonly rowId: string;
 	readonly backend: NativeCliBackend;
+	/**
+	 * This run as a receiver of peer messages (#1020). Its human-wait evidence and target
+	 * policy belong to ./native-peer-recipient; this run only reports observations to it.
+	 */
+	readonly peer: NativePeerRecipient;
 	/** The broker registration issued for THIS launch, or absent if it never armed. */
 	registration?: NativeHookRegistration;
 	/**
@@ -5135,11 +5120,11 @@ export class InstanceManager {
 			return nativeStatusRejected("malformed-observation");
 		}
 		const snapshot = read.snapshot;
-		// #1020: keep the RAW hook census on the exact run. The merged row
+		// #1020: the exact run's recipient takes the RAW hook census. The merged row
 		// projection below can overwrite `record.pendingInput` with the daemon's
 		// value; a peer guard must still see a hook question that has not closed.
-		const statusRun = record.nativeStatusRun;
-		if (statusRun?.backend === "claude") statusRun.claudeHookPendingInput = snapshot.pendingInput;
+		const peer = record.nativeStatusRun?.peer;
+		if (peer?.backend === "claude") peer.hookObserved(snapshot.pendingInput);
 		record.busy = snapshot.busy ?? record.claudeDaemonForeground?.busy ?? null;
 		record.pendingInput = snapshot.pendingInput ?? record.claudeDaemonForeground?.pendingInput ?? null;
 		record.activeTasks = snapshot.activeTasks;
@@ -5188,9 +5173,8 @@ export class InstanceManager {
 		}
 		record.busy = null;
 		record.pendingInput = null;
-		// The census is no longer being observed: unknown, never a stale clear.
-		const lostRun = record.nativeStatusRun;
-		if (lostRun?.backend === "claude") lostRun.claudeHookPendingInput = null;
+		const peer = record.nativeStatusRun?.peer;
+		if (peer?.backend === "claude") peer.hookLost();
 		record.activeTasks = null;
 		record.activeShells = null;
 		record.activity = [];
@@ -5271,6 +5255,7 @@ export class InstanceManager {
 		const run: OwnedNativeStatusRun = {
 			rowId: record.id,
 			backend,
+			peer: this.#nativePeerRecipient(record, backend, () => run),
 			retired: false,
 			activated: false,
 			supportPublished: false,
@@ -6481,7 +6466,7 @@ export class InstanceManager {
 			return undefined;
 		}
 		if (isNativeCliBackend(record.backend)) {
-			return this.#nativeRowSessionPeerTarget(record);
+			return record.nativeStatusRun?.peer.target();
 		}
 		return this.#piRowSessionPeerTarget(record);
 	}
@@ -6577,199 +6562,46 @@ export class InstanceManager {
 	}
 
 	/**
-	 * #1020: the native half of {@linkcode sessionPeerTarget}. The target is
-	 * minted only from the lane's CURRENT proved root scope, and every use
-	 * re-reads the row's host-owned callback sender fresh: a Claude row
-	 * delivers over its current inbox sender (a complete inbox write is
-	 * `claude_inbox_delivered`, an indeterminate one `unknown`), and a Codex row
-	 * over its current owned callback sender (a provider-accepted steer, started
-	 * turn, or confirmed queued row is `accepted`; nothing written is `refused`;
-	 * an unprovable effect is `unknown`) — the shared #1192 rule in
-	 * ./session-peer-handoff. Before any
-	 * handoff the target re-proves the row fence (stop, exit, replacement) and
-	 * the human-input guard: a positively observed human question — the row's
-	 * pending-input fact for Claude, plus the exact Codex relay's async
-	 * question queue on every write — or an unknown guard refuses with nothing
-	 * written. A busy turn is never a block: busy tools are preserved and the
-	 * transport delivers into the busy turn.
+	 * #1020: the native half of {@linkcode sessionPeerTarget}: one run's recipient, and what
+	 * it may ask of its row and run. Each answer is read at call time; the recipient alone
+	 * decides its human-wait evidence, its target, and the handoff.
 	 */
-	#nativeRowSessionPeerTarget(record: ManagedInstance): SessionPeerTarget | undefined {
-		const run = record.nativeStatusRun;
-		const lane = run?.mcpLane;
-		if (run === undefined || lane === undefined || run.retired
-			|| record.process.phase() !== "live" || record.stopAdmissionClosed) {
-			return undefined;
-		}
-		const scope = lane.currentScope();
-		if (scope === undefined) {
-			return undefined;
-		}
-		const conversationId = scope.conversationId;
-		const onDelivered = (id: string, text: string, owns: () => boolean): void => {
-			run.review?.notePeerMessage(id, text, owns);
+	#nativePeerRecipient(
+		record: ManagedInstance, backend: NativeCliBackend, owner: () => OwnedNativeStatusRun,
+	): NativePeerRecipient {
+		const host: NativePeerRecipientHost = {
+			runCurrent: () => {
+				const run = owner();
+				return this.#records.get(record.id) === record && record.nativeStatusRun === run && !run.retired
+					&& record.process.phase() === "live" && !record.stopAdmissionClosed
+					&& !this.#stopping && !this.#disposed;
+			},
+			lane: () => owner().mcpLane,
+			delivered: (id, text, current) => owner().review?.notePeerMessage(id, text, current),
 		};
-		const current = (): boolean => this.#records.get(record.id) === record
-			&& record.nativeStatusRun === run && !run.retired && lane.revoked !== true
-			&& lane.currentScope() === scope
-			&& record.process.phase() === "live" && !record.stopAdmissionClosed
-			&& !this.#stopping && !this.#disposed;
-		if (record.backend === "claude") {
-			// #1020 review + live provider evidence: the observer's `pendingInput`
-			// census and the daemon's waiting projection are both firm refusals —
-			// any observed wait on either channel refuses, even where the merged
-			// row projection overwrote one channel with the other's value. But the
-			// live provider (Claude Code 2.1.345, `permissions.ask` + a
-			// PermissionRequest hook, observed under a synthetic model) queues an
-			// inbox frame safely behind an OPEN human decision: the frame neither
-			// answers nor displaces the permission prompt, the file stays absent,
-			// and the model sees the frame only after the human acts. So a row
-			// whose only wait-channel is the hook census is NOT disabled: the
-			// census governs, and an unknown census is still unknown.
-			// The target's identity is the PROVIDER root, not the managed owner's
-			// logical id: a verified continuation fork deliberately keeps the
-			// logical id while the provider id moves, and a peer target must never
-			// follow that move onto the fork's sender.
-			const providerId = lane.claude?.providerId ?? conversationId;
-			const transcript = scope.peerTranscript;
-			if (transcript === null) return undefined;
-			// #1020 review: the daemon evidence is the peer-pinned observation,
-			// not the sidebar projection — an unavailable daemon poll must not
-			// erase an observed approval wait; only the daemon's own positive
-			// clear does, and a wait recorded under another scope or provider
-			// root governs nothing here.
-			const humanInput = (): NativeSessionPeerHumanInput => {
-				const daemon = run.claudeDaemonPeerInput;
-				const daemonPending = daemon?.scope === scope && daemon.providerId === providerId
-					? daemon.pendingInput : null;
-				const hookPendingInput = run.claudeHookPendingInput;
-				if (hookPendingInput === true || daemonPending === true) return "pending";
-				if (hookPendingInput === false || daemonPending === false) return "none";
-				return "unknown";
-			};
-			// The raw binding names the exact provider session it was proved for;
-			// the managed accessor adds the continuity live fences (no pending
-			// fork or end, current owner scope). Both must answer for THIS target.
-			if (this.nativeClaudeInboxSender(record.id)?.conversationId !== providerId) {
-				return undefined;
-			}
-			const mintedSender = this.nativeManagedClaudeInboxSender(record.id, conversationId);
-			if (mintedSender === undefined) {
-				return undefined;
-			}
-			const readSender = (): NativeSessionPeerSender | undefined => {
-				// The EXACT sender this target was minted against: a missing, ended,
-				// or replaced binding (a new sender object) answers none, and a
-				// provider root that has moved answers none for the old provider id.
-				const sender = this.nativeManagedClaudeInboxSender(record.id, conversationId);
-				if (sender === undefined || sender !== mintedSender) return undefined;
-				return Object.freeze({
-					conversationId: providerId,
-					isCurrent: (): boolean => sender.isCurrent(),
-					deliver: async ({ text, signal }: {
-						readonly messageId: string;
-						readonly text: string;
-						readonly signal: AbortSignal;
-					}): Promise<SessionPeerResult> => {
-						// The guard is re-read synchronously adjacent to the transport
-						// call, and again — through `preWriteGuard` — immediately before
-						// the socket write, beside the transport's own currency fence:
-						// a wait that opened after either check refuses with nothing
-						// written.
-						if (humanInput() !== "none") return "refused";
-						const result = await sendClaudeInboxMessage(sender.capability, text, {
-							signal,
-							// The peer target's exact fence rides with the human
-							// guard: the underlying inbox capability does not check
-							// the MCP connection or scope a peer target depends on.
-							preWriteGuard: () => claudeCurrent() && humanInput() === "none",
-						});
-						// #1078 / #1192: the shared handoff rule — a complete inbox write
-						// is `claude_inbox_delivered` (not proof the model read it); an
-						// indeterminate write stays `unknown`.
-						return claudeInboxSessionPeerResult(result);
-					},
-				});
-			};
-			const claudeCurrent = (): boolean => current() && scope.peerTranscript === transcript
-				&& (lane.claude?.providerId ?? conversationId) === providerId
-				&& this.nativeClaudeInboxSender(record.id)?.conversationId === providerId
-				&& this.nativeManagedClaudeInboxSender(record.id, conversationId) === mintedSender;
-			return createNativeSessionPeerTarget({
-				conversationId: providerId, harness: "claude", readSender, current: claudeCurrent, humanInput, onDelivered,
-				transcriptKey: transcript?.key,
-				readModel: () => run.observer?.currentPeerModel?.(providerId, run.registration?.statusLineLossAt),
+		if (backend === "claude") {
+			return new ClaudePeerRecipient({
+				...host,
+				boundSender: () => this.nativeClaudeInboxSender(record.id),
+				managedSender: (conversationId) => this.nativeManagedClaudeInboxSender(record.id, conversationId),
+				model: (providerId) => owner().observer?.currentPeerModel?.(providerId, owner().registration?.statusLineLossAt),
 			});
 		}
-		// Codex: the owned callback sender's own currentness already fences the
-		// exact ready backend, the bound root facts, and #911's open server
-		// operator-input (approval, elicitation, or tool input) proof; the guard
-		// below adds the relay's async question queue (#1015) at every write.
-		const readSender = (): NativeSessionPeerSender | undefined => {
-			const sender = this.nativeCodexCallbackSender(record.id)
-				?? this.#codexStartupPeerSender(run, lane, scope, current);
-			if (sender === undefined || sender.conversationId !== conversationId) return undefined;
-			return Object.freeze({
-				conversationId: sender.conversationId,
-				isCurrent: (): boolean => sender.isCurrent(),
-				deliver: async ({ messageId, text, signal }: {
-					readonly messageId: string;
-					readonly text: string;
-					readonly signal: AbortSignal;
-				}): Promise<SessionPeerResult> => {
-					// The envelope's own id is the stable submission id: a second attempt
-					// of the same message is refused by the sender's own no-retry guard.
-					// The human-question guard travels as the sender's optional per-
-					// delivery fence, so the relay's async question queue (#1015) is
-					// re-read at the composer's final write edge, not only here.
-					const outcome = await sender.deliver({
-						clientUserMessageId: messageId,
-						text,
-						signal,
-						extraCurrent: () => humanInput() === "none",
-					});
-					// #1192: the shared handoff rule, including a provider-confirmed
-					// queued row whose start alone is uncertain.
-					return codexCallbackSessionPeerResult(outcome);
-				},
-			});
-		};
-		const humanInput = (): NativeSessionPeerHumanInput => {
-			if (record.pendingInput === true) return "pending";
-			const facts = lane.ownedBackend?.observationSource?.tuiRootFacts;
-			if (facts === undefined || typeof facts.current !== "function") return "unknown";
-			try {
-				const snapshot = facts.current();
-				if (snapshot.phase === "bound" ? snapshot.rootThreadId !== conversationId
-					: snapshot.phase !== "candidate" || snapshot.candidateThreadId !== conversationId) return "unknown";
-				return snapshot.asyncInput === "none" ? "none"
-					: snapshot.asyncInput === "pending" ? "pending" : "unknown";
-			} catch {
-				return "unknown";
-			}
-		};
-		const readModel = (): string | undefined => {
-			const facts = lane.ownedBackend?.observationSource?.tuiRootFacts;
-			const snapshot = facts?.current();
-			if (!snapshot?.connectionId) return undefined;
-			const selected = snapshot.phase === "bound" ? snapshot.rootThreadId
-				: snapshot.phase === "candidate" ? snapshot.candidateThreadId : undefined;
-			return selected === conversationId ? facts?.peerModel?.(snapshot.connectionId, conversationId) : undefined;
-		};
-		const target = createNativeSessionPeerTarget({ conversationId, harness: "codex", readSender, current, humanInput, readModel, onDelivered });
-		if (target !== undefined) return target;
-
-		// The workspace-validated TUI selection can precede the first turn.
-		// The same selection also survives temporary callback restrictions.
-		// Only publish metadata for this exact live scope and supported backend.
-		// Never promote a captured listing into a sender or a delivery target.
-		const visible = (): boolean => lane.codexContinuity && current()
-			&& (this.#nativeMcpDeliveryReceiptHeld(record, run, lane)
-				|| this.#codexCandidateDiscovery(record, run, lane)?.scope === scope);
-		if (!visible()) return undefined;
-		return Object.freeze({
-			conversationId, harness: "codex" as const, discoveryOnly: true as const,
-			get model() { return readNativePeerModel(visible, readModel); },
-			current: visible, available: false, deliver: async () => "unavailable" as const,
+		return new CodexPeerRecipient({
+			...host,
+			pendingInput: () => record.pendingInput === true,
+			rootFacts: () => owner().mcpLane?.ownedBackend?.observationSource?.tuiRootFacts,
+			callbackSender: () => this.nativeCodexCallbackSender(record.id),
+			startupSender: (scope, current) => {
+				const run = owner();
+				return run.mcpLane === undefined ? undefined : this.#codexStartupPeerSender(run, run.mcpLane, scope, current);
+			},
+			discoveryProved: (scope) => {
+				const run = owner();
+				const lane = run.mcpLane;
+				return lane !== undefined && (this.#nativeMcpDeliveryReceiptHeld(record, run, lane)
+					|| this.#codexCandidateDiscovery(record, run, lane)?.scope === scope);
+			},
 		});
 	}
 
@@ -6781,7 +6613,7 @@ export class InstanceManager {
 	 */
 	#codexStartupPeerSender(
 		run: OwnedNativeStatusRun, lane: NativeMcpLane, scope: NativeMcpLaneScope, current: () => boolean,
-	): Pick<NativeCodexCallbackSender, "conversationId" | "isCurrent" | "deliver"> | undefined {
+	): CodexPeerSender | undefined {
 		const resource = lane.ownedBackend;
 		const runId = scope.codexInitialConnection;
 		const threadId = scope.conversationId;
@@ -8858,18 +8690,9 @@ export class InstanceManager {
 					return { state: "unavailable" };
 				}
 				if (route.attached && !lane.connected()) next = undefined;
-				if (scope !== undefined) {
-					// #1020 review: record the daemon observation for the peer
-					// guard BEFORE the sidebar projection deduplicates it. An
-					// unavailable read never clears a positively observed wait:
-					// only the daemon's own idle/busy answer does.
-					const prior = run.claudeDaemonPeerInput;
-					const observedWait = prior?.scope === scope && prior.providerId === id && prior.pendingInput === true;
-					const pendingInput = next === "waiting" ? true
-						: next === "idle" || next === "busy" ? false
-						: observedWait ? true : null;
-					run.claudeDaemonPeerInput = { scope, providerId: id, pendingInput };
-				}
+				// #1020: the peer recipient hears every answer BEFORE the sidebar
+				// projection deduplicates it, including an unavailable one.
+				if (scope !== undefined && run.peer.backend === "claude") run.peer.daemonObserved(scope, id, next);
 				return { state: next ?? "unavailable" };
 			},
 			onStatus: (status) => {

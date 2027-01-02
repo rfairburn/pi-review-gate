@@ -1245,6 +1245,8 @@ jobs:
           --test-name-pattern="^#770 auto-compaction at the start of a turn, with a prompt row written of another prompt, still withdraws the turn$"
           --test-name-pattern="^#1281 idle compaction under a new prompt id keeps the row idle$"
           dist-test/tests/session-host-native-status-integration.test.js
+      - name: Native broker delivery lifetimes (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-broker.test.js
       - name: Claude transcript read lifetime (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-transcript.test.js
       - name: Local status listener and payload namespace lifetimes (Node 24)

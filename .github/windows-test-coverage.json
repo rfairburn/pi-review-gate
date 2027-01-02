@@ -3777,6 +3777,15 @@
         "a preferences publication refuses a substituted destination and never overwrites it"
       ]
     },
+    "tests/boundary-tabs.test.ts": {
+      "triage": "a",
+      "reason": "Tab ownership runs in full after the manager's Chromium availability prerequisite is installed.",
+      "invocations": [{
+        "job": "ci.yml#windows-shell",
+        "filter": "full",
+        "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
+      }]
+    },
     "tests/domain-viewer.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Viewer exchange ownership.",

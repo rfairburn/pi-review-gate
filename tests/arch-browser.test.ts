@@ -74,7 +74,12 @@ function fixture(options: { maxActions?: number | null } = {}) {
   const reserve = (signal?: AbortSignal) => {
     const opening = lifecycle.reserve(signal);
     const session = opening.bind(({ handle, life }): OwnedBrowserSession => ({
-      handle, life, activeTab: "tab_1", tabs: new Map([["tab_1", {}]]),
+      handle,
+      life,
+      tabOwnership: {
+        activeTab: () => "tab_1",
+        ownedTabs: () => [{ handle: "tab_1" }],
+      },
     }));
     return { opening, session };
   };
@@ -118,7 +123,7 @@ test("an opening that fails before binding releases its reservation", async () =
   const opening = lifecycle.reserve();
   assert.throws(() => opening.bind(() => { throw new Error("no browser"); }), /no browser/);
   opening.settle();
-  assert.equal(lifecycle.require(open().handle).activeTab, "tab_1");
+  assert.equal(lifecycle.require(open().handle).tabOwnership.activeTab(), "tab_1");
   await lifecycle.shutdown();
 });
 

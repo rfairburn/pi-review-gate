@@ -2289,6 +2289,8 @@ jobs:
           dist-test/tests/short-folder-names.test.js
       - name: Managed operation receipts (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-receipts.test.js
+      - name: Browser tab ownership (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-tabs.test.js
       - name: Interactive browser session lifetime and shutdown (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/arch-browser.test.js
       - name: Live browser TLS fixtures with native Web Crypto certificates (Node 24)

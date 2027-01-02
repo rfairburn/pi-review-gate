@@ -4022,6 +4022,13 @@
         }
       ]
     },
+    "tests/boundary-relay.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Codex relay observation and close attestation.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/domain-activity.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Reporter activity authority.",

@@ -1059,6 +1059,8 @@ jobs:
       - name: Direct Git clone and failure handling
         timeout-minutes: 3
         run: node --test dist-test/tests/session-host-workspace-clone.test.js
+      - name: Codex relay observation and close attestation (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-relay.test.js
       - name: Reporter activity authority (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-activity.test.js
       - name: Reporter request admission and settlement (Node 24)

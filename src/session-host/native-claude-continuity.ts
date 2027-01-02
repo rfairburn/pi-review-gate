@@ -10,9 +10,9 @@
  * None of that state is readable or writable from outside; the lane's users ask the
  * questions below and report what happened.
  *
- * `InstanceManager` keeps the row, the run, the lane's scope objects, revocation, call
- * admission, inbox bindings, and status. It answers this module through
- * {@link ClaudeContinuityLane}, always at call time. Ending a scope and replaying a held
+ * The lane (./native-mcp-lane) keeps its scope objects, revocation, and call admission;
+ * `InstanceManager` keeps the row, the run, inbox bindings, and status. The lane answers
+ * for both through {@link ClaudeContinuityLane}, always at call time. Ending a scope and replaying a held
  * hook both call back into the host synchronously, so the order of those calls against
  * this module's own state changes is part of its contract.
  *
@@ -59,7 +59,7 @@ export interface ClaudePosixTranscriptIo {
 /** #911: a Windows witness capture began, or pinned. Carries no path or row data. */
 export type ClaudeWitnessEvent = "capture-started" | "pinned";
 
-/** The manager's own scope object. Its identity is the scope's lifecycle token. */
+/** The lane's own scope object. Its identity is the scope's lifecycle token. */
 export interface ClaudeContinuityScope {
 	readonly conversationId: string;
 	readonly ended: boolean;
@@ -82,7 +82,7 @@ export type ClaudePromotionStep =
 	/** Everything held was replayed: the successor's daemon status may be observed. */
 	| { readonly kind: "settled" };
 
-/** What the manager answers and does for one lane. Every answer is read at call time. */
+/** What the lane and its row answer and do. Every answer is read at call time. */
 export interface ClaudeContinuityLane {
 	revoked(): boolean;
 	/** Every fence of the lane's exact run holds. */

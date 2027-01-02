@@ -26,6 +26,13 @@
       ],
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": "full" }]
     },
+    "tests/session-host-native-claude-inbox-delivery.test.ts": {
+      "triage": "a",
+      "reason": "The renamed ownership check verifies the single Windows pipe-send mint in the run inbox slot.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": ["^#911/#912 borrowed: inert in production except the run inbox slot\\x27s one direct mint over the ordinary pipe-send callback$"] }
+      ]
+    },
     "tests/application-command.test.ts": {
       "triage": "a",
       "reason": "Windows discovery is driven with an injected \"win32\" argument, and the base-directory anchoring case additionally builds a host-real drive-qualified absolute .cmd outside the run directory on a Windows host, so an absolute request is proven natively never to consult the run directory or PATH instead of only against a literal POSIX decoy spelling. The windows-launcher job runs only that case. The windows-shell job runs it again together with the symlink-parent case, which checks that Windows collapses link/.. before following the symlink.",
@@ -3074,6 +3081,13 @@
       "triage": "a",
       "reason": "The renamed lane guard case runs on Windows; it lists and calls the managed tools in process and starts no executor.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^guarded Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Models are offered; an action outside the scope stays unavailable$"] }]
+    },
+    "tests/boundary-mcp.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Native MCP scope and revocation.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
     },
     "tests/domain-launch.test.ts": {
       "triage": "a",

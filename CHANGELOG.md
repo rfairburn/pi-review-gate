@@ -15,6 +15,99 @@ per-build attribution was adopted are preserved verbatim under
 [Previous builds](#previous-builds), without invented per-build splits or release
 dates.
 
+## [0.1.0-dev.412]
+
+- Wait for prompt delivery in the worker recovery and XML correction test fixtures
+  so a fast fixture exit does not trigger an unintended retry.
+
+- Make worker and lifecycle test executors wait for prompt delivery before doing
+  their work so an early exit cannot cause an unintended recovery attempt.
+
+- Keep background execution ownership changes, admission checks and pending
+  work drains together across restore, detach and shutdown.
+
+- Keep tab selection, page tracking and deferred restoration with the browser
+  session that owns them.
+
+- Give Claude background counts, agent lifetimes and the evidence for withdrawing
+  a count one owner. Transcript reading stays with the acquisition controller.
+
+- Give each Claude lane one owner for conversation identity, successor selection
+  and the evidence that a background job still needs its launch files.
+
+- Give Claude transcript binding, file watches, read coalescing and cursor
+  settlement one owner while retaining acquisition policy in the controller.
+
+- Separate per-connection Codex relay observation and close evidence from
+  the transport that forwards terminal traffic.
+
+- Give local status listeners and payload directories their own lifecycle. The
+  broker still owns accepted connections, authentication and registration.
+
+- Give the session host roster one owner for local slots, remote placement and
+  ordering. Keep save retries, omissions and association pruning together in
+  the persistence layer.
+
+- Give local Saved listings, searches, opens and deletion checks a single
+  owner that tracks the active catalog and drains admitted opens on shutdown.
+
+- Give each managed tool call one owner for request validation, dispatch,
+  result formatting and failure evidence across Pi and shared hosts.
+
+- Give native hook, MCP and review deliveries separate owners for admission,
+  cancellation and capacity release in the local broker.
+
+- Give each native row its own launch transaction for provider preparation,
+  backend lifetime, late results and launch artifact cleanup.
+
+- Keep each native conversation’s review evidence settings, fallback decisions
+  and recovery state together across prompts and Stop hooks.
+
+- Group cancellation, deadlines, staged changes and response handoff for each
+  native review hook in a single transaction.
+
+- Give each native run separate owners for MCP calls and the Claude inbox,
+  preserving their distinct binding and retirement rules.
+
+- Give the session host terminal one owner for startup, frame output, keyboard
+  observation, external editor handoff and shutdown.
+
+- Give the selected peer session one owner for opening and retiring its content
+  stream, publishing the viewport, and checking input and copy targets.
+
+- Keep outbound peer connections, retries, routed views and retirement together
+  under one destination owner, separate from incoming connections.
+
+- Centralize outgoing peer request checks, reconnect waits and result handling
+  while keeping destination leases and viewer sequencing separate.
+
+- Keep manual force-merge and mark-clean transactions with their cancellation,
+  settlement and conflict-gate bookkeeping, separate from worker dispatch.
+
+- Give the session reporter a single owner for readiness, activity counts,
+  registry refreshes and status snapshots.
+
+- Give the session reporter separate owners for spawn, host listing and peer
+  requests, with shared tracking for deadlines and reply settlement.
+
+- Give each roster bridge separate owners for Saved sessions and review settings.
+  The bridge still coordinates which response gets the shared channel next.
+
+- Keep local and remote session name drafts, target checks and rename results
+  together in the Sidebar name editor.
+
+- Keep New-session drafts, host and provider choices, workspace options and
+  authorization to submit together in the sidebar form.
+
+- Keep Sidebar roster rows, selection, scrolling and reorder gestures with the
+  evidence of what was drawn. The host still decides which order changes apply.
+
+- Pair background worker events with their saved revisions in one publication
+  owner across research, in-place and worktree execution.
+
+- Keep Saved and review settings requests, reply assembly and cancellation in
+  separate viewer-side handlers on the shared roster connection.
+
 ## [0.1.0-dev.411]
 
 - Release the new consumer lease if publishing the application marker fails,

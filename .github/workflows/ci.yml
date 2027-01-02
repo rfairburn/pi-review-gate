@@ -1994,6 +1994,13 @@ jobs:
           node --test
           --test-name-pattern="^observed child close during held startup persistence settles without a missed close or prompt$"
           dist-test/tests/codex-terminal-cancellation.test.js
+      - name: Native MCP scope and revocation (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-mcp.test.js
+      - name: Claude inbox slot callback ownership (Node 24)
+        run: >-
+          node scripts/test-scratch.cjs -- node --test
+          --test-name-pattern="^#911/#912 borrowed: inert in production except the run inbox slot\x27s one direct mint over the ordinary pipe-send callback$"
+          dist-test/tests/session-host-native-claude-inbox-delivery.test.js
       - name: Native provider launch transactions (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-launch.test.js
       - name: Claude conversation continuity and successor selection (Node 24)

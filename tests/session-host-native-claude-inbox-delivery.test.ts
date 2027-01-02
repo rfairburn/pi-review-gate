@@ -1184,13 +1184,13 @@ test("#911/#912 borrowed: the direct mint over the real pipe-send callback write
   }
 });
 
-test("#911/#912 borrowed: inert in production except the instance manager's one direct mint over the ordinary pipe-send callback", () => {
-  // The one product mint is the host's ordinary callback: the instance manager mints exactly
+test("#911/#912 borrowed: inert in production except the run inbox slot's one direct mint over the ordinary pipe-send callback", () => {
+  // The one product mint is the host's ordinary callback: the run's inbox slot mints exactly
   // once, from the Node pipe-send callback of the exact authenticated Windows announcement, and
   // no other product source mints a borrowed capability at all.
   const root = join(__dirname, "..", "..", "src");
   const delivery = join(root, "session-host", "native-claude-inbox-delivery.ts");
-  const ordinaryCaller = join(root, "session-host", "instances.ts");
+  const ordinaryCaller = join(root, "session-host", "native-claude-inbox-slot.ts");
   const pipeSend = join(root, "session-host", "native-windows-claude-daemon-inbox-pipe-send.ts");
   const listTs = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = join(dir, entry.name);
@@ -1202,7 +1202,7 @@ test("#911/#912 borrowed: inert in production except the instance manager's one 
     if (file === delivery) continue;
     const text = readFileSync(file, "utf8");
     if (file === ordinaryCaller) {
-      assert.equal(count(text, "createClaudeWindowsBorrowedInboxSendCapability"), 2, "the instance manager imports the mint and calls it once");
+      assert.equal(count(text, "createClaudeWindowsBorrowedInboxSendCapability"), 2, "the inbox slot imports the mint and calls it once");
       assert.equal(count(text, "createClaudeWindowsBorrowedInboxSendCapability({"), 1);
       assert.equal(count(text, "createWindowsClaudeDaemonInboxPipeSend("), 1, "one ordinary pipe-send callback per accepted announcement");
       assert.match(text, /^import \{ createWindowsClaudeDaemonInboxPipeSend \} from "\.\/native-windows-claude-daemon-inbox-pipe-send";\r?$/mu);
@@ -1216,7 +1216,7 @@ test("#911/#912 borrowed: inert in production except the instance manager's one 
       if (file !== pipeSend && text.includes("native-windows-claude-daemon-inbox-pipe-send")) pipeSendCallers.push(file);
     }
   }
-  assert.deepEqual(pipeSendCallers, [], "only the instance manager reaches the ordinary pipe-send callback");
+  assert.deepEqual(pipeSendCallers, [], "only the inbox slot reaches the ordinary pipe-send callback");
   // The ordinary callback is ordinary Node socket I/O: it imports only delivery types (never the
   // mint), and no helper process or custody script.
   const pipeSendText = readFileSync(pipeSend, "utf8");

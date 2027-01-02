@@ -3,11 +3,11 @@
  *
  * The ledger owns the lane's spent-key stores and their bounds. The owner also
  * owns each scope's pending first/successor correlations, observer dispatch
- * verdicts, tool-name parsing, and key reservation mechanics. The instance
- * manager retains lane and scope authority, actual currency computation,
+ * verdicts, tool-name parsing, and key reservation mechanics. The lane
+ * (./native-mcp-lane) retains scope authority, actual currency computation,
  * provider transitions, live revocation, and peer root proof/dispatch. The
- * clock and all manager-only effects are injected through narrow views, so this
- * module never imports back into the manager.
+ * clock and all lane-only effects are injected through narrow views, so this
+ * module never imports back into the lane.
  */
 import {
 	NATIVE_MCP_MAX_TOOL_NAME_LENGTH,
@@ -85,7 +85,7 @@ class NativeClaudeToolCallLedger {
 	}
 
 	/**
-	 * Record one spent id and answer whether the manager should revoke the lane.
+	 * Record one spent id and answer whether the lane should be revoked.
 	 * Permanent spends request revocation only when `revokeOnFull` is true and
 	 * the bound has been reached; continuity spends always return `false`.
 	 */
@@ -132,7 +132,7 @@ interface NativeClaudeToolCallContinuityView {
 }
 
 /**
- * A live, narrow lane view. Getters let the manager keep authority and re-read
+ * A live, narrow lane view. Getters let the lane keep authority and re-read
  * revocation/clear state at the same points as the original dispatch paths.
  */
 export interface NativeClaudeToolCallLaneView {
@@ -142,7 +142,7 @@ export interface NativeClaudeToolCallLaneView {
 	readonly scope?: NativeClaudeToolCallScopeView;
 	readonly continuity?: NativeClaudeToolCallContinuityView;
 	readonly retiredConversations: ReadonlySet<string>;
-	/** Spend through the manager, which alone performs any requested revocation. */
+	/** Spend through the lane, which alone performs any requested revocation. */
 	readonly spend: (toolUseId: string, revokeOnFull?: boolean) => void;
 }
 
@@ -180,7 +180,7 @@ interface NativeClaudeToolCallOwnerOptions extends NativeClaudeToolCallLedgerOpt
 /**
  * The per-lane owner for Claude spent keys and one-use tool-call correlations.
  *
- * Pending maps are keyed by scope identity, not conversation id. The manager
+ * Pending maps are keyed by scope identity, not conversation id. The lane
  * supplies the live views and spend callback, decides which scope is current,
  * and performs revocation.
  */

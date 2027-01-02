@@ -4446,6 +4446,13 @@
       "via": "tests/helpers/shared-windows-acl-helper.ts",
       "invocations": [{ "job": "ci.yml#windows-launcher", "filter": "full" }]
     },
+    "tests/boundary-saved.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Local Saved request lifetimes.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/domain-host.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Outer terminal lifetime.",

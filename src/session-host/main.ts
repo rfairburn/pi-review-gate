@@ -199,18 +199,15 @@ import {
 import { RosterPersistence, type RosterPersistOutcome } from "./roster-persistence";
 import { RosterRetrySchedule } from "./roster-retry";
 import {
-  isSavedSessionCatalog,
   listSavedSessions,
-  searchSavedSessions,
   type ListSavedSessionsOptions,
   createSavedCatalogFreshnessScope,
   type SavedCatalogFreshnessScope,
   type SavedSessionCatalog,
-  type SavedSessionRow,
-  type SavedSessionDeletionRefusalReason,
-  type SavedSessionRefusalReason,
 } from "./saved-sessions";
-import { deleteSavedSessionFile, type SavedSessionDeletionResult } from "./saved-deletion";
+import { savedRefusalNotice } from "./local-saved-notices";
+import { createLocalSavedOperations } from "./local-saved-operations";
+import { deleteSavedSessionFile } from "./saved-deletion";
 import {
   applicationStatus,
   SidebarController,
@@ -233,7 +230,6 @@ import {
   type SidebarNativeCliTarget,
   type SidebarNativeRefreshResult,
   type SidebarRemoteCloseRow,
-  type SidebarSavedRow,
 } from "./sidebar";
 import {
   createRemoteSavedOperations,
@@ -328,7 +324,6 @@ const GENERIC_FAILURE_MESSAGE = "Session host could not complete startup or clea
 const GENERIC_CREATE_FAILURE = "Session could not be started. Check the workspace, then try again.";
 const ROW_RESUME_FAILURE = "This session could not be restarted; the previous row was kept.";
 const ROW_RESUME_DUPLICATE = "This conversation is already restarting";
-const SAVED_UNAVAILABLE = "Saved conversations are unavailable in this host";
 const REMOVE_REFUSED_MESSAGE = "Session not removed; it may be live, unconfirmed, or no longer available.";
 const REMOVE_FAILURE_MESSAGE = "Session was not removed; its state could not be confirmed.";
 /** The existing notice for a stop this host will not perform without a deliberate confirmation. */
@@ -972,57 +967,6 @@ function sidebarFocus(focus: SidebarController["focus"]): HostFocus {
   return focus;
 }
 
-/** Copy catalog rows into the Saved picker's closed display DTO, preserving order. */
-function savedPickerRows(rows: readonly SavedSessionRow[]): SidebarSavedRow[] {
-  return rows.map((row) => ({ id: row.id, file: row.file, caption: row.caption, cwd: row.cwd }));
-}
-
-/** Truthful, bounded picker notices for each admission refusal reason. */
-function savedRefusalNotice(reason: SavedSessionRefusalReason): string {
-  switch (reason) {
-    case "stale-catalog":
-      return "The saved list is stale; reopen Saved conversations";
-    case "unknown-row":
-      return "That saved conversation is no longer available; reopen the list";
-    case "missing-file":
-    case "not-a-regular-file":
-    case "symlink-file":
-    case "outside-sessions-root":
-      return "That saved conversation file is unavailable; reopen the list";
-    case "replaced-file":
-    case "malformed-header":
-      return "That saved conversation changed since it was listed; reopen the list";
-    case "workspace-unavailable":
-      return "The saved conversation's workspace is no longer available";
-    case "known-owned-duplicate":
-      return "That saved conversation is already open in this host";
-  }
-}
-
-function savedDeletionRefusalNotice(reason: SavedSessionDeletionRefusalReason): string {
-  if (reason === "known-owned-duplicate" || reason === "unknown-live-binding") {
-    return "Close the Pi session using this conversation before deleting its saved file";
-  }
-  if (reason === "stale-catalog" || reason === "unknown-row") {
-    return "The saved list changed; reopen Saved conversations before deleting";
-  }
-  if (reason === "replaced-file" || reason === "malformed-header") {
-    return "The saved file changed since it was listed; no file was deleted";
-  }
-  return "The saved file is unavailable or unsafe; no file was deleted";
-}
-
-function savedDeletionFailureMessage(result: SavedSessionDeletionResult): string {
-  if (result.refusal !== undefined) {
-    const reason = result.refusal as SavedSessionDeletionRefusalReason;
-    const notice = savedDeletionRefusalNotice(reason);
-    return result.error === undefined ? notice : `${notice} (${result.error})`;
-  }
-  return result.error === undefined
-    ? "The saved conversation was not deleted"
-    : `The saved conversation was not deleted: ${result.error}`;
-}
-
 /**
  * The one capability read that decides whether this host arms native status
  * observation (issue #277 native status activation).
@@ -1579,15 +1523,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
    * before anything is created.
    */
   const createWorkspaceFrameProofs = new Map<number, FormGeometry>();
-  // Deliberate saved-conversation picker (issue 323): the last accepted
-  // catalog mints admissions; listing controllers are aborted on dismiss and
-  // shutdown so late completions never contribute.
-  let savedCatalog: SavedSessionCatalog | undefined;
-  let savedCatalogPickerId: number | undefined;
-  let savedCatalogRequestId: number | undefined;
-  const savedListControllers = new Map<number, AbortController>();
-  const savedOpenTasks = new Set<Promise<void>>();
-  const deferredSavedOpens = new Map<number, { readonly file: string; readonly sessionId: string }>();
   // --- Requester-side remote Saved (the selected owner host's Saved history). ---
   // One per-Main owner keeps remote Saved reads and their shared slots together.
   // These collaborators are live views of Main, not stale Sidebar/coordinator snapshots.
@@ -1649,6 +1584,41 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // remembered sessions no manager row stands for.
     rosterRecoveryFor: (view) => roster.recoveryFor(view),
     rosterUnavailableRows: (listedSlots) => unavailableInventoryRows(listedSlots),
+  });
+  // The one owner of the LOCAL Saved picker's catalog, listings, opens, and
+  // deletions (issue 323). Main routes its actions and lends it live views.
+  const localSavedOperations = createLocalSavedOperations({
+    picker: () => sidebar,
+    host: {
+      owner: () => manager,
+      catalogInputs: () => {
+        const activePi = pi;
+        const agentDir = sessionSetup?.nativeAgentDir;
+        if (!activePi || !agentDir) return undefined;
+        // Capture identity now, but read its fields inside the listing's try block.
+        return {
+          agentDir,
+          get piExecutable() { return activePi.file; },
+          get expectedPiVersion() { return activePi.version; },
+        };
+      },
+      listCatalog: (inputs) => dependencies.listSavedCatalog(inputs),
+      sessions: hostService,
+      deleteFile: (file, options) => dependencies.deleteSavedFile(file, options),
+    },
+    frame: {
+      provesDelete: () => features.provesLocalSavedDelete(),
+      revokeDelete: () => features.revokeSavedDelete(),
+      invalidatePointer: invalidateMouseAuthorization,
+      redraw: scheduleRedraw,
+      relayout: () => reconcileLayout(true),
+      syncRoster: () => { syncRosterAndSchedule(); },
+    },
+    lifecycle: {
+      shutdownRequested: () => shutdownRequested,
+      negotiated: () => negotiationReady,
+    },
+    startFailureNotice: GENERIC_CREATE_FAILURE,
   });
   let finishRun!: (status: number) => void;
   const runFinished = new Promise<number>((resolve) => { finishRun = resolve; });
@@ -4215,142 +4185,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     const { cols, rows } = outerTerminal.size();
     const visibleLayout = computeHostLayout(cols, rows, { sidebarVisible: true, focus: "sidebar" });
     return visibleLayout.sidebar?.cols ?? cols;
-  }
-
-  /**
-   * Deliberate saved-conversation open (issue 323): revalidate the exact
-   * catalog row against the live file and known-owned duplicates, then start
-   * a NEW independently owned child with the exact branded per-child
-   * --session admission. The active session is never touched; a successful
-   * open activates the restored child as the Main input owner (the sidebar
-   * emits select), with the pane's visibility unchanged.
-   */
-  function launchSavedOpen(requestId: number, file: string, sessionId: string): void {
-    if (!manager || !sidebar || shutdownRequested) return;
-    const pickerId = sidebar.savedPickerRequestId;
-    const catalog = savedCatalog;
-    const row = catalog === undefined || pickerId === undefined || savedCatalogPickerId !== pickerId
-      ? undefined
-      : catalog.rows.find(
-      (candidate) => candidate.file === file && candidate.id === sessionId,
-    );
-    if (catalog === undefined || row === undefined || savedCatalogRequestId === undefined
-      || !searchSavedSessions(catalog, sidebar.savedQuery).includes(row)) {
-      sidebar.failSavedOpen(requestId, "That saved conversation is no longer available; reopen the list");
-      scheduleRedraw();
-      return;
-    }
-    const admission = hostService.admitSavedConversation(catalog, row);
-    if (admission.status === "refused") {
-      sidebar.failSavedOpen(requestId, savedRefusalNotice(admission.reason));
-      scheduleRedraw();
-      return;
-    }
-    const receipt = admission.admission;
-    let task!: Promise<void>;
-    task = (async () => {
-      try {
-        // The exact saved header cwd determines the workspace; the manager
-        // refuses any conflicting explicit workspace and fences duplicates.
-        const outcome = await hostService.startSession({ workspace: receipt.workspace, savedSession: receipt });
-        if (outcome.status === "unavailable" || shutdownRequested || !sidebar) return;
-        if (outcome.status === "failed" || outcome.status === "duplicate") {
-          sidebar.failSavedOpen(requestId,
-            outcome.status === "duplicate"
-              ? "That saved conversation is already open in this host"
-              : GENERIC_CREATE_FAILURE);
-          scheduleRedraw();
-        } else {
-          if (outcome.status === "started") {
-            // A successful Saved open activates the restored child as the Main
-            // input owner; launch-error rows never reach this success path.
-            sidebar.completeSavedOpen(requestId, outcome.id);
-          } else {
-            sidebar.failSavedOpen(requestId, GENERIC_CREATE_FAILURE);
-          }
-          syncRosterAndSchedule();
-          reconcileLayout(true);
-        }
-      } catch (error) {
-        if (!shutdownRequested && sidebar) {
-          sidebar.failSavedOpen(requestId,
-            isDuplicateOwnedLaunchFailure(error)
-              ? "That saved conversation is already open in this host"
-              : GENERIC_CREATE_FAILURE);
-          scheduleRedraw();
-        }
-      } finally {
-        savedOpenTasks.delete(task);
-      }
-    })();
-    savedOpenTasks.add(task);
-  }
-
-  /** List or refresh one active picker, retaining only its newest branded catalog. */
-  function startSavedCatalogList(requestId: number, pickerId: number): void {
-    const owner = manager;
-    const activeSidebar = sidebar;
-    const activePi = pi;
-    const agentDir = sessionSetup?.nativeAgentDir;
-    if (!activeSidebar || shutdownRequested) return;
-    features.revokeSavedDelete();
-    if (!owner || !activePi || !agentDir) {
-      activeSidebar.failSavedList(requestId, SAVED_UNAVAILABLE);
-      scheduleRedraw();
-      return;
-    }
-
-    for (const controller of savedListControllers.values()) {
-      try { controller.abort(); } catch { /* best-effort cancellation of the exact old listing */ }
-    }
-    savedListControllers.clear();
-    savedCatalog = undefined;
-    savedCatalogPickerId = undefined;
-    savedCatalogRequestId = requestId;
-    invalidateMouseAuthorization();
-
-    const controller = new AbortController();
-    savedListControllers.set(requestId, controller);
-    let listing: Promise<SavedSessionCatalog>;
-    try {
-      listing = dependencies.listSavedCatalog({
-        agentDir,
-        piExecutable: activePi.file,
-        expectedPiVersion: activePi.version,
-        signal: controller.signal,
-      });
-    } catch (error) {
-      listing = Promise.reject(error);
-    }
-    void Promise.resolve(listing).then(
-      (catalog) => {
-        savedListControllers.delete(requestId);
-        if (controller.signal.aborted || shutdownRequested || manager !== owner || sidebar !== activeSidebar
-          || activeSidebar.savedPickerRequestId !== pickerId) return;
-        const filtered = searchSavedSessions(catalog, activeSidebar.savedQuery);
-        const accepted = activeSidebar.completeSavedList(
-          requestId,
-          savedPickerRows(filtered),
-          catalog.issueCount,
-          pickerId,
-        );
-        if (accepted) {
-          savedCatalog = catalog;
-          savedCatalogPickerId = pickerId;
-          savedCatalogRequestId = requestId;
-          invalidateMouseAuthorization();
-        }
-        scheduleRedraw();
-      },
-      () => {
-        savedListControllers.delete(requestId);
-        if (controller.signal.aborted || shutdownRequested || manager !== owner || sidebar !== activeSidebar
-          || activeSidebar.savedPickerRequestId !== pickerId) return;
-        activeSidebar.failSavedList(requestId, SAVED_UNAVAILABLE);
-        invalidateMouseAuthorization();
-        scheduleRedraw();
-      },
-    );
   }
 
   /**
@@ -7308,138 +7142,16 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         if (remoteSavedPrepared?.pickerId === action.pickerId) remoteSavedPrepared = undefined;
         features.savedPickerDismissed(action.pickerId);
         return;
-      case "saved-list": {
-        if (!sidebar || sidebar.savedPickerRequestId !== action.requestId) return;
-        startSavedCatalogList(action.requestId, action.requestId);
-        reconcileLayout(true);
-        scheduleRedraw();
-        return;
-      }
+      case "saved-list":
       case "saved-refresh":
-        if (!sidebar || sidebar.savedPickerRequestId !== action.pickerId) return;
-        startSavedCatalogList(action.requestId, action.pickerId);
-        scheduleRedraw();
+      case "saved-search":
+      case "saved-dismiss":
+      case "saved-cancel":
+      case "saved-open":
+      case "saved-delete-prepare":
+      case "saved-delete":
+        localSavedOperations.handle(action);
         return;
-      case "saved-search": {
-        const activeSidebar = sidebar;
-        const catalog = savedCatalog;
-        if (!activeSidebar || activeSidebar.savedPickerRequestId !== action.pickerId
-          || action.revision !== activeSidebar.savedQueryRevisionNumber
-          || action.query !== activeSidebar.savedQuery
-          || !isSavedSessionCatalog(catalog) || savedCatalogPickerId !== action.pickerId
-          || savedCatalogRequestId === undefined) return;
-        features.revokeSavedDelete();
-        const filtered = searchSavedSessions(catalog, action.query);
-        invalidateMouseAuthorization();
-        activeSidebar.completeSavedSearch(
-          action.pickerId,
-          action.revision,
-          savedPickerRows(filtered),
-        );
-        scheduleRedraw();
-        return;
-      }
-      case "saved-dismiss": {
-        if (sidebar?.savedPickerRequestId !== action.pickerId) return;
-        features.revokeSavedDelete();
-        if (savedCatalogPickerId === action.pickerId) {
-          savedCatalog = undefined;
-          savedCatalogPickerId = undefined;
-          savedCatalogRequestId = undefined;
-        }
-        for (const [requestId, controller] of savedListControllers) {
-          try { controller.abort(); } catch { /* exact picker listings are best-effort canceled */ }
-          savedListControllers.delete(requestId);
-        }
-        invalidateMouseAuthorization();
-        return;
-      }
-      case "saved-delete-prepare": {
-        features.revokeSavedDelete();
-        invalidateMouseAuthorization();
-        const activeSidebar = sidebar;
-        const owner = manager;
-        const catalog = savedCatalog;
-        let allowed = false;
-        let message = "The saved conversation is no longer available; reopen the picker";
-        const currentRequest = activeSidebar?.isSavedDeletePreparationCurrent(
-          action.requestId, action.pickerId, action.id, action.file, action.revision,
-        ) === true && activeSidebar?.savedPickerRequestId === action.pickerId;
-        if (activeSidebar && currentRequest) {
-          if (owner && isSavedSessionCatalog(catalog) && savedCatalogPickerId === action.pickerId
-            && savedCatalogRequestId !== undefined) {
-            const row = catalog.rows.find((candidate) => candidate.id === action.id && candidate.file === action.file);
-            if (row !== undefined && searchSavedSessions(catalog, activeSidebar.savedQuery).includes(row)) {
-              const refusal = hostService.validateSavedConversationDeletion(catalog, row);
-              if (refusal === undefined) {
-                allowed = true;
-                message = "";
-              } else {
-                message = savedDeletionRefusalNotice(refusal);
-              }
-            }
-          }
-          activeSidebar.completeSavedDeleteCheck(action.requestId, allowed, message);
-        }
-        scheduleRedraw();
-        return;
-      }
-      case "saved-delete": {
-        const activeSidebar = sidebar;
-        const owner = manager;
-        const catalog = savedCatalog;
-        if (!activeSidebar || !owner || !activeSidebar.isSavedDeleteConfirmationCurrent(
-          action.requestId, action.pickerId, action.id, action.file, action.revision,
-        ) || !features.provesLocalSavedDelete()) return;
-        if (!isSavedSessionCatalog(catalog) || savedCatalogPickerId !== action.pickerId
-          || savedCatalogRequestId === undefined) {
-          activeSidebar.completeSavedDelete(action.requestId, "The saved list changed; no file was deleted", false);
-          scheduleRedraw();
-          return;
-        }
-        const row = catalog.rows.find((candidate) => candidate.id === action.id && candidate.file === action.file);
-        if (row === undefined || !searchSavedSessions(catalog, activeSidebar.savedQuery).includes(row)) {
-          activeSidebar.completeSavedDelete(action.requestId, "The selected saved conversation is no longer in this query; no file was deleted", false);
-          scheduleRedraw();
-          return;
-        }
-        const expectedCatalogRequestId = savedCatalogRequestId;
-        const validate = (): string | undefined => {
-          if (shutdownRequested || manager !== owner || sidebar !== activeSidebar
-            || activeSidebar.savedPickerRequestId !== action.pickerId
-            || !activeSidebar.isSavedDeleteConfirmationCurrent(
-              action.requestId, action.pickerId, action.id, action.file, action.revision,
-            ) || !features.provesLocalSavedDelete()
-            || savedCatalog !== catalog || savedCatalogPickerId !== action.pickerId
-            || savedCatalogRequestId !== expectedCatalogRequestId
-            || !searchSavedSessions(catalog, activeSidebar.savedQuery).includes(row)) {
-            return "stale-catalog";
-          }
-          return hostService.validateSavedConversationDeletion(catalog, row);
-        };
-        let result: SavedSessionDeletionResult;
-        try {
-          result = dependencies.deleteSavedFile(row.file, { validate });
-        } catch {
-          result = { ok: false, method: "unlink", error: "saved conversation could not be deleted" };
-        }
-        const message = result.ok
-          ? result.method === "trash" ? "Saved conversation moved to trash" : "Saved conversation permanently deleted"
-          : savedDeletionFailureMessage(result);
-        activeSidebar.completeSavedDelete(action.requestId, message, result.ok);
-        scheduleRedraw();
-        return;
-      }
-      case "saved-cancel": {
-        const controller = savedListControllers.get(action.requestId);
-        if (controller !== undefined) {
-          savedListControllers.delete(action.requestId);
-          try {
-            controller.abort();
-          } catch { /* abort is best-effort */ }
-        }
-        return;
-      }
       case "logging-save": {
         if (!sidebar) return;
         if (!hostShortcutAgentDir) {
@@ -7524,13 +7236,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         });
         return;
       }
-      case "saved-open": {
-        if (!manager || !sidebar) return;
-        if (negotiationReady) launchSavedOpen(action.requestId, action.file, action.sessionId);
-        else deferredSavedOpens.set(action.requestId, { file: action.file, sessionId: action.sessionId });
-        scheduleRedraw();
-        return;
-      }
       case "visibility":
         // Showing or hiding the pane is a genuine visibility change for every
         // remote Saved receipt and admitted-but-unsent remote Saved intent.
@@ -7563,9 +7268,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     // activation, or preview is committed on the way out. The reporting modes,
     // including a drag's temporary upgrade, are disabled below.
     pointer.dispose();
-    savedCatalog = undefined;
-    savedCatalogPickerId = undefined;
-    savedCatalogRequestId = undefined;
+    localSavedOperations.revokeCatalog();
     // No drawn dialog, form, or picker receipt survives teardown, and nothing
     // admitted from one but still unsent can be sent. An already-handed remote
     // create is not cancelled or re-sent here.
@@ -7593,7 +7296,6 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     contentStreamRequested = false;
     deferredCreates.clear();
     createWorkspaceFrameProofs.clear();
-    deferredSavedOpens.clear();
     deferredRowResumes.clear();
     autoRetries.cancelAll();
     // Abort an in-flight startup roster restoration; nothing it has not already
@@ -7608,14 +7310,9 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
     for (const pending of rowResumeRequests.values()) {
       try { pending.controller.abort(); } catch { /* abort is best-effort */ }
     }
-    // Abort every outstanding saved-conversation listing; late completions of
-    // an aborted query never contribute to the UI.
-    for (const controller of savedListControllers.values()) {
-      try {
-        controller.abort();
-      } catch { /* abort is best-effort */ }
-    }
-    savedListControllers.clear();
+    // Drop every deferred saved open and abort every outstanding saved listing;
+    // late completions of an aborted query never contribute to the UI.
+    localSavedOperations.dispose();
     let peerShutdownTask: Promise<boolean> | undefined;
     if (peerCoordinator) {
       try {
@@ -7675,7 +7372,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
         // awaited: shutdown must never hang for the readiness deadline, and a
         // pending replacement child is left owned and untouched.
         settleRowReadinessWaiters("failed");
-        await Promise.allSettled([...createTasks, ...savedOpenTasks, ...rowStopTasks.values(), ...rowResumeTaskSet]);
+        await Promise.allSettled([...createTasks, ...localSavedOperations.pendingOpens(), ...rowStopTasks.values(), ...rowResumeTaskSet]);
       }
 
       if (manager) {
@@ -8508,10 +8205,7 @@ async function runSessionHostController(snapshot: HostSnapshot, dependencies: Ma
       if (!shutdownRequested) {
         for (const action of deferredCreates.values()) launchCreate(action);
         deferredCreates.clear();
-        for (const [requestId, pending] of deferredSavedOpens) {
-          launchSavedOpen(requestId, pending.file, pending.sessionId);
-        }
-        deferredSavedOpens.clear();
+        localSavedOperations.launchDeferredOpens();
         for (const deferred of deferredRowResumes.values()) {
           void launchRowResume(deferred.requestId, deferred.id, deferred.retryNative === true);
         }

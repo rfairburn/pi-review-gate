@@ -1340,6 +1340,8 @@ jobs:
           --test-name-pattern="^evidence pre-captures a missing outside-worktree file before creation$"
           --test-name-pattern="^evidence pre-captures an existing outside-worktree file before modification$"
           dist-test/tests/evidence.test.js
+      - name: Local Saved request lifetimes (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-saved.test.js
       - name: Outer terminal lifetime (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-host.test.js
       - name: Session host roster reconciliation and persistence (Node 24)

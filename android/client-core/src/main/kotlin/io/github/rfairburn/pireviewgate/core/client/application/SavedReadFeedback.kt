@@ -20,7 +20,7 @@ import io.github.rfairburn.pireviewgate.core.hosts.HostId
  * replacement of its picker view ends it. Other admissions — older, delayed, for another
  * picker or channel, windows, the post-delete continuation — never touch it. That
  * continuation's own pre-admission display is retired by [SavedRefreshFeedback].
- * Main-confined, like the controller that owns it.
+ * Main-confined, like the [SavedPickerSession] that owns it.
  */
 class SavedReadFeedback {
     /** The facts that make one drawn Saved picker the view a read was raised from. */
@@ -124,7 +124,7 @@ class SavedReadFeedback {
  * or fabricates a result, never removes the displayed entries or handles, and never
  * changes a read tracked by [SavedReadFeedback] or any settled status. A replacement
  * read that shows its own pending status always has a non-null [SavedReadFeedback.pending]
- * and keeps it until its own settlement. Main-confined, like the controller that owns it.
+ * and keeps it until its own settlement. Main-confined, like the [SavedPickerSession] that owns it.
  */
 class SavedRefreshFeedback {
     private var continuation: RosterUiProof? = null

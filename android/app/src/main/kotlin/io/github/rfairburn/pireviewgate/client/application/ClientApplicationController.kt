@@ -71,11 +71,8 @@ class ClientApplicationController private constructor(
     private var route: ClientRoute = ClientRoute.Sessions
     private var hostResourcesReturnRoute: ClientRoute? = null
     private var dialogs = ClientDialogs.NONE
-    private var saved = SavedUiState.EMPTY
-    private var savedEpoch = 0L
-    private var savedDeleteScope: SavedResultTarget? = null
-    private var savedDeletion: AcceptedSavedDeletion? = null
-    private fun cancelSavedDeletion() { savedDeletion?.cancel(); savedDeletion = null }
+    /** The Saved picker, its operations' standing and its post-delete continuation. */
+    private val savedPicker = SavedPickerSession({ generation(it) }, { route is ClientRoute.Saved })
     // Only the owner-returned row of an accepted create may be activated here, once.
     private var createdActivation: AcceptedCreateActivation? = null
     // The exact in-flight create form. A newer explicit intent retires its delayed
@@ -93,15 +90,6 @@ class ClientApplicationController private constructor(
         // owner `started` can still close its form and prevent a duplicate create.
         submittedCreate?.supersede()
     }
-    private var savedConnectionGeneration: Long? = null
-    // Status-only pending feedback for the exact admitted user LIST/SEARCH; never a proof.
-    private val savedFeedback = SavedReadFeedback()
-    // The one post-delete refresh whose synchronously raised pending display it owns.
-    private val savedRefreshFeedback = SavedRefreshFeedback()
-    private var savedResultGeneration: Long? = null // Channel of the adopted result's sequence.
-    private val savedReadSettlements = SavedReadSettlementFence() // Every projected read, data or not.
-    private fun savedView() = SavedReadFeedback.View(saved.selectedHostId, saved.hostRunId, saved.query,
-        savedEpoch, saved.selectedHostId?.let { generation(it) }, route is ClientRoute.Saved)
     private var coverage = UiCoverage.NONE
     private var chooser = false
     private var keyboard = false
@@ -327,11 +315,8 @@ class ClientApplicationController private constructor(
     }
 
     private fun refresh() {
-        savedDeletion?.let {
-            it.observe(saved, savedEpoch, dialogs.savedDelete?.proof,
-                dialogs.openKinds.any { kind -> kind != ClientDialogKind.SAVED_DELETE })
-            it.isStillCurrent() // Latch observed window/owner loss even if those facts later return.
-        }
+        savedPicker.observeDeletion(dialogs.savedDelete?.proof,
+            dialogs.openKinds.any { kind -> kind != ClientDialogKind.SAVED_DELETE })
         val registryState = hosts.snapshot.value
         // A saved alias that lost ownership of its origin keeps no terminal: its
         // selection, pending open, and restore are retired, never retargeted to the
@@ -424,45 +409,29 @@ class ClientApplicationController private constructor(
         // Created activation may have withdrawn an old selection synchronously; the
         // terminal-route build and window publication below must see that state.
         runtimeState = runtime.state.value
-        val savedHost = saved.selectedHostId?.let { id -> hosts.firstOrNull { it.host.id == id } }
+        val savedHost = savedPicker.display.selectedHostId?.let { id -> hosts.firstOrNull { it.host.id == id } }
         val savedRun = savedHost?.roster?.takeIf { it.freshness == RosterFreshness.CURRENT }?.hostRunId
-        val savedGeneration = saved.selectedHostId?.let { generation(it) }
-        if (savedConnectionGeneration != savedGeneration) {
-            retireSavedProofs()
-            savedConnectionGeneration = savedGeneration
-            if (saved.resultId != null) saved = saved.copy(status = SavedRequestStatus.Unknown)
-        }
-        if (savedRun != null && saved.hostRunId != savedRun) {
-            retireSavedProofs()
-            savedEpoch++
-            saved = SavedUiState(selectedHostId = saved.selectedHostId, hostRunId = savedRun, query = saved.query)
-        }
-        saved = savedFeedback.observe(savedView(), saved)
-        // The post-delete LIST is not tracked by that helper; a canceled continuation
-        // retires only its own pending display, never a replacement read's Requesting.
-        saved = savedRefreshFeedback.observe(saved, trackedRead = savedFeedback.pending != null)
+        savedPicker.observeOwner(savedRun, dialogs.savedDelete?.proof)
+        val saved = savedPicker.display
         if (savedHost != null && savedRun == saved.hostRunId && route is ClientRoute.Saved) {
             val generation = registryState.hosts.firstOrNull { it.hostId == savedHost.host.id }?.generation
             val result = SavedResultTarget.of(saved)
             val ownership = runtime.hostState(savedHost.host.id)?.roster?.savedOwnership
-            val resultOwned = ownership != null && ownership.hostRunId == saved.hostRunId &&
-                ownership.catalogId == saved.catalogId && ownership.resultId == saved.resultId
             val controlsVisible = !dialogs.hasModal && coverage == UiCoverage.NONE
             val baseKey = listOf("saved-list", generation, saved.selectedHostId, saved.hostRunId, saved.query,
                 saved.catalogId, saved.requestId, saved.sequence)
-            saved = saved.copy(
+            savedPicker.showControls(
                 listProof = saved.hostRunId?.takeIf { controlsVisible }?.let { proof(baseKey, UiProofScreen.SESSION_CREATE, savedHost.host.id, it) },
-                windowProof = result?.takeIf { resultOwned && controlsVisible }?.let { proof(listOf("saved-window", generation, it), UiProofScreen.SAVED_DELETE,
+                windowProof = result?.takeIf { controlsVisible && savedPicker.ownsResult(ownership) }?.let { proof(listOf("saved-window", generation, it), UiProofScreen.SAVED_DELETE,
                     it.hostId, it.hostRunId, catalog = it.catalogId, result = it.resultId, request = it.requestId) },
-                entryProofs = saved.entries.filter { entry -> controlsVisible && resultOwned && ownership?.windows?.any { entry.entryId in it.entryIds } == true }.mapNotNull { entry ->
-                    val target = SavedEntryTarget.of(saved, entry) ?: return@mapNotNull null
+                entryProofs = savedPicker.ownedEntries(ownership.takeIf { controlsVisible }).associate { target ->
                     SavedEntryKey.of(target) to SavedEntryControlProofs(
                         proof(listOf("resume", generation, result, target), UiProofScreen.SAVED_DELETE, target.hostId, target.hostRunId,
                             catalog = target.catalogId, result = target.resultId, entry = target.entryId),
                         proof(listOf("prepare", generation, result, target), UiProofScreen.SAVED_DELETE, target.hostId, target.hostRunId,
                             catalog = target.catalogId, result = target.resultId, entry = target.entryId),
                     )
-                }.toMap(),
+                },
             )
         }
         val wanted = navigation.wanted()
@@ -501,7 +470,7 @@ class ClientApplicationController private constructor(
                 savedFirstReplyTimeoutSeconds = registryState.savedFirstReplyTimeoutSeconds,
                 debugInputMessagingEnabled = registryState.debugInputMessagingEnabled,
                 appearance = registryState.appearance,
-            ), hosts, state.value.rowOrder, saved, dialogs,
+            ), hosts, state.value.rowOrder, savedPicker.display, dialogs,
             when (val identity = registryState.identity) {
                 is DeviceIdentityObservation.Ready -> ClientIdentityState.Ready(identity.fingerprint)
                 DeviceIdentityObservation.NeverInitialized -> ClientIdentityState.NotInitialized
@@ -551,12 +520,6 @@ class ClientApplicationController private constructor(
             next.saved.entryProofs.values.forEach { used.addAll(listOfNotNull(it.resume, it.deletePrepare)) }
         }
         proofs.values.forEach { if (it !in used) it.invalidate(UiProofInvalidationReason.TARGET_CHANGE) }
-    }
-
-    private fun retireSavedProofs() {
-        val values = listOfNotNull(saved.listProof, saved.windowProof, dialogs.savedDelete?.proof) +
-            saved.entryProofs.values.flatMap { listOfNotNull(it.resume, it.deletePrepare) }
-        values.forEach { (it as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE) }
     }
 
     private fun renewDialogProofs() {
@@ -651,7 +614,7 @@ class ClientApplicationController private constructor(
         createdActivation?.let { it.focusLost(); createdActivation = null }
     }
     fun retireWindowProofs() {
-        cancelSavedDeletion()
+        savedPicker.cancelDeletion()
         cancelAddressEdit()
         cancelCreatedActivation()
         supersedeSubmittedCreate()
@@ -935,7 +898,7 @@ class ClientApplicationController private constructor(
         }
         val busy = gen == null || operations.inFlight(host, gen) ||
             submittedCreate?.hostId == host || createdActivation?.hostId == host ||
-            navigation.wanted()?.target?.hostId == host || savedDeletion != null
+            navigation.wanted()?.target?.hostId == host || savedPicker.deleting
         createRefresh.request(state.value.hostState(host), gen, busy)
     }
     private fun showHostResources(host: HostId) {
@@ -972,7 +935,7 @@ class ClientApplicationController private constructor(
         }
         val busy = gen == null || operations.inFlight(host, gen) ||
             submittedCreate?.hostId == host || createdActivation?.hostId == host ||
-            navigation.wanted()?.target?.hostId == host || savedDeletion != null
+            navigation.wanted()?.target?.hostId == host || savedPicker.deleting
         hostResourcesRefresh.request(state.value.associationState(host), gen, busy)
     }
 
@@ -1098,7 +1061,7 @@ class ClientApplicationController private constructor(
             is ClientIntent.ApproveFirstContactServerKey -> consent(intent.target, intent.proof, HostKeyConsentChoice.APPROVE)
             is ClientIntent.DeclineFirstContactServerKey -> consent(intent.target, dialogs.firstContactConsent?.proof, HostKeyConsentChoice.DENY)
             is ClientIntent.DismissDialog -> {
-                if (intent.kind == ClientDialogKind.SAVED_DELETE) cancelSavedDeletion()
+                if (intent.kind == ClientDialogKind.SAVED_DELETE) savedPicker.cancelDeletion()
                 if (intent.kind == ClientDialogKind.FIRST_CONTACT_CONSENT) {
                     dialogs.firstContactConsent?.let { consent(FirstContactConsentTarget(it.hostId, it.latchedLabel,
                         it.endpointDisplayText, it.serverFingerprint), it.proof, HostKeyConsentChoice.DENY) }
@@ -1479,8 +1442,7 @@ class ClientApplicationController private constructor(
         window?.keyboard(false)
         cancelNavigation()
         runtime.leaveTerminal()
-        cancelSavedDeletion()
-        savedEpoch++
+        savedPicker.leave()
         dismissCurrentSavedPicker()
         route = next
         chooser = false; extraKeys = false; modifiers = TerminalModifiers.NONE
@@ -1489,7 +1451,7 @@ class ClientApplicationController private constructor(
         prompt.set(null)
     }
     private fun cancelTarget(host: HostId) {
-        if (saved.selectedHostId == host) cancelSavedDeletion()
+        savedPicker.cancelDeletion(host)
         if (createdActivation?.hostId == host) cancelCreatedActivation()
         submittedCreate?.takeIf { it.hostId == host }?.supersede()
         if (establishedWanted.get()?.target?.hostId == host) establishedWanted.set(null)
@@ -1548,12 +1510,7 @@ class ClientApplicationController private constructor(
                     proof = proof(listOf("native-rename-draft", draft, ++proofGeneration), UiProofScreen.NATIVE_SESSION_RENAME,
                         draft.target.base.hostId, draft.target.base.hostRunId, draft.target.base.rowId)))
             }
-            is ClientDraft.SavedSearch -> {
-                cancelSavedDeletion()
-                savedEpoch++
-                (saved.listProof as? MutableUiActionProof)?.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
-                saved = saved.copy(query = draft.value, listProof = null)
-            }
+            is ClientDraft.SavedSearch -> savedPicker.editQuery(draft.value)
         }
     }
 
@@ -1581,7 +1538,7 @@ class ClientApplicationController private constructor(
     }
 
     private fun dismissCurrentSavedPicker() {
-        val host = saved.selectedHostId ?: return
+        val host = savedPicker.display.selectedHostId ?: return
         val state = runtime.hostState(host) ?: return
         val scope = RosterSavedPickerScope(state.connectionGeneration, state.roster.savedOwnership,
             state.roster.pending.firstOrNull { it.kind.isSaved }?.requestId)
@@ -1591,28 +1548,25 @@ class ClientApplicationController private constructor(
     private fun showSaved(host: HostId) {
         if (state.value.hostState(host) == null) return
         leave(ClientRoute.Saved(host))
-        savedConnectionGeneration = generation(host)
-        saved = SavedUiState(selectedHostId = host, hostRunId = currentRun(host))
+        savedPicker.open(host, generation(host), currentRun(host))
     }
     private fun savedFirstReplyTimeoutMs(): Long? = NetworkSettings.savedFirstReplyTimeoutMillis(
         hosts.snapshot.value.savedFirstReplyTimeoutSeconds,
     )
     private fun savedList(intent: ClientIntent.RequestSavedList) {
-        if (saved.selectedHostId != intent.target.hostId || saved.hostRunId != intent.target.hostRunId ||
-            saved.query != intent.query || saved.listProof !== intent.proof || currentRun(intent.target.hostId) != intent.target.hostRunId) return
+        if (!savedPicker.offers(intent) || currentRun(intent.target.hostId) != intent.target.hostRunId) return
         val frozen = FrozenAction.capture(intent.proof) ?: return
         val gen = generation(intent.target.hostId) ?: return
-        cancelSavedDeletion()
-        val owned = runtime.hostState(intent.target.hostId)?.roster?.savedOwnership
-        val catalog = saved.catalogId?.takeIf { owned != null && owned.hostRunId == intent.target.hostRunId && owned.catalogId == it }
+        savedPicker.cancelDeletion()
+        val catalog = savedPicker.searchCatalog(intent.target.hostRunId,
+            runtime.hostState(intent.target.hostId)?.roster?.savedOwnership)
         val pickerRevision = intent.proof.target.generation
         val firstReplyTimeoutMs = savedFirstReplyTimeoutMs() ?: run {
             report("Saved read not submitted: timeout unavailable")
             return
         }
         val p = RosterSendProof.PickerRead(gen, intent.target.hostRunId, catalogId = catalog, queryRevision = pickerRevision, ui = frozen)
-        operation(OperationContext(intent.target.hostId, gen, intent.proof, savedQuery = intent.query,
-            savedIntake = savedView())) {
+        operation(OperationContext(intent.target.hostId, gen, intent.proof, saved = savedPicker.beginList())) {
             if (catalog == null) runtime.savedList(intent.target.hostId,
                 RosterSavedListCommand(intent.target.hostRunId, intent.query, 0, 50, p,
                     firstReplyTimeoutMs = firstReplyTimeoutMs))
@@ -1622,38 +1576,34 @@ class ClientApplicationController private constructor(
         }
     }
     private fun savedWindow(intent: ClientIntent.RequestSavedWindow) {
-        if (SavedResultTarget.of(saved) != intent.target || saved.windowProof !== intent.proof) return
+        if (!savedPicker.offers(intent)) return
         val frozen = FrozenAction.capture(intent.proof) ?: return
         val gen = generation(intent.target.hostId) ?: return
         val ownership = runtime.hostState(intent.target.hostId)?.roster?.savedOwnership ?: return
-        cancelSavedDeletion()
+        savedPicker.cancelDeletion()
         val target = intent.target
-        operation(OperationContext(target.hostId, gen, intent.proof, savedQuery = saved.query)) {
+        operation(OperationContext(target.hostId, gen, intent.proof, saved = savedPicker.beginWindow())) {
             runtime.savedWindow(target.hostId, RosterSavedWindowCommand(target.hostRunId, target.catalogId, target.resultId,
                 intent.offset, intent.count, RosterSendProof.PickerRead(gen, target.hostRunId, target.catalogId,
                     target.resultId, ownership.pickerRevision, frozen)))
         }
     }
     private fun savedEntry(target: SavedEntryTarget, proof: UiActionProof, delete: Boolean, confirmed: Boolean) {
-        val current = saved.entries.firstOrNull { SavedEntryTarget.of(saved, it) == target } ?: return
-        if (confirmed && SavedResultTarget.of(saved) != savedDeleteScope) return
-        val expected = if (confirmed) dialogs.savedDelete?.takeIf { it.target == target }?.proof else
-            saved.proofsFor(SavedEntryKey.of(target)).let { if (delete) it.deletePrepare else it.resume }
-        if (expected !== proof || current.entryId != target.entryId || proof in busyForms) return
+        val offered = if (confirmed) savedPicker.offersConfirmedDelete(target, proof, dialogs.savedDelete)
+            else savedPicker.offersEntry(target, proof, delete)
+        if (!offered || proof in busyForms) return
         val frozen = FrozenAction.capture(proof) ?: return
         val gen = generation(target.hostId) ?: return
         val ownership = runtime.hostState(target.hostId)?.roster?.savedOwnership ?: return
         val p = RosterSendProof.PickerEntry(gen, target.hostRunId, target.catalogId, target.resultId,
             target.entryId, ownership.pickerRevision, frozen, if (confirmed) frozen else null)
-        cancelSavedDeletion()
-        val result = SavedResultTarget.of(saved) ?: return
-        val deletion = if (delete && confirmed) {
+        savedPicker.cancelDeletion()
+        val action = if (delete && confirmed) {
             val lifetime = window?.freezeIntentLifetime() ?: return
-            AcceptedSavedDeletion.capture(target, result, savedEpoch, saved.query, p, proof, frozen,
+            savedPicker.beginConfirmedDelete(target, p, proof, frozen,
                 AcceptedSavedDeletion.ownerLifetime(target, gen, lifetime, hosts.snapshot, runtime.state)) ?: return
-        } else null
-        savedDeletion = deletion
-        operation(OperationContext(target.hostId, gen, proof, entry = target, savedResult = result, deletion = deletion)) {
+        } else savedPicker.beginEntry(target) ?: return
+        operation(OperationContext(target.hostId, gen, proof, saved = action)) {
             if (!delete) runtime.savedResume(target.hostId,
                 RosterSavedResumeCommand(target.hostRunId, target.catalogId, target.resultId, target.entryId, p))
             else {
@@ -1664,22 +1614,18 @@ class ClientApplicationController private constructor(
     }
 
     private data class OperationContext(val host: HostId, val generation: Long, val proof: UiActionProof?,
-        val savedQuery: String? = null, val entry: SavedEntryTarget? = null, val sequence: Long? = null,
-        val pickerEpoch: Long? = null, val savedResult: SavedResultTarget? = null,
-        val deletion: AcceptedSavedDeletion? = null, val savedReadLifetime: AcceptedSavedDeletion? = null,
-        val savedIntake: SavedReadFeedback.View? = null, val created: AcceptedCreateActivation? = null,
+        val saved: SavedPickerSession.Operation? = null, val created: AcceptedCreateActivation? = null,
         val rename: RenameSubmission? = null, val nativeRename: NativeRenameSubmission? = null,
         val recover: SessionActionTarget? = null)
 
     private fun operation(context: OperationContext, command: suspend () -> RosterOperationAdmission) {
         if (context.proof in busyForms || busyForms.size >= 64) {
             context.created?.let { cancelSubmittedCreate(it) }
-            context.savedReadLifetime?.cancel()
+            context.saved?.notStarted()
             context.recover?.let { endRecovery(it, SessionRecoveryOutcome.NOT_SENT) }
             report("Operation not submitted: busy")
             return
         }
-        val captured = context.copy(pickerEpoch = if (context.savedQuery != null || context.entry != null) savedEpoch else null)
         context.proof?.let { busyForms.add(it) }
         operations.begin(context.host, context.generation)
         // No pending UI re-key or relayout here: actual committed owner proof survives dispatch.
@@ -1687,17 +1633,11 @@ class ClientApplicationController private constructor(
             try {
                 when (val admission = withContext(Dispatchers.Default) { command() }) {
                     is RosterOperationAdmission.Accepted -> {
-                        captured.deletion?.admitted(admission.pending)
-                        captured.created?.admitted(admission.pending)
-                        val accepted = captured.copy(sequence = admission.pending?.sequence)
+                        val accepted = context.copy(saved = context.saved?.admitted(admission.pending))
+                        context.created?.admitted(admission.pending)
                         val key = OperationKey(context.host, context.generation, admission.kind, admission.requestId)
                         val settled = operations.accept(key, accepted)
-                        // Status only: the committed Search proof and every drawn control keep
-                        // their identity and placement (the base status keeps their presentation).
-                        if (admission.kind.isSavedRead) {
-                            saved = savedFeedback.accepted(key, admission.pending?.sequence, captured.savedIntake,
-                                settled != null, savedView(), saved)
-                        }
+                        (accepted.saved as? SavedPickerSession.Read)?.let { savedPicker.readAccepted(key, it, settled != null) }
                         // Do not hide/re-key the load-more or entry control before its
                         // queued writer has consumed the actual committed proof. The fixed
                         // application status slot reports pending without moving that control.
@@ -1705,16 +1645,16 @@ class ClientApplicationController private constructor(
                         settled?.let { finish(it.first, it.second) }
                     }
                     is RosterOperationAdmission.Refused -> {
-                        captured.deletion?.cancel(); captured.savedReadLifetime?.cancel()
-                        captured.created?.let { cancelSubmittedCreate(it) }
-                        captured.recover?.let { endRecovery(it, SessionRecoveryOutcome.of(admission.reason)) }
+                        context.saved?.refused()
+                        context.created?.let { cancelSubmittedCreate(it) }
+                        context.recover?.let { endRecovery(it, SessionRecoveryOutcome.of(admission.reason)) }
                         busyForms.remove(context.proof)
                         report("Operation not submitted: ${admission.reason.name}")
                     }
                     is RosterOperationAdmission.NotReached -> {
-                        captured.deletion?.cancel(); captured.savedReadLifetime?.cancel()
-                        captured.created?.let { cancelSubmittedCreate(it) }
-                        captured.recover?.let { endRecovery(it, SessionRecoveryOutcome.NOT_SENT) }
+                        context.saved?.refused()
+                        context.created?.let { cancelSubmittedCreate(it) }
+                        context.recover?.let { endRecovery(it, SessionRecoveryOutcome.NOT_SENT) }
                         busyForms.remove(context.proof)
                         report("Operation not submitted: ${admission.reason.name}")
                     }
@@ -1726,19 +1666,13 @@ class ClientApplicationController private constructor(
         }
     }
     private fun finish(context: OperationContext, event: RosterClientEvent.OperationSettled) {
-        if (!event.kind.isSavedRead) return finishSettled(context, event, true)
-        val key = OperationKey(context.host, context.generation, event.kind, event.requestId)
-        saved = savedFeedback.observe(savedView(), saved)
-        try {
-            finishSettled(context, event, savedFeedback.projects(key))
-        } finally {
-            // A canceled continuation is retired by refresh(); only its exact live
-            // settlement ends this display ownership here.
-            context.savedReadLifetime?.takeIf { it.isStillCurrent() }?.let { savedRefreshFeedback.settled(it) }
-            saved = savedFeedback.settled(key, savedView(), saved)
+        val read = context.saved as? SavedPickerSession.Read ?: return finishSettled(context, event)
+        busyForms.remove(context.proof)
+        if (savedPicker.settleRead(OperationKey(context.host, context.generation, event.kind, event.requestId), read, event)) {
+            report(resultText(event))
         }
     }
-    private fun finishSettled(context: OperationContext, event: RosterClientEvent.OperationSettled, projectRead: Boolean) {
+    private fun finishSettled(context: OperationContext, event: RosterClientEvent.OperationSettled) {
         busyForms.remove(context.proof)
         // Before the route check below: a lost channel must still end the row's progress.
         context.recover?.let { endRecovery(it, SessionRecoveryOutcome.of(event.result)) }
@@ -1776,110 +1710,8 @@ class ClientApplicationController private constructor(
             finishCreated(context, event)
             return
         }
-        if (context.savedReadLifetime?.isStillCurrent() == false) { report(resultText(event)); return }
-        if (context.pickerEpoch != null && (context.pickerEpoch != savedEpoch || route !is ClientRoute.Saved)) {
-            report(resultText(event))
-            return
-        }
-        // A delayed older read cannot replace a newer result already adopted on this channel.
-        if (event.kind.isSavedRead && saved.selectedHostId == context.host &&
-            SavedReadFeedback.olderThanAdopted(context.sequence, context.generation, saved, savedResultGeneration)) {
-            report(resultText(event))
-            return
-        }
-        // Nor a newer read's non-data answer, which leaves the displayed sequence unchanged.
-        if (event.kind.isSavedRead && projectRead && saved.selectedHostId == context.host &&
-            !savedReadSettlements.projects(
-                OperationKey(context.host, context.generation, event.kind, event.requestId), context.sequence)) {
-            report(resultText(event))
-            return
-        }
+        (context.saved as? SavedPickerSession.EntryAction)?.let { finishSavedEntry(context, it, event) }
         val owner = (event.result as? RosterRequestResult.OwnerResult)?.outcome
-        if (owner !is RosterOwnerOutcome.SavedDelete || owner.facts !is OwnerSavedDeleteFacts.Deleted) {
-            context.deletion?.cancel()
-        }
-        if (!projectRead) {
-            // An older read superseded by the displayed pending read writes nothing here.
-        } else if (owner is RosterOwnerOutcome.SavedWindow && saved.selectedHostId == context.host &&
-            saved.query == context.savedQuery && saved.hostRunId == event.hostRunId) {
-            when (val facts = owner.facts) {
-                is RosterSavedWindowFacts.Complete -> {
-                    // A complete transfer is published only from the exact correlated request.
-                    // Null pending is legal for same-step non-data settlement; a complete transfer
-                    // cannot be synthesized without the accepted sequence.
-                    val sequence = context.sequence
-                    if (sequence != null && (context.savedReadLifetime == null || context.savedReadLifetime.adoptResult())) {
-                        if (savedDeletion === context.savedReadLifetime) savedDeletion = null
-                        savedResultGeneration = context.generation
-                        saved = saved.copy(status = SavedRequestStatus.Ready, hostRunId = facts.hostRunId,
-                            catalogId = facts.catalogId, resultId = facts.resultId, requestId = event.requestId, sequence = sequence,
-                            total = facts.total, issueCount = facts.issueCount, offset = facts.offset, entries = facts.entries,
-                            transferComplete = true, windowProof = null, entryProofs = emptyMap())
-                    } else saved = saved.copy(status = SavedRequestStatus.Unknown)
-                }
-                is RosterSavedWindowFacts.Refused -> saved = saved.copy(status = SavedRequestStatus.Refused(facts.reason))
-                RosterSavedWindowFacts.Unavailable -> saved = saved.copy(status = SavedRequestStatus.Unavailable)
-                RosterSavedWindowFacts.Unknown -> saved = saved.copy(status = SavedRequestStatus.Unknown)
-            }
-        } else if (event.kind.isSavedRead && saved.selectedHostId == context.host) {
-            saved = saved.copy(status = when (event.result) {
-                is RosterRequestResult.NotSent -> SavedRequestStatus.Refused()
-                else -> SavedRequestStatus.Unknown
-            })
-        }
-        if (owner is RosterOwnerOutcome.SavedDelete && context.entry != null && saved.selectedHostId == context.host &&
-            SavedResultTarget.of(saved) == context.savedResult &&
-            saved.entries.any { SavedEntryTarget.of(saved, it) == context.entry }) {
-            val target = context.entry
-            if (owner.facts is OwnerSavedDeleteFacts.Deleted) {
-                val continuation = context.deletion
-                val refresh = if (continuation == null) {
-                    null
-                } else {
-                    val timeout = savedFirstReplyTimeoutMs()
-                    if (timeout == null) {
-                        continuation.cancel()
-                        report("Saved read not submitted: timeout unavailable")
-                        null
-                    } else {
-                        continuation.refresh(
-                            event, saved, savedEpoch, dialogs.savedDelete?.proof,
-                            firstReplyTimeoutMs = timeout,
-                        )
-                    }
-                }
-                // Completion may close only its own dialog, even if the read was canceled.
-                // Never dismiss a replacement or infer a result from this deletion.
-                if (continuation != null && dialogs.savedDelete?.proof === context.proof) {
-                    retireSavedProofs()
-                    dialogs = dialogs.copy(savedDelete = null)
-                    savedDeleteScope = null
-                }
-                if (refresh != null && continuation != null) {
-                    val command = refresh.command
-                    savedRefreshFeedback.shown(continuation)
-                    saved = refresh.display
-                    // This continuation owns its synchronously raised display; it is
-                    // not presented as a picker-intake read by SavedReadFeedback.
-                    operation(OperationContext(context.host, context.generation, null,
-                        savedQuery = command.query, savedReadLifetime = continuation)) {
-                        runtime.savedList(context.host, command)
-                    }
-                }
-            } else {
-                saved = saved.copy(deletePreparation = SavedDeletePreparation(target, when (val facts = owner.facts) {
-                    OwnerSavedDeleteFacts.ConfirmationRequired -> SavedDeletePreparationStatus.ConfirmationRequired
-                    is OwnerSavedDeleteFacts.Refused -> SavedDeletePreparationStatus.Refused(facts.reason)
-                    else -> SavedDeletePreparationStatus.Unknown
-                }))
-                if (owner.facts == OwnerSavedDeleteFacts.ConfirmationRequired) {
-                    savedDeleteScope = context.savedResult
-                    dialogs = dialogs.copy(savedDelete = SavedDeleteDialog(target,
-                        proof(listOf("delete-confirm", context.savedResult, target, event.requestId), UiProofScreen.SAVED_DELETE,
-                            target.hostId, target.hostRunId, catalog = target.catalogId, result = target.resultId, entry = target.entryId)))
-                }
-            }
-        }
         // Close results act only on the exact form/request that produced them.
         if (owner is RosterOwnerOutcome.Close) {
             val form = CloseResultFence.matching(dialogs.closeSession, context.proof, context.host, event.hostRunId)
@@ -1906,6 +1738,28 @@ class ClientApplicationController private constructor(
             }
         }
         report(resultText(event))
+    }
+
+    private fun finishSavedEntry(context: OperationContext, action: SavedPickerSession.EntryAction,
+                                 event: RosterClientEvent.OperationSettled) {
+        when (val settled = savedPicker.settleEntry(action, event, dialogs.savedDelete?.proof, savedFirstReplyTimeoutMs())) {
+            SavedPickerSession.EntrySettlement.Reported -> Unit
+            is SavedPickerSession.EntrySettlement.ConfirmDelete -> {
+                val target = settled.target
+                dialogs = dialogs.copy(savedDelete = SavedDeleteDialog(target,
+                    proof(listOf("delete-confirm", settled.result, target, event.requestId), UiProofScreen.SAVED_DELETE,
+                        target.hostId, target.hostRunId, catalog = target.catalogId, result = target.resultId, entry = target.entryId)))
+            }
+            is SavedPickerSession.EntrySettlement.Deleted -> {
+                if (settled.timeoutUnavailable) report("Saved read not submitted: timeout unavailable")
+                if (settled.closeDialog) dialogs = dialogs.copy(savedDelete = null)
+                settled.relist?.let { relist ->
+                    operation(OperationContext(context.host, context.generation, null, saved = relist.operation)) {
+                        runtime.savedList(context.host, relist.command)
+                    }
+                }
+            }
+        }
     }
 
     private fun finishCreated(context: OperationContext, event: RosterClientEvent.OperationSettled) {

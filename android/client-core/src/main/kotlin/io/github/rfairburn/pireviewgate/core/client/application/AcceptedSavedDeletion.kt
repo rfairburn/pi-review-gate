@@ -62,6 +62,9 @@ class AcceptedSavedDeletion private constructor(
             (closingCompletedDialog.get() && dialog != null)) cancel()
     }
 
+    /** True only for the exact confirmation that raised this delete, never a replacement. */
+    fun ownsDialog(dialog: UiActionProof?): Boolean = dialog === dialogProof
+
     /** After exact read correlation and projection, normal manual-read ownership resumes. */
     fun adoptResult(): Boolean {
         if (!closingCompletedDialog.get() || !isStillCurrent()) return false

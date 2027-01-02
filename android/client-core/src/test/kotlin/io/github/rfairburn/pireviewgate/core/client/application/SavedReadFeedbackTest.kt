@@ -1,5 +1,7 @@
 package io.github.rfairburn.pireviewgate.core.client.application
 
+import io.github.rfairburn.pireviewgate.core.client.application.SavedPickerFixture.Companion.assertStatusOnly
+import io.github.rfairburn.pireviewgate.core.client.application.SavedPickerFixture.Companion.settledIn
 import io.github.rfairburn.pireviewgate.core.client.roster.*
 import io.github.rfairburn.pireviewgate.core.client.ui.*
 import io.github.rfairburn.pireviewgate.core.hosts.HostId
@@ -7,78 +9,11 @@ import io.github.rfairburn.pireviewgate.core.protocol.roster.*
 import kotlin.test.*
 
 /**
- * Status-only Saved pending feedback against the actual endpoint, the actual admission/
- * settlement correlation and actual committed proofs. The Android controller is not
- * ported to JVM: [project] is only its existing status projection for one settled read.
- * Rendered bounds are covered by the separate instrumented SavedRequestingFeedback test.
+ * Saved read feedback and settlement order, decided by the production [SavedPickerSession]
+ * against the actual endpoint, correlation and committed proofs. Rendered bounds are
+ * covered by the separate instrumented SavedRequestingFeedback test.
  */
 class SavedReadFeedbackTest {
-    private class Fixture {
-        val h = RosterClientHarness()
-        val host = HostId.parse("host-1")
-        val feedback = SavedReadFeedback()
-        val settlements = SavedReadSettlementFence()
-        val correlation = OperationCorrelation<String>()
-        val search = committed(UiActionTargetToken(UiProofScreen.SESSION_CREATE, host,
-            hostRunId = RosterClientHarness.RUN_ID, generation = 11))
-        val window = committed(UiActionTargetToken(UiProofScreen.SAVED_DELETE, host,
-            hostRunId = RosterClientHarness.RUN_ID, catalogId = "catalog-0", resultId = "result-0", generation = 12))
-        val resume = committed(UiActionTargetToken(UiProofScreen.SAVED_DELETE, host,
-            hostRunId = RosterClientHarness.RUN_ID, catalogId = "catalog-0", resultId = "result-0",
-            entryId = "entry-0", generation = 13))
-        val entryKey = SavedEntryKey(RosterClientHarness.RUN_ID, "catalog-0", "result-0", "entry-0")
-        /** The picker as first opened: nothing below the status line can move or swap. */
-        val display = SavedUiState(host, SavedRequestStatus.Idle, RosterClientHarness.RUN_ID,
-            query = "needle", listProof = search)
-        /** A drawn result with entry controls and a live Load More button. */
-        val withResult = SavedUiState(host, SavedRequestStatus.Unknown, RosterClientHarness.RUN_ID, "catalog-0",
-            "result-0", "older", 1L, total = 5L, issueCount = 0L, entries = listOf(RosterClientHarness.entry(0)),
-            transferComplete = true, query = "needle", listProof = search, windowProof = window,
-            entryProofs = mapOf(entryKey to SavedEntryControlProofs(resume, null)))
-        val view = SavedReadFeedback.View(host, RosterClientHarness.RUN_ID, "needle", 3L, h.generation, true)
-        /** The controller's savedResultGeneration: the channel of the adopted result's sequence. */
-        var adoptedGeneration: Long? = null
-        init { h.subscribed(); h.publishSnapshot() }
-
-        /** One actual committed LIST admission, correlated exactly as the controller does. */
-        fun admit(ui: RosterUiProof, query: String = "needle"): Admitted {
-            correlation.begin(host, h.generation)
-            val step = h.push(h.endpoint.savedList(RosterSavedListCommand(RosterClientHarness.RUN_ID, query, 0, 50,
-                RosterClientHarness.readProof(h.generation, RosterClientHarness.RUN_ID, ui = ui))))
-            val accepted = step.events.filterIsInstance<RosterClientEvent.OperationAccepted>().single()
-            val sequence = step.state.pending.firstOrNull { it.requestId == accepted.requestId }?.sequence
-            return Admitted(OperationKey(host, h.generation, accepted.kind, accepted.requestId), sequence, h.sends.lastIndex)
-        }
-        fun complete(requestId: String): RosterClientEvent.OperationSettled {
-            h.deliver(RosterFrame.SavedWindowBegin(requestId, RosterClientHarness.RUN_ID, RosterClientHarness.CATALOG_ID,
-                RosterClientHarness.RESULT_ID, total = 1L, issueCount = 0L, offset = 0L, rows = 1L, pageCount = 1L))
-            h.deliver(RosterFrame.SavedWindowPage(requestId, 0L, listOf(RosterClientHarness.entry(1))))
-            return settledIn(h.deliver(RosterFrame.SavedWindowEnd(requestId, rows = 1L, pageCount = 1L)))
-        }
-        fun answer(requestId: String, outcome: OwnerSavedWindowOutcome) =
-            settledIn(h.deliver(RosterFrame.SavedWindowResult(requestId, outcome)))
-        fun accept(read: Admitted, shown: SavedUiState, intake: SavedReadFeedback.View? = view,
-                   current: SavedReadFeedback.View = view): SavedUiState =
-            feedback.accepted(read.key, read.sequence, intake, false, current, shown)
-        /**
-         * Mirrors the controller's finish wrapper and finishSettled order: observe, the picker
-         * fence, the adopted-sequence fence, the pending gate, the settlement watermark, the
-         * projection (adopting a complete result with its accepting sequence), then the read's
-         * own settlement.
-         */
-        fun finish(key: OperationKey, event: RosterClientEvent.OperationSettled, shown: SavedUiState,
-                   current: SavedReadFeedback.View = view, sequence: Long? = null): SavedUiState {
-            var next = feedback.observe(current, shown)
-            if (current == view && !SavedReadFeedback.olderThanAdopted(sequence, key.channelGeneration, next, adoptedGeneration) &&
-                feedback.projects(key) && settlements.projects(key, sequence)) {
-                next = project(next, event, sequence)
-                if (sequence != null && next.status == SavedRequestStatus.Ready) adoptedGeneration = key.channelGeneration
-            }
-            return feedback.settled(key, current, next)
-        }
-    }
-    private data class Admitted(val key: OperationKey, val sequence: Long?, val sendIndex: Int)
-
     @Test fun acceptedPendingSearchShowsRequestingUntilItsOwnActualOutcome() {
         // null = a complete owner transfer; otherwise the owner's fixed non-data answer.
         val outcomes = listOf<Pair<OwnerSavedWindowOutcome?, SavedRequestStatus>>(
@@ -88,101 +23,84 @@ class SavedReadFeedbackTest {
             OwnerSavedWindowOutcome.Unknown to SavedRequestStatus.Unknown,
         )
         for ((outcome, expected) in outcomes) {
-            val f = Fixture()
-            val click = assertNotNull(FrozenAction.capture(f.search))
-            val read = f.admit(click)
+            val f = SavedPickerFixture()
+            val drawn = f.display
+            val search = assertNotNull(drawn.listProof)
+            val click = assertNotNull(FrozenAction.capture(search))
+            val read = f.admitList(click)
             assertNotNull(read.sequence)
-            assertNull(f.correlation.accept(read.key, "read"), "nothing settled inside admission")
-            val pending = f.accept(read, f.display)
-            f.correlation.end(f.host, f.h.generation)
+            assertNull(f.accept(read), "nothing settled inside admission")
+            val pending = f.display
             assertEquals(SavedRequestStatus.Requesting, pending.status)
             assertEquals(SavedRequestStatus.Idle, pending.readFeedbackBaseStatus)
-            assertEquals(read.key, f.feedback.pending)
-            assertStatusOnly(f.display, pending)
-            assertEquals(f.display.moreDecision() == SavedMoreDecision.MAY_REQUEST,
+            assertStatusOnly(drawn, pending)
+            assertEquals(drawn.moreDecision() == SavedMoreDecision.MAY_REQUEST,
                 pending.moreDecision() == SavedMoreDecision.MAY_REQUEST, "no Load More button appears or vanishes")
             // Repeated controller refreshes keep pending; nothing but its outcome settles it.
-            repeat(3) { assertSame(pending, f.feedback.observe(f.view, pending)) }
+            repeat(3) { f.refresh(); assertSame(pending, f.display) }
             // The queued writer still holds the actual committed Search proof and may submit.
-            assertTrue(f.search.isCurrent && click.isStillCurrent())
+            assertTrue(search.isCurrent && click.isStillCurrent())
             assertEquals(RosterDispatchDecision.Allow, f.h.decide(read.sendIndex))
-            f.h.drain()
-            val event = outcome?.let { f.answer(read.key.requestId, it) } ?: f.complete(read.key.requestId)
-            assertEquals("read", assertNotNull(f.correlation.settle(read.key, event)).first)
-            val shown = f.finish(read.key, event, pending, sequence = read.sequence)
-            assertEquals(expected, shown.status)
-            assertNull(shown.readFeedbackBaseStatus, "the drawn presentation follows the actual outcome again")
-            assertNull(f.feedback.pending)
-            assertSame(f.search, shown.listProof)
+            assertTrue(f.settle(read, outcome?.let { f.answer(read.requestId, it) } ?: f.complete(read.requestId)))
+            assertEquals(expected, f.display.status)
+            assertNull(f.display.readFeedbackBaseStatus, "the drawn presentation follows the actual outcome again")
+            assertSame(search, f.display.listProof)
         }
     }
 
     @Test fun populatedPickerShowsRequestingWhileItsControlsKeepTheirDrawnPresentation() {
-        val f = Fixture()
-        // A drawn result with entry controls, a live Load More button and a multiline prior status.
-        assertEquals(SavedMoreDecision.MAY_REQUEST, f.withResult.moreDecision())
-        val click = assertNotNull(FrozenAction.capture(f.search))
-        val read = f.admit(click)
-        assertNull(f.correlation.accept(read.key, "read"))
-        val pending = f.accept(read, f.withResult)
+        val f = SavedPickerFixture()
+        // A drawn result with entry controls and a live Load More button.
+        val drawn = f.showResult()
+        assertEquals(SavedMoreDecision.MAY_REQUEST, drawn.moreDecision())
+        val click = assertNotNull(FrozenAction.capture(assertNotNull(drawn.listProof)))
+        val read = f.admitList(click)
+        assertNull(f.accept(read))
+        val pending = f.display
         assertEquals(SavedRequestStatus.Requesting, pending.status)
-        assertEquals(SavedRequestStatus.Unknown, pending.readFeedbackBaseStatus)
-        assertEquals(read.key, f.feedback.pending)
-        assertStatusOnly(f.withResult, pending)
+        assertEquals(SavedRequestStatus.Ready, pending.readFeedbackBaseStatus)
+        assertStatusOnly(drawn, pending)
         // Load More stays the same live button: presentation follows the drawn base status.
         assertEquals(SavedMoreDecision.MAY_REQUEST, pending.moreDecision())
-        assertTrue(f.search.isCurrent && f.window.isCurrent && f.resume.isCurrent && click.isStillCurrent())
+        assertTrue(click.isStillCurrent() && assertNotNull(drawn.windowProof).isCurrent)
+        assertTrue(drawn.entryProofs.values.all { it.resume?.isCurrent == true && it.deletePrepare?.isCurrent == true })
         // The queued writer's actual committed Search proof still dispatches.
         assertEquals(RosterDispatchDecision.Allow, f.h.decide(read.sendIndex))
-        f.h.drain()
-        val event = f.answer(read.key.requestId, OwnerSavedWindowOutcome.Unavailable)
-        assertNotNull(f.correlation.settle(read.key, event))
-        val shown = f.finish(read.key, event, pending, sequence = read.sequence)
-        assertEquals(SavedRequestStatus.Unavailable, shown.status)
-        assertNull(shown.readFeedbackBaseStatus)
-        assertNull(f.feedback.pending)
+        f.settle(read, f.answer(read.requestId, OwnerSavedWindowOutcome.Unavailable))
+        assertEquals(SavedRequestStatus.Unavailable, f.display.status)
+        assertNull(f.display.readFeedbackBaseStatus)
         // A display that was already in flight (the post-delete continuation) keeps blocking.
-        val inFlight = f.withResult.copy(status = SavedRequestStatus.Requesting)
+        val inFlight = drawn.copy(status = SavedRequestStatus.Requesting)
         assertEquals(SavedMoreDecision.REQUEST_IN_FLIGHT, inFlight.moreDecision())
         assertEquals(SavedMoreDecision.REQUEST_IN_FLIGHT,
             inFlight.copy(readFeedbackBaseStatus = SavedRequestStatus.Requesting).moreDecision())
     }
 
     @Test fun delayedOlderSettlementCannotReplaceANewerAdoptedResult() {
-        val f = Fixture()
+        val f = SavedPickerFixture()
         // A is admitted by the endpoint, but its admission continuation is held off Main.
-        val a = f.admit(assertNotNull(FrozenAction.capture(f.search)))
+        val a = f.admitList()
         f.h.drain()
         // Newer B (a replacement proof in the same picker epoch) supersedes A at the endpoint.
-        val retry = committed(f.search.target.copy(generation = 41))
-        val b = f.admit(assertNotNull(FrozenAction.capture(retry)))
+        f.drawControls()
+        val b = f.admitList()
         assertTrue(assertNotNull(b.sequence) > assertNotNull(a.sequence))
-        val aUnknown = f.h.events.filterIsInstance<RosterClientEvent.OperationSettled>().single { it.requestId == a.key.requestId }
-        assertEquals(RosterRequestResult.Unknown, aUnknown.result)
         // A's supersession settlement is buffered: its admission has not returned yet.
-        assertNull(f.correlation.settle(a.key, aUnknown))
-        assertNull(f.correlation.accept(b.key, "B"))
-        val pending = f.accept(b, f.display)
-        f.h.drain()
-        val bEvent = f.complete(b.key.requestId)
-        assertEquals("B", assertNotNull(f.correlation.settle(b.key, bEvent)).first)
-        val adopted = f.finish(b.key, bEvent, pending, sequence = b.sequence)
+        assertNull(f.correlation.settle(a.key, f.superseded(a)))
+        assertNull(f.accept(b))
+        f.settle(b, f.complete(b.requestId))
+        val adopted = f.display
         assertEquals(SavedRequestStatus.Ready, adopted.status)
         assertEquals(b.sequence, adopted.sequence)
-        assertNull(f.feedback.pending)
-        assertTrue(f.feedback.projects(a.key), "the cleared pending tracker alone no longer fences A")
         // A's held admission finally returns and finds its buffered Unknown.
-        val late = assertNotNull(f.correlation.accept(a.key, "A"))
-        f.correlation.end(f.host, f.h.generation); f.correlation.end(f.host, f.h.generation)
-        assertSame(f.display, f.feedback.accepted(a.key, a.sequence, f.view, true, f.view, f.display))
-        assertTrue(SavedReadFeedback.olderThanAdopted(a.sequence, a.key.channelGeneration, adopted, f.adoptedGeneration))
-        val after = f.finish(a.key, late.second, adopted, sequence = a.sequence)
-        assertSame(adopted, after, "B keeps its status, result identity, entries and proofs")
-        // Sequences restart per channel: a fresh first read after reconnect is never fenced.
-        assertFalse(SavedReadFeedback.olderThanAdopted(1L, a.key.channelGeneration + 1, adopted, f.adoptedGeneration))
-        assertFalse(SavedReadFeedback.olderThanAdopted(null, a.key.channelGeneration, adopted, f.adoptedGeneration))
-        assertFalse(SavedReadFeedback.olderThanAdopted(a.sequence, a.key.channelGeneration, adopted, null))
-        assertFalse(SavedReadFeedback.olderThanAdopted(b.sequence!! + 1, a.key.channelGeneration, adopted, f.adoptedGeneration))
+        val late = assertNotNull(f.accept(a))
+        assertSame(adopted, f.display, "a settled admission shows no pending")
+        assertTrue(f.project(a, late), "its result is still reported")
+        assertSame(adopted, f.display, "B keeps its status, result identity, entries and proofs")
+        // Nor can A's own complete data, had the owner answered it before B.
+        f.project(a, f.superseded(a).copy(result = RosterRequestResult.OwnerResult(RosterOwnerOutcome.SavedWindow(
+            RosterSavedWindowFacts.Complete(RosterClientHarness.RUN_ID, "older", "older", 0L, 0L, 0L, emptyList())))))
+        assertSame(adopted, f.display)
     }
 
     @Test fun delayedOlderSettlementCannotReplaceANewerNonDataOutcome() {
@@ -192,276 +110,235 @@ class SavedReadFeedbackTest {
                 SavedRequestStatus.Refused(SavedWindowRefusalReason.BUSY),
         )
         for ((outcome, expected) in outcomes) {
-            val f = Fixture()
+            val f = SavedPickerFixture()
             // A is admitted, but its admission continuation is held off Main.
-            val a = f.admit(assertNotNull(FrozenAction.capture(f.search)))
+            val a = f.admitList()
             f.h.drain()
             // Newer B (a replacement proof in the same picker epoch) supersedes A at the endpoint.
-            val retry = committed(f.search.target.copy(generation = 41))
-            val b = f.admit(assertNotNull(FrozenAction.capture(retry)))
+            f.drawControls()
+            val drawn = f.display
+            val b = f.admitList()
             assertTrue(assertNotNull(b.sequence) > assertNotNull(a.sequence))
-            val superseded = f.h.events.filterIsInstance<RosterClientEvent.OperationSettled>()
-                .single { it.requestId == a.key.requestId }
-            assertEquals(RosterRequestResult.Unknown, superseded.result)
-            assertNull(f.correlation.settle(a.key, superseded), "buffered: A's admission has not returned")
-            assertNull(f.correlation.accept(b.key, "B"))
-            val pending = f.accept(b, f.display)
-            f.h.drain()
-            val answer = f.answer(b.key.requestId, outcome)
-            assertNotNull(f.correlation.settle(b.key, answer))
-            val shown = f.finish(b.key, answer, pending, sequence = b.sequence)
+            assertNull(f.correlation.settle(a.key, f.superseded(a)), "buffered: A's admission has not returned")
+            assertNull(f.accept(b))
+            f.settle(b, f.answer(b.requestId, outcome))
+            val shown = f.display
             assertEquals(expected, shown.status)
-            // A non-data answer adopts nothing: the displayed sequence, handles and proofs stay.
-            assertEquals(f.display.sequence, shown.sequence)
-            assertStatusOnly(f.display, shown)
-            assertNull(f.adoptedGeneration)
-            assertNull(f.feedback.pending)
-            assertFalse(SavedReadFeedback.olderThanAdopted(a.sequence, a.key.channelGeneration, shown, f.adoptedGeneration),
-                "the adopted-result fence alone cannot see B's non-data answer")
+            // A non-data answer adopts nothing: the displayed sequence, handles and proofs stay,
+            // so the adopted-result fence alone cannot see it.
+            assertEquals(0L, shown.sequence)
+            assertStatusOnly(drawn, shown)
             // A's held admission returns and finds its buffered supersession Unknown.
-            val late = assertNotNull(f.correlation.accept(a.key, "A"))
-            f.correlation.end(f.host, f.h.generation)
-            f.correlation.end(f.host, f.h.generation)
-            val afterAdmission = f.feedback.accepted(a.key, a.sequence, f.view, true, f.view, shown)
-            assertSame(shown, afterAdmission)
-            assertSame(shown, f.finish(a.key, late.second, afterAdmission, sequence = a.sequence))
-            // Other channels never compare; an unsequenced settlement is not fenced.
-            assertTrue(f.settlements.projects(a.key.copy(channelGeneration = f.h.generation + 1, requestId = "next"), 1L))
-            assertTrue(f.settlements.projects(a.key.copy(requestId = "unsequenced"), null))
+            val late = assertNotNull(f.accept(a))
+            assertSame(shown, f.display)
+            f.project(a, late)
+            assertSame(shown, f.display)
         }
     }
 
+    @Test fun orderingFencesCompareOnlySequencedReadsOfTheSameChannel() {
+        val host = HostId.parse("host-1")
+        val adopted = SavedUiState(host, SavedRequestStatus.Ready, RosterClientHarness.RUN_ID, sequence = 5L)
+        assertTrue(SavedReadFeedback.olderThanAdopted(4L, 7L, adopted, 7L))
+        assertFalse(SavedReadFeedback.olderThanAdopted(6L, 7L, adopted, 7L))
+        // Sequences restart per channel: a fresh first read after reconnect is never fenced.
+        assertFalse(SavedReadFeedback.olderThanAdopted(1L, 8L, adopted, 7L))
+        assertFalse(SavedReadFeedback.olderThanAdopted(null, 7L, adopted, 7L))
+        assertFalse(SavedReadFeedback.olderThanAdopted(4L, 7L, adopted, null))
+
+        val fence = SavedReadSettlementFence()
+        val key = OperationKey(host, 7L, RosterOperationKind.SAVED_LIST, "newer")
+        assertTrue(fence.projects(key, 5L))
+        assertFalse(fence.projects(key.copy(requestId = "older"), 4L))
+        assertTrue(fence.projects(key.copy(requestId = "unsequenced"), null))
+        assertTrue(fence.projects(key.copy(channelGeneration = 8L, requestId = "next"), 1L))
+    }
+
     @Test fun immediateSameStepSettlementIsNeverOverwrittenByPending() {
-        val f = Fixture()
-        val read = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-        f.h.drain()
+        val f = SavedPickerFixture()
+        val drawn = f.display
+        val read = f.admitList()
         // The owner's answer reaches correlation before the admission returns to Main.
-        val event = f.answer(read.key.requestId, OwnerSavedWindowOutcome.Unavailable)
-        assertNull(f.correlation.settle(read.key, event))
-        val early = assertNotNull(f.correlation.accept(read.key, "read"), "same-step settlement found")
-        val afterAdmission = f.feedback.accepted(read.key, read.sequence, f.view, true, f.view, f.display)
-        assertSame(f.display, afterAdmission, "no pending flash for an already settled read")
-        val shown = f.finish(read.key, early.second, afterAdmission)
+        assertNull(f.correlation.settle(read.key, f.answer(read.requestId, OwnerSavedWindowOutcome.Unavailable)))
+        val early = assertNotNull(f.accept(read), "same-step settlement found")
+        assertSame(drawn, f.display, "no pending flash for an already settled read")
+        f.project(read, early)
+        val shown = f.display
         assertEquals(SavedRequestStatus.Unavailable, shown.status)
-        repeat(3) { assertSame(shown, f.feedback.observe(f.view, shown)) }
-        assertNull(f.feedback.pending)
+        repeat(3) { f.refresh(); assertSame(shown, f.display) }
     }
 
     @Test fun notSubmittedReadIsNeverPresentedAsPending() {
-        val f = Fixture()
+        val f = SavedPickerFixture()
         // Endpoint refusal: no acceptance exists, so the controller never reaches pending.
-        val stale = committed(f.search.target.copy(generation = 21))
+        val stale = f.display.listProof as MutableUiActionProof
         val retired = assertNotNull(FrozenAction.capture(stale))
         stale.invalidate(UiProofInvalidationReason.TARGET_CHANGE)
         val refused = f.h.push(f.h.endpoint.savedList(RosterSavedListCommand(RosterClientHarness.RUN_ID, "needle", 0, 50,
             RosterClientHarness.readProof(f.h.generation, RosterClientHarness.RUN_ID, ui = retired))))
         assertTrue(refused.events.none { it is RosterClientEvent.OperationAccepted })
-        assertNull(f.feedback.pending)
-        assertEquals(SavedRequestStatus.Idle, f.feedback.observe(f.view, f.display).status)
+        f.refresh()
+        assertEquals(SavedRequestStatus.Idle, f.display.status)
 
         // Accepted, then positively never dispatched: pending ends as the actual NotSent.
-        val read = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-        assertNull(f.correlation.accept(read.key, "read"))
-        val pending = f.accept(read, f.display)
-        assertEquals(SavedRequestStatus.Requesting, pending.status)
+        f.drawControls()
+        val read = f.admitList()
+        assertNull(f.accept(read))
+        assertEquals(SavedRequestStatus.Requesting, f.display.status)
         val event = settledIn(f.h.report(read.sendIndex, RosterSendDisposition.NotDispatched(RosterSendRefusal.PROOF_UNAVAILABLE)))
         assertEquals(RosterRequestResult.NotSent(RosterNotSentReason.TARGET_UNAVAILABLE), event.result)
-        assertNotNull(f.correlation.settle(read.key, event))
-        assertEquals(SavedRequestStatus.Refused(), f.finish(read.key, event, pending).status)
+        f.settle(read, event)
+        assertEquals(SavedRequestStatus.Refused(), f.display.status)
     }
 
     @Test fun replacedPickerViewsRetirePendingAndLateOutcomesCannotWriteIntoThem() {
-        val prior = SavedRequestStatus.Unknown
-        val start = Fixture().display.copy(status = prior)
-        val changes: List<Pair<String, (Fixture, SavedUiState) -> Pair<SavedReadFeedback.View, SavedUiState>>> = listOf(
-            "query edit" to { f: Fixture, p: SavedUiState -> f.view.copy(query = "needle2", pickerEpoch = 4L) to p.copy(query = "needle2", listProof = null) },
-            "owner change" to { f: Fixture, _: SavedUiState -> f.view.copy(hostId = HostId.parse("host-2"), pickerEpoch = 4L) to SavedUiState(HostId.parse("host-2")) },
-            "run change" to { f: Fixture, _: SavedUiState -> f.view.copy(hostRunId = "run-0002", pickerEpoch = 4L) to SavedUiState(f.host, hostRunId = "run-0002", query = "needle") },
-            "leave" to { f: Fixture, p: SavedUiState -> f.view.copy(savedRoute = false, pickerEpoch = 4L) to p },
-            "leave and reopen" to { f: Fixture, _: SavedUiState -> f.view.copy(pickerEpoch = 5L) to SavedUiState(f.host, hostRunId = RosterClientHarness.RUN_ID) },
+        val run = RosterClientHarness.RUN_ID
+        val other = HostId.parse("host-2")
+        // Each change ends with the refresh that follows it, and the picker expected afterwards;
+        // null means the same drawn result with exactly the status it had before the read.
+        val changes = listOf<Triple<String, (SavedPickerFixture) -> Unit, SavedUiState?>>(
+            Triple("query edit", { f: SavedPickerFixture -> f.session.editQuery("needle2"); f.refresh() }, null),
+            Triple("owner change", { f: SavedPickerFixture ->
+                f.generations[other] = 1L
+                f.session.leave(); f.session.open(other, 1L, "run-b"); f.refresh("run-b")
+            }, SavedUiState(other, hostRunId = "run-b")),
+            Triple("run change", { f: SavedPickerFixture -> f.refresh("run-0002") },
+                SavedUiState(HostId.parse("host-1"), hostRunId = "run-0002", query = "needle")),
+            Triple("leave", { f: SavedPickerFixture -> f.session.leave(); f.savedRoute = false; f.refresh() }, null),
+            Triple("leave and reopen", { f: SavedPickerFixture ->
+                f.session.leave(); f.session.open(f.host, f.h.generation, run); f.refresh()
+            },
+                SavedUiState(HostId.parse("host-1"), hostRunId = run)),
         )
-        for ((name, change) in changes) {
-            val f = Fixture()
-            val read = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-            assertNull(f.correlation.accept(read.key, "read"))
-            val pending = f.accept(read, start)
-            assertEquals(SavedRequestStatus.Requesting, pending.status, name)
-            val (next, replacement) = change(f, pending)
-            val retired = f.feedback.observe(next, replacement)
-            assertNull(f.feedback.pending, name)
-            assertNull(retired.readFeedbackBaseStatus, name)
-            if (replacement.status == SavedRequestStatus.Requesting) assertEquals(prior, retired.status, name)
-            else assertSame(replacement, retired, "$name: a fresh picker is never touched")
-            // Late actual outcome of the abandoned read: the controller's picker fence
-            // drops its projection, and this helper writes nothing into the new view.
-            f.h.drain()
-            val event = f.complete(read.key.requestId)
-            assertNotNull(f.correlation.settle(read.key, event))
-            assertSame(retired, f.feedback.settled(read.key, next, retired), name)
+        for ((name, change, expected) in changes) {
+            val f = SavedPickerFixture()
+            val drawn = f.showResult()
+            val held = f.session.beginList()
+            val read = f.admitList()
+            assertNull(f.accept(read))
+            assertEquals(SavedRequestStatus.Requesting, f.display.status, name)
+            change(f)
+            val replaced = f.display
+            if (expected != null) assertEquals(expected, replaced, name)
+            else {
+                assertEquals(SavedRequestStatus.Ready, replaced.status, name)
+                assertNull(replaced.readFeedbackBaseStatus, name)
+                assertSame(drawn.entries, replaced.entries, name)
+            }
+            // The late actual outcome of the abandoned read writes nothing into the new view.
+            f.settle(read, f.complete(read.requestId))
+            assertSame(replaced, f.display, name)
             // A late admission of a read raised from the old view never resurrects pending.
-            val late = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-            assertNull(f.correlation.accept(late.key, "late"))
-            assertSame(retired, f.accept(late, retired, intake = f.view, current = next), name)
-            assertNull(f.feedback.pending, name)
+            val late = f.admitList(RosterClientHarness.TRUE_PROOF, held)
+            assertNull(f.accept(late))
+            assertSame(replaced, f.display, name)
+            f.settle(late, f.answer(late.requestId, OwnerSavedWindowOutcome.Unavailable))
+            assertSame(replaced, f.display, name)
         }
     }
 
     @Test fun delayedOlderAdmissionsCannotRetireOrStealNewerPickerFeedback() {
-        val f = Fixture()
-        // An older picker's read (and an older channel's read) were admitted first, but their
-        // admission continuations resume on Main only after the replacement picker's Search.
-        val olderPicker = f.view.copy(query = "old", pickerEpoch = 2L)
-        val oldRead = f.admit(RosterClientHarness.TRUE_PROOF, query = "old")
+        val f = SavedPickerFixture()
+        // An older picker's read was admitted first, but its admission continuation resumes on
+        // Main only after the replacement picker's Search.
+        f.session.editQuery("old")
+        val oldRead = f.admitList(RosterClientHarness.TRUE_PROOF)
         f.h.drain()
-        val newer = f.view.copy(pickerEpoch = 4L)
-        val read = f.admit(assertNotNull(FrozenAction.capture(f.search)))
+        f.session.editQuery("needle")
+        f.refresh()
+        f.drawControls()
+        val read = f.admitList()
         assertTrue(assertNotNull(read.sequence) > assertNotNull(oldRead.sequence))
-        assertNull(f.correlation.accept(read.key, "read"))
-        val pending = f.feedback.accepted(read.key, read.sequence, newer, false, newer, f.display)
+        assertNull(f.accept(read))
+        val pending = f.display
         assertEquals(SavedRequestStatus.Requesting, pending.status)
+        fun sequenced(read: SavedPickerSession.Read, sequence: Long?) = read.admitted(RosterPendingOperation(
+            RosterOperationKind.SAVED_LIST, "sequenced", RosterClientHarness.RUN_ID, sequence = sequence, deadlineAtMs = 0L))
+        val fresh = f.session.beginList()
+        val window = f.session.beginWindow()
         val delayed = listOf(
-            // The older picker's LIST, an unpresented window and the post-delete continuation.
-            Triple(oldRead.key, oldRead.sequence, olderPicker),
-            Triple(oldRead.key.copy(kind = RosterOperationKind.SAVED_WINDOW, requestId = "window-old"), 1L, olderPicker),
-            Triple(oldRead.key.copy(requestId = "refresh-old"), 1L, null),
+            // The older picker's LIST and an unpresented window.
+            oldRead.key to oldRead.operation,
+            oldRead.key.copy(kind = RosterOperationKind.SAVED_WINDOW, requestId = "window-old") to sequenced(window, 1L),
             // An older channel generation's read for this same picker.
-            Triple(oldRead.key.copy(channelGeneration = f.h.generation - 1, requestId = "old-channel"), 1L,
-                newer.copy(generation = f.h.generation - 1)),
-            // A delayed fresh-intake read the endpoint admitted BEFORE the tracked one.
-            Triple(oldRead.key.copy(requestId = "earlier"), oldRead.sequence, newer),
-            Triple(oldRead.key.copy(kind = RosterOperationKind.SAVED_WINDOW, requestId = "window-new"), 9L, newer),
+            oldRead.key.copy(channelGeneration = f.h.generation - 1, requestId = "old-channel") to sequenced(fresh, 9L),
+            // A delayed fresh-intake read the endpoint admitted BEFORE the tracked one, or without a sequence.
+            oldRead.key.copy(requestId = "earlier") to sequenced(fresh, oldRead.sequence),
+            oldRead.key.copy(requestId = "unsequenced") to sequenced(fresh, null),
+            oldRead.key.copy(kind = RosterOperationKind.SAVED_WINDOW, requestId = "window-new") to sequenced(fresh, 9L),
         )
-        for ((key, sequence, intake) in delayed) {
-            assertSame(pending, f.feedback.accepted(key, sequence, intake, false, newer, pending), key.toString())
-            assertSame(pending, f.feedback.accepted(key, sequence, intake, true, newer, pending), key.toString())
-            assertEquals(read.key, f.feedback.pending, key.toString())
+        for ((key, operation) in delayed) for (settled in listOf(false, true)) {
+            f.session.readAccepted(key, operation, settled)
+            assertSame(pending, f.display, key.toString())
         }
         // The endpoint superseded the older read with Unknown; it cannot write into the newer view.
-        val superseded = f.h.settled().single { it.second == oldRead.key.requestId }
-        assertEquals(RosterRequestResult.Unknown, superseded.third)
-        assertFalse(f.feedback.projects(oldRead.key))
-        val oldEvent = RosterClientEvent.OperationSettled(oldRead.key.kind, oldRead.key.requestId,
-            RosterClientHarness.RUN_ID, RosterRequestResult.Unknown)
-        assertEquals(SavedRequestStatus.Requesting, f.finish(oldRead.key, oldEvent, pending, newer).status)
-        assertEquals(read.key, f.feedback.pending)
+        f.project(oldRead, f.superseded(oldRead))
+        assertSame(pending, f.display)
         // A later replacement of the newer picker still retires its pending feedback.
-        val edited = newer.copy(query = "needle2", pickerEpoch = 5L)
-        val retired = f.feedback.observe(edited, pending.copy(query = "needle2", listProof = null))
-        assertEquals(SavedRequestStatus.Idle, retired.status)
-        assertNull(retired.readFeedbackBaseStatus)
-        assertNull(f.feedback.pending)
+        f.session.editQuery("needle2")
+        f.refresh()
+        assertEquals(SavedRequestStatus.Idle, f.display.status)
+        assertNull(f.display.readFeedbackBaseStatus)
     }
 
     @Test fun generationLossOfTheSamePickerSettlesUnknownNotIdle() {
-        val f = Fixture()
-        val read = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-        assertNull(f.correlation.accept(read.key, "read"))
-        val pending = f.accept(read, f.display)
-        val reconnected = f.view.copy(generation = f.h.generation + 1)
-        val shown = f.feedback.observe(reconnected, pending)
-        assertEquals(SavedRequestStatus.Unknown, shown.status)
-        assertNull(shown.readFeedbackBaseStatus)
-        assertStatusOnly(f.display, shown)
-        // The old channel's late settlement cannot settle anything in the reconnected view.
-        f.h.drain()
-        val event = f.answer(read.key.requestId, OwnerSavedWindowOutcome.Unavailable)
-        assertNotNull(f.correlation.settle(read.key, event))
-        assertSame(shown, f.finish(read.key, event, shown, reconnected))
-        // Also when the settlement reaches the controller before its next refresh.
-        val g = Fixture()
-        val second = g.admit(assertNotNull(FrozenAction.capture(g.search)))
-        assertNull(g.correlation.accept(second.key, "read"))
-        val waiting = g.accept(second, g.display)
-        g.h.drain()
-        val lost = g.answer(second.key.requestId, OwnerSavedWindowOutcome.Unknown)
-        assertEquals(SavedRequestStatus.Unknown, g.finish(second.key, lost, waiting, g.view.copy(generation = 99L)).status)
+        for (refreshedFirst in listOf(true, false)) {
+            val f = SavedPickerFixture()
+            val drawn = f.display
+            val read = f.admitList()
+            assertNull(f.accept(read))
+            val event = f.answer(read.requestId, OwnerSavedWindowOutcome.Unavailable)
+            f.generations[f.host] = f.h.generation + 1
+            // The old channel's settlement may reach the controller before or after its next refresh.
+            if (refreshedFirst) {
+                f.refresh()
+                assertEquals(SavedRequestStatus.Unknown, f.display.status)
+            }
+            assertFalse(f.settle(read, event), "another channel's result is not reported")
+            assertEquals(SavedRequestStatus.Unknown, f.display.status)
+            assertNull(f.display.readFeedbackBaseStatus)
+            assertStatusOnly(drawn, f.display)
+        }
     }
 
     @Test fun newerFreshSearchReplacesTrackingAndTheSupersededReadCannotOverwriteIt() {
-        val f = Fixture()
-        val first = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-        assertNull(f.correlation.accept(first.key, "first"))
-        val firstPending = f.accept(first, f.display)
+        val f = SavedPickerFixture()
+        val first = f.admitList()
+        assertNull(f.accept(first))
         f.h.drain()
         // The endpoint supersedes the older read inside the newer admission step.
-        val retry = committed(f.search.target.copy(generation = 31))
-        val second = f.admit(assertNotNull(FrozenAction.capture(retry)))
-        assertEquals(RosterRequestResult.Unknown, f.h.settled().single { it.second == first.key.requestId }.third)
-        assertNull(f.correlation.accept(second.key, "second"))
-        val secondPending = f.accept(second, firstPending)
-        assertEquals(SavedRequestStatus.Requesting, secondPending.status)
-        assertEquals(second.key, f.feedback.pending)
+        f.drawControls()
+        val second = f.admitList()
+        assertNull(f.accept(second))
+        val pending = f.display
+        assertEquals(SavedRequestStatus.Requesting, pending.status)
+        assertEquals(SavedRequestStatus.Idle, pending.readFeedbackBaseStatus)
         // The older read's Unknown arrives after the newer acceptance: it writes nothing.
-        val oldEvent = RosterClientEvent.OperationSettled(first.key.kind, first.key.requestId,
-            RosterClientHarness.RUN_ID, RosterRequestResult.Unknown)
-        assertFalse(f.feedback.projects(first.key))
-        assertEquals(SavedRequestStatus.Requesting, f.finish(first.key, oldEvent, secondPending).status)
-        assertEquals(second.key, f.feedback.pending)
-        f.h.drain()
-        val shown = f.finish(second.key, f.complete(second.key.requestId), secondPending, sequence = second.sequence)
-        assertEquals(SavedRequestStatus.Ready, shown.status)
-        assertNull(f.feedback.pending)
+        f.settle(first, f.superseded(first))
+        assertSame(pending, f.display)
+        f.settle(second, f.complete(second.requestId))
+        assertEquals(SavedRequestStatus.Ready, f.display.status)
+        assertEquals(second.sequence, f.display.sequence)
     }
 
     @Test fun supersedingUnpresentedReadEndsTrackingOnlyThroughTheTrackedReadsOwnSettlement() {
-        val f = Fixture()
-        val read = f.admit(assertNotNull(FrozenAction.capture(f.search)))
-        assertNull(f.correlation.accept(read.key, "read"))
-        val pending = f.accept(read, f.display)
+        val f = SavedPickerFixture()
+        val read = f.admitList()
+        assertNull(f.accept(read))
+        val pending = f.display
         f.h.drain()
-        // An unpresented read (as the post-delete continuation is) supersedes it at the endpoint.
-        val other = f.admit(RosterClientHarness.TRUE_PROOF)
-        assertNull(f.correlation.accept(other.key, "other"))
-        assertSame(pending, f.feedback.accepted(other.key, other.sequence, null, false, f.view, pending))
-        assertEquals(read.key, f.feedback.pending)
-        assertEquals(1, f.h.frames().count { it is RosterFrame.SavedListRequest && it.requestId == other.key.requestId })
+        // A read raised without feedback (as the post-delete continuation is) supersedes it at the endpoint.
+        val other = f.admitList(RosterClientHarness.TRUE_PROOF, f.session.beginWindow())
+        assertNull(f.accept(other))
+        assertSame(pending, f.display)
+        assertEquals(1, f.h.frames().count { it is RosterFrame.SavedListRequest && it.requestId == other.requestId })
         // The endpoint's own Unknown settlement for the tracked read is emitted inside that
         // admission step, ahead of any owner answer for the newer read: it ends pending.
-        val superseded = f.h.events.filterIsInstance<RosterClientEvent.OperationSettled>()
-            .single { it.requestId == read.key.requestId }
-        assertNotNull(f.correlation.settle(read.key, superseded))
-        val ended = f.finish(read.key, superseded, pending)
-        assertEquals(SavedRequestStatus.Unknown, ended.status)
-        assertNull(f.feedback.pending)
+        f.settle(read, f.superseded(read))
+        assertEquals(SavedRequestStatus.Unknown, f.display.status)
+        assertNull(f.display.readFeedbackBaseStatus)
         // The newer read's actual outcome then projects normally.
-        assertTrue(f.feedback.projects(other.key))
-        f.h.drain()
-        assertEquals(SavedRequestStatus.Ready, f.finish(other.key, f.complete(other.key.requestId), ended, sequence = other.sequence).status)
-    }
-
-    private companion object {
-        fun committed(token: UiActionTargetToken) = MutableUiActionProof(token).also {
-            val epoch = it.beginDraw(); it.setCriticalIdentityReadable(true); it.markCommitted(epoch)
-        }
-        fun settledIn(step: RosterClientStep): RosterClientEvent.OperationSettled =
-            step.events.filterIsInstance<RosterClientEvent.OperationSettled>().single()
-
-        /** The controller's existing status projection for one settled LIST/SEARCH. */
-        fun project(display: SavedUiState, event: RosterClientEvent.OperationSettled, sequence: Long?): SavedUiState {
-            val owner = (event.result as? RosterRequestResult.OwnerResult)?.outcome as? RosterOwnerOutcome.SavedWindow
-            val facts = owner?.facts
-            if (facts is RosterSavedWindowFacts.Complete) {
-                // Adopted only with the exact accepting sequence, as the controller does.
-                return if (sequence == null) display.copy(status = SavedRequestStatus.Unknown)
-                else display.copy(status = SavedRequestStatus.Ready, catalogId = facts.catalogId, resultId = facts.resultId,
-                    requestId = event.requestId, sequence = sequence, total = facts.total, entries = facts.entries)
-            }
-            return display.copy(status = when (facts) {
-                is RosterSavedWindowFacts.Complete -> SavedRequestStatus.Ready
-                is RosterSavedWindowFacts.Refused -> SavedRequestStatus.Refused(facts.reason)
-                RosterSavedWindowFacts.Unavailable -> SavedRequestStatus.Unavailable
-                RosterSavedWindowFacts.Unknown -> SavedRequestStatus.Unknown
-                null -> if (event.result is RosterRequestResult.NotSent) SavedRequestStatus.Refused() else SavedRequestStatus.Unknown
-            })
-        }
-
-        /** Only status and its presentation base differ: proofs, handles and entries are identical. */
-        fun assertStatusOnly(before: SavedUiState, after: SavedUiState) {
-            assertSame(before.listProof, after.listProof)
-            assertSame(before.windowProof, after.windowProof)
-            assertSame(before.entryProofs, after.entryProofs)
-            assertSame(before.entries, after.entries)
-            assertEquals(before.copy(status = after.status, readFeedbackBaseStatus = after.readFeedbackBaseStatus), after)
-        }
+        f.settle(other, f.complete(other.requestId))
+        assertEquals(SavedRequestStatus.Ready, f.display.status)
     }
 }

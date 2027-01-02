@@ -2224,6 +2224,8 @@ jobs:
           dist-test/tests/settings-persistence.test.js
       - name: Settings command availability
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/settings-cli-availability.test.js
+      - name: Landing path assessment and source pins (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/contract-landing.test.js
       - name: Viewer exchange ownership (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-viewer.test.js
       - name: Roster bridge Saved and review settings exchanges (Node 24)

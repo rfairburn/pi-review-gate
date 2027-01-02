@@ -643,13 +643,14 @@ export async function inspectSourceFile(
 function sourceContentMatchesBlob(
   current: SourceState,
   blobId: string | undefined,
-  canonical: string | null | undefined,
+  canonical: string | null,
 ): boolean {
   return blobId !== undefined && (current.blobId === blobId || canonical === blobId);
 }
 
 type LandingClassification =
-  | { action: "apply" | "already_applied" }
+  | { action: "apply" }
+  | { action: "already_applied" }
   /** `diverged`: a modified path whose source is neither the base nor the result. */
   | { action: "conflict"; reason: string; diverged?: true };
 
@@ -662,8 +663,8 @@ function classifyLandingPath(
   base: TreeEntry | null,
   result: TreeEntry | null,
   current: SourceState | null,
-  canonical: string | null | undefined,
-  resultCanonical: string | null | undefined,
+  canonical: string | null,
+  resultCanonical: string | null,
 ): LandingClassification {
   if (current === null) {
     if (base === null) return { action: "apply" };
@@ -729,87 +730,168 @@ export function landingAttrChanges(paths: Iterable<LandingPath>): {
   return { changes, unknown };
 }
 
+// ── landing assessment ───────────────────────────────────────────────────────
+
+/** Exact raw identity of the source bytes one decision was made on. */
+type SourcePin = { blobId: string; mode: string };
+
+type LandingDecision =
+  /** `source` is what the write must still find; null requires an absent path. */
+  | { action: "apply"; source: SourcePin | null }
+  | Exclude<LandingClassification, { action: "apply" }>;
+
+type LandingDelta = Pick<LandingPath, "path" | "base" | "result">;
+
 type SourceObservation = {
   state: SourceState | null;
-  canonical?: string | null;
+  /** Blob Git would store for these bytes, or null when that is not proven. */
+  canonical: string | null;
   /** Every carriage return is part of a CRLF line ending. */
-  plainCrlf?: boolean;
+  plainCrlf: boolean;
 } | { error: unknown };
 
-function pendingRuleChanges(
-  paths: Iterable<{ path: string; result: TreeEntry | null }>,
-  observations: ReadonlyMap<string, SourceObservation>,
-): Set<string> {
-  const changes = new Set<string>();
-  for (const { path, result } of paths) {
-    const observed = observations.get(path);
-    if (observed && "state" in observed) {
-      const current = observed.state;
-      // An already-installed CRLF copy has the same attribute lines as the
-      // result blob if Git proves equivalence. Standalone CRs don't qualify.
-      if (result === null ? current === null
-        : current !== null && current.mode === result.mode && sourceContentMatchesBlob(
-          current, result.blobId, observed.plainCrlf ? observed.canonical : null,
-        )) continue;
-    }
-    changes.add(path);
-  }
-  return changes;
+/** Whether inspection refused the shape of a source path, rather than failing to read it. */
+function isSourceShapeRefusal(error: unknown): error is Error {
+  return error instanceof Error && (
+    error.message.includes("directory") ||
+    error.message.includes("special file") ||
+    error.message.includes("symbolic link") ||
+    error.message.includes("symlink")
+  );
 }
 
-/** Stage only potentially relevant CRLF inputs; do not retain worktree file buffers in the plan. */
-async function observeLandingSources(
-  capture: WaveCaptureResult,
-  sourceRoot: string,
-  paths: readonly string[],
-  signal?: AbortSignal,
-): Promise<Map<string, SourceObservation>> {
-  const observations = new Map<string, SourceObservation>();
-  const objectHash = objectHashForOid(capture.baseCommit);
-  let batch: ReturnType<typeof createLandingEolBatch> | undefined;
-  let inputs: Array<{ path: string; bytes: Buffer }> = [];
-  let size = 0;
-  const flush = async () => {
-    if (inputs.length === 0) return;
-    batch ??= createLandingEolBatch({ sourceRoot, config: await readCheckoutEolConfig(sourceRoot, signal), signal });
-    for (const { path, canonicalOid } of await batch.canonical(inputs)) {
-      const observation = observations.get(path)!;
-      if ("state" in observation) observation.canonical = canonicalOid;
+/**
+ * One observation of the source against a wave delta, and every decision that
+ * follows from it: whether a path can be read, whether a pending rule change
+ * stops line-ending equivalence from proving its result, and whether it is
+ * applied, already applied, or in conflict.
+ *
+ * An assessment never refreshes. Planning and execution each observe their own,
+ * and each keeps its own policy for the order of paths and the reporting of
+ * conflicts.
+ */
+class LandingAssessment {
+  private constructor(
+    private readonly observations: ReadonlyMap<string, SourceObservation>,
+    /** Paths whose installed content, and so any rule they carry, can still change. */
+    private readonly pending: ReadonlySet<string>,
+    /** A pending path is the attributes file Git is configured to read for every path. */
+    private readonly configuredRuleChanges: boolean,
+  ) {}
+
+  static async observe(
+    capture: WaveCaptureResult,
+    sourceRoot: string,
+    delta: readonly LandingDelta[],
+    signal?: AbortSignal,
+  ): Promise<LandingAssessment> {
+    const observations = await LandingAssessment.observeSources(capture, sourceRoot, delta, signal);
+    const pending = LandingAssessment.pendingRuleChanges(delta, observations);
+    const configuredRuleChanges = capture.discovery.isGit
+      && [...observations.values()].some((entry) => "state" in entry && entry.canonical !== null)
+      && await pendingChangesAffectConfiguredAttrs(sourceRoot, pending, signal);
+    return new LandingAssessment(observations, pending, configuredRuleChanges);
+  }
+
+  /**
+   * Decide one observed path. A refused path shape is a conflict; any other
+   * inspection failure is thrown here, when the caller reaches the path, so
+   * that the caller's order settles which outcome comes first.
+   */
+  decide({ path, base, result }: LandingDelta): LandingDecision {
+    const observation = this.observations.get(path)!;
+    if ("error" in observation) {
+      if (isSourceShapeRefusal(observation.error)) return { action: "conflict", reason: observation.error.message };
+      throw observation.error;
     }
-    inputs = [];
-    size = 0;
-  };
-  try {
-    for (const path of paths) {
-      throwIfAborted(signal);
-      let state: SourceState | null;
-      try {
-        state = await inspectSourceFile(sourceRoot, path, objectHash, signal);
-      } catch (error) {
-        observations.set(path, { error });
-        continue;
+    const { state, canonical } = observation;
+    // The old rule can prove the base, never an incoming result whose rule
+    // could change in the same transaction (e.g. eol=crlf becoming -text).
+    const resultCanonical = this.configuredRuleChanges || changesGoverningAttrs(path, this.pending) ? null : canonical;
+    const classification = classifyLandingPath(base, result, state, canonical, resultCanonical);
+    if (classification.action !== "apply") return classification;
+    // Git equivalence classifies the path; it does not establish write
+    // ownership, so the decision carries the raw bytes it was made on.
+    return { action: "apply", source: state && { blobId: state.blobId, mode: state.mode } };
+  }
+
+  private static pendingRuleChanges(
+    delta: readonly LandingDelta[],
+    observations: ReadonlyMap<string, SourceObservation>,
+  ): Set<string> {
+    const changes = new Set<string>();
+    for (const { path, result } of delta) {
+      const observed = observations.get(path);
+      if (observed && "state" in observed) {
+        const current = observed.state;
+        // An already-installed CRLF copy has the same attribute lines as the
+        // result blob if Git proves equivalence. Standalone CRs don't qualify.
+        if (result === null ? current === null
+          : current !== null && current.mode === result.mode && sourceContentMatchesBlob(
+            current, result.blobId, observed.plainCrlf ? observed.canonical : null,
+          )) continue;
       }
-      const data = state?.data;
-      const observation: SourceObservation = { state: state && { ...state, data: null } };
-      observations.set(path, observation);
-      if (capture.discovery.isGit && data?.includes("\r\n") && !data.includes(0)) {
-        observation.plainCrlf = true;
-        for (let pos = data.indexOf(0x0d); pos !== -1; pos = data.indexOf(0x0d, pos + 1)) {
-          if (data[pos + 1] !== 0x0a) {
-            observation.plainCrlf = false;
-            break;
-          }
+      changes.add(path);
+    }
+    return changes;
+  }
+
+  /** Stage only potentially relevant CRLF inputs; do not retain worktree file buffers. */
+  private static async observeSources(
+    capture: WaveCaptureResult,
+    sourceRoot: string,
+    delta: readonly LandingDelta[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, SourceObservation>> {
+    const observations = new Map<string, SourceObservation>();
+    const objectHash = objectHashForOid(capture.baseCommit);
+    let batch: ReturnType<typeof createLandingEolBatch> | undefined;
+    let inputs: Array<{ path: string; bytes: Buffer }> = [];
+    let size = 0;
+    const flush = async () => {
+      if (inputs.length === 0) return;
+      batch ??= createLandingEolBatch({ sourceRoot, config: await readCheckoutEolConfig(sourceRoot, signal), signal });
+      for (const { path, canonicalOid } of await batch.canonical(inputs)) {
+        const observation = observations.get(path)!;
+        if ("state" in observation) observation.canonical = canonicalOid;
+      }
+      inputs = [];
+      size = 0;
+    };
+    try {
+      for (const { path } of delta) {
+        throwIfAborted(signal);
+        let state: SourceState | null;
+        try {
+          state = await inspectSourceFile(sourceRoot, path, objectHash, signal);
+        } catch (error) {
+          observations.set(path, { error });
+          continue;
         }
-        if (size + data.length > 16 * 1024 * 1024) await flush();
-        inputs.push({ path, bytes: data });
-        size += data.length;
+        const data = state?.data;
+        const observation: SourceObservation = {
+          state: state && { ...state, data: null }, canonical: null, plainCrlf: false,
+        };
+        observations.set(path, observation);
+        if (capture.discovery.isGit && data?.includes("\r\n") && !data.includes(0)) {
+          observation.plainCrlf = true;
+          for (let pos = data.indexOf(0x0d); pos !== -1; pos = data.indexOf(0x0d, pos + 1)) {
+            if (data[pos + 1] !== 0x0a) {
+              observation.plainCrlf = false;
+              break;
+            }
+          }
+          if (size + data.length > 16 * 1024 * 1024) await flush();
+          inputs.push({ path, bytes: data });
+          size += data.length;
+        }
       }
+      await flush();
+      throwIfAborted(signal);
+      return observations;
+    } finally {
+      await batch?.close();
     }
-    await flush();
-    throwIfAborted(signal);
-    return observations;
-  } finally {
-    await batch?.close();
   }
 }
 
@@ -943,72 +1025,31 @@ export async function planWaveLanding(
   const changedPaths = [...delta.keys()].sort();
 
   // ── Step 3: Inspect source filesystem and classify each path ──
-  const observations = await observeLandingSources(capture, resolvedSourceRoot, changedPaths, signal);
-  const pending = pendingRuleChanges(changedPaths.map((path) => ({ path, result: delta.get(path)!.result })), observations);
-  const configuredRuleChanges = capture.discovery.isGit
-    && [...observations.values()].some((entry) => "canonical" in entry && entry.canonical != null)
-    && await pendingChangesAffectConfiguredAttrs(resolvedSourceRoot, pending, signal);
+  const entries = changedPaths.map((path): LandingDelta => ({ path, ...delta.get(path)! }));
+  const assessment = await LandingAssessment.observe(capture, resolvedSourceRoot, entries, signal);
   const paths: LandingPath[] = [];
   const conflicts: LandingConflict[] = [];
   const changedPathsList: string[] = [];
 
-  for (const path of changedPaths) {
+  // A plan reports every conflict, in path order, with its full reason.
+  for (const entry of entries) {
     throwIfAborted(signal);
-    const { base: baseEntry, result: resultEntry } = delta.get(path)!;
-    const observation = observations.get(path)!;
-
-    // Inspect the current source filesystem.
-    let current: SourceState | null;
-    try {
-      if ("error" in observation) throw observation.error;
-      current = observation.state;
-    } catch (err) {
-      if (err instanceof Error && (
-        err.message.includes("directory") ||
-        err.message.includes("special file") ||
-        err.message.includes("symbolic link") ||
-        err.message.includes("symlink")
-      )) {
-        // Directory, special file, or symlink ancestor — conflict.
-        const conflictPath: LandingPath = {
-          path,
-          action: "conflict",
-          base: baseEntry,
-          result: resultEntry,
-          conflictReason: err.message,
-        };
-        paths.push(conflictPath);
-        conflicts.push({ path, reason: err.message });
-        continue;
-      }
-      throw err;
+    const { path, base, result } = entry;
+    const decision = assessment.decide(entry);
+    if (decision.action === "conflict") {
+      paths.push({ path, action: "conflict", base, result, conflictReason: decision.reason });
+      conflicts.push({ path, reason: decision.reason });
+      continue;
     }
-
-    const canonical = "canonical" in observation ? observation.canonical : null;
-    // The old rule can prove the base, never an incoming result whose rule
-    // could change in the same transaction (e.g. eol=crlf becoming -text).
-    const resultCanonical = configuredRuleChanges || changesGoverningAttrs(path, pending) ? null : canonical;
-
-    const classification = classifyLandingPath(baseEntry, resultEntry, current, canonical, resultCanonical);
-    const { action } = classification;
-
-    const landingPath: LandingPath = {
+    paths.push({
       path,
-      action,
-      base: baseEntry,
-      result: resultEntry,
-      conflictReason: classification.action === "conflict" ? classification.reason : undefined,
-      ...(action === "apply" ? {
-        applySource: current && { blobId: current.blobId, mode: current.mode },
-      } : {}),
-    };
-    paths.push(landingPath);
-
-    if (classification.action === "conflict") {
-      conflicts.push({ path, reason: classification.reason });
-    } else if (action === "apply") {
-      changedPathsList.push(path);
-    }
+      action: decision.action,
+      base,
+      result,
+      conflictReason: undefined,
+      ...(decision.action === "apply" ? { applySource: decision.source } : {}),
+    });
+    if (decision.action === "apply") changedPathsList.push(path);
   }
 
   // ── Step 4: Record source HEAD drift ──
@@ -1333,66 +1374,35 @@ export async function executeWaveLanding(
   const alreadyAppliedPaths = executionPaths.filter((p) => p.action === "already_applied");
 
   const objectHash = objectHashForOid(freshPlan.baseCommit);
-  const observations = await observeLandingSources(capture, resolvedSourceRoot, executionPaths.map(({ path }) => path), signal);
-  const pending = pendingRuleChanges(executionPaths, observations);
-  const configuredRuleChanges = capture.discovery.isGit
-    && [...observations.values()].some((entry) => "canonical" in entry && entry.canonical != null)
-    && await pendingChangesAffectConfiguredAttrs(resolvedSourceRoot, pending, signal);
-  // Pin the actual working-tree bytes for the final write fence and recovery.
-  // Git equivalence classifies the path; it does not establish write ownership.
-  const pinnedRawState = new Map<string, { blobId: string; mode: string }>();
-
-  // Re-inspect every path (apply + already_applied) on the source filesystem.
-  const revalidatedApply: LandingPath[] = [];
+  // Observe again rather than trust the plan: these decisions, and the raw
+  // source pins they carry, are the ones the write fence and recovery use.
+  const assessment = await LandingAssessment.observe(capture, resolvedSourceRoot, executionPaths, signal);
+  const applying: Array<{ lp: LandingPath; source: SourcePin | null }> = [];
   const revalidatedAlreadyApplied: LandingPath[] = [];
 
+  // Execution stops at the first conflict, and checks planned writes first.
   for (const lp of [...applyPaths, ...alreadyAppliedPaths]) {
-    const observation = observations.get(lp.path)!;
-    let current: SourceState | null;
-    try {
-      if ("error" in observation) throw observation.error;
-      current = observation.state;
-    } catch (err) {
-      if (err instanceof Error && (
-        err.message.includes("directory") ||
-        err.message.includes("special file") ||
-        err.message.includes("symbolic link") ||
-        err.message.includes("symlink")
-      )) {
-        return {
-          status: "conflicted",
-          conflicts: [{ path: lp.path, reason: err.message }],
-        };
-      }
-      throw err;
-    }
-
-    const canonical = "canonical" in observation ? observation.canonical : null;
-    const resultCanonical = configuredRuleChanges || changesGoverningAttrs(lp.path, pending) ? null : canonical;
-
-    // Re-classify.
-    if (current) pinnedRawState.set(lp.path, { blobId: current.blobId, mode: current.mode });
-    const classification = classifyLandingPath(lp.base, lp.result, current, canonical, resultCanonical);
-    if (classification.action === "conflict") {
+    const decision = assessment.decide(lp);
+    if (decision.action === "conflict") {
       return {
         status: "conflicted",
         conflicts: [{
           path: lp.path,
-          reason: classification.diverged ? "Source state differs from base." : classification.reason,
+          reason: decision.diverged ? "Source state differs from base." : decision.reason,
         }],
       };
     }
-    (classification.action === "apply" ? revalidatedApply : revalidatedAlreadyApplied).push(lp);
+    if (decision.action === "apply") applying.push({ lp, source: decision.source });
+    else revalidatedAlreadyApplied.push(lp);
   }
 
-  const effectiveApplyPaths = revalidatedApply;
   // Deduplicate already-applied paths by path key.
   const allAlreadyApplied = Array.from(
     new Map(revalidatedAlreadyApplied.map((p) => [p.path, p])).values(),
   );
 
   // If nothing to apply, return success immediately.
-  if (effectiveApplyPaths.length === 0) {
+  if (applying.length === 0) {
     // Check abort before returning success.
     if (signal?.aborted) {
       throw new Error("Abort signal received during landing");
@@ -1413,11 +1423,12 @@ export async function executeWaveLanding(
   const installedRawBlobIds = new Map<string, string>();
 
   try {
-    const writes = effectiveApplyPaths.filter((lp) => lp.result !== null);
+    const applyingPaths = applying.map(({ lp }) => lp);
+    const writes = applyingPaths.filter((lp) => lp.result !== null);
     // A governing `.gitattributes` this transaction really installs no longer
     // suppresses conversion: the batch renders with the rule it installs. Only
     // an attribute change whose final content stays undecided keeps raw bytes.
-    const { changes: attrChanges, unknown: undecidedAttrs } = landingAttrChanges(effectiveApplyPaths);
+    const { changes: attrChanges, unknown: undecidedAttrs } = landingAttrChanges(applyingPaths);
     const requests = writes.flatMap((lp): EolCheckoutInput[] => {
       const raw = { path: lp.path, oid: lp.result!.blobId!, rawOnly: true };
       return lp.result!.mode === "120000" || changesGoverningAttrs(lp.path, undecidedAttrs)
@@ -1427,7 +1438,7 @@ export async function executeWaveLanding(
     const raw = new Map<string, EolCheckoutResult>();
     const checkout = new Map<string, EolCheckoutResult>();
     outputs.forEach((output, index) => (requests[index]!.rawOnly ? raw : checkout).set(output.path, output));
-    for (const lp of effectiveApplyPaths) {
+    for (const lp of applyingPaths) {
       if (lp.result === null) {
         // Deletion: no temp file needed.
         continue;
@@ -1517,7 +1528,7 @@ export async function executeWaveLanding(
 
     // Build manifest path entries.
     const manifestPathEntries: RecoveryPathEntry[] = [];
-    for (const lp of effectiveApplyPaths) {
+    for (const { lp, source } of applying) {
       const destPath = join(resolvedSourceRoot, lp.path);
       const tempPath = tempFiles.get(lp.path) || "";
       const backupName = `.pi-backup-${tx}-${artifactKey(lp.path)}`;
@@ -1548,7 +1559,7 @@ export async function executeWaveLanding(
         // it backs up. For a path Git does not line-end-convert these are the
         // base and result tree blob ids, exactly as before #806.
         blobId: lp.result === null ? "" : installedRawBlobIds.get(lp.path) ?? lp.result.blobId ?? "",
-        baseBlobId: lp.base === null ? null : pinnedRawState.get(lp.path)?.blobId ?? lp.base.blobId ?? null,
+        baseBlobId: lp.base === null ? null : source?.blobId ?? lp.base.blobId ?? null,
       });
     }
 
@@ -1579,7 +1590,7 @@ export async function executeWaveLanding(
     let activePath: string | null = null;
 
     try {
-      for (const lp of effectiveApplyPaths) {
+      for (const { lp, source } of applying) {
         // Check abort signal before each path mutation.
         if (signal?.aborted) {
           throw new Error("Abort signal received during landing");
@@ -1592,12 +1603,7 @@ export async function executeWaveLanding(
         try {
           current = await inspectSourceFile(resolvedSourceRoot, lp.path, objectHash, signal);
         } catch (err) {
-          if (err instanceof Error && (
-            err.message.includes("directory") ||
-            err.message.includes("special file") ||
-            err.message.includes("symbolic link") ||
-            err.message.includes("symlink")
-          )) {
+          if (isSourceShapeRefusal(err)) {
             throw new Error(`Path drift detected for ${lp.path}: ${err.message}`);
           }
           throw err;
@@ -1614,10 +1620,9 @@ export async function executeWaveLanding(
         // own backup hash (#806). The same holds for a file that appeared after
         // preflight: an addition created concurrently in a different line-ending
         // form is drift, not an already-applied result.
-        const pinned = pinnedRawState.get(lp.path);
         if (lp.result === null) {
           if (current === null) continue;
-          if (!pinned || current.blobId !== pinned.blobId || current.mode !== pinned.mode) {
+          if (!source || current.blobId !== source.blobId || current.mode !== source.mode) {
             throw new Error(`Path drift: ${lp.path} no longer matches base.`);
           }
         } else if (lp.base === null) {
@@ -1627,7 +1632,7 @@ export async function executeWaveLanding(
           }
         } else {
           if (current === null) throw new Error(`Path drift: ${lp.path} is now absent.`);
-          if (!pinned || current.blobId !== pinned.blobId || current.mode !== pinned.mode) {
+          if (!source || current.blobId !== source.blobId || current.mode !== source.mode) {
             throw new Error(`Path drift: ${lp.path} no longer matches base.`);
           }
         }
@@ -1636,7 +1641,7 @@ export async function executeWaveLanding(
         // transaction is about to make. Under line-ending conversion the raw
         // bytes can differ from the base tree blob, so the manifest keeps that
         // raw hash and its recovery gate stays byte-exact (#806).
-        const recordedBaseBlobId = lp.base === null ? undefined : pinned?.blobId;
+        const recordedBaseBlobId = lp.base === null ? undefined : source?.blobId;
         const installedBlobId = lp.result === null
           ? ""
           : installedRawBlobIds.get(lp.path) ?? lp.result.blobId ?? "";

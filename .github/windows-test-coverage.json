@@ -3821,6 +3821,13 @@
         "after": [{ "id": "windows_lifecycle_chromium", "run": "npx playwright install chromium" }]
       }]
     },
+    "tests/contract-landing.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Landing path assessment and source pins.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/domain-viewer.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Viewer exchange ownership.",

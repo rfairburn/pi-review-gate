@@ -983,6 +983,8 @@ jobs:
           --test-name-pattern="^legacy toggle conflicts open the shortcut editor with safe defaults$"
           --test-name-pattern="Host resources"
           dist-test/tests/session-host-main.test.js
+      - name: New-session form and submission authority (Node 24)
+        run: node scripts/test-scratch.cjs -- node --test dist-test/tests/boundary-creation.test.js
       - name: Sidebar name editing (Node 24)
         run: node scripts/test-scratch.cjs -- node --test dist-test/tests/domain-editors.test.js
       - name: Sidebar roster navigation and reordering (Node 24)

@@ -254,8 +254,8 @@ function showsNotice(texts: readonly string[], fragment: string): boolean {
  * read without rendering, so this never writes a frame the test did not.
  */
 function pressCreate(harness: Harness): void {
-  const form = harness.controller as unknown as { readonly formCreateFocused: boolean };
-  for (let step = 0; step < 3 && !form.formCreateFocused; step += 1) harness.send(ENTER);
+  const { newSession } = harness.controller as unknown as { readonly newSession: { readonly focus: string } };
+  for (let step = 0; step < 3 && newSession.focus !== "create"; step += 1) harness.send(ENTER);
   harness.send(ENTER);
 }
 

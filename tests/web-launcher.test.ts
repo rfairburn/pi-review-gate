@@ -66,7 +66,7 @@ async function withWebFixture<T>(options: FixtureOptions, run: (fixture: WebFixt
 
     const wrapper = join(scripts, "pi-review-web.sh");
     await writeFile(wrapper, await readFile(resolve("scripts/pi-review-web.sh")));
-    for (const name of ["prepare-application.cjs", "application-input.cjs", "application-build.cjs", "managed-generations.cjs", "setup-process.cjs"]) {
+    for (const name of ["prepare-application.cjs", "application-input.cjs", "application-build.cjs", "managed-generations.cjs", "setup-process.cjs", "shipped-skills.cjs"]) {
       await writeFile(join(scripts, name), await readFile(resolve("scripts", name)));
     }
     await chmod(wrapper, 0o755);

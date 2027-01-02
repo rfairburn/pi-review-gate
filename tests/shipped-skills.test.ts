@@ -595,7 +595,7 @@ test("startup cue skill paths match the shared provisioning destination", async 
   // One shared authority provisions each skill to <home>/.agents/skills/<name>/SKILL.md;
   // the system-prompt cues must not promise a path it never writes, and no
   // wrapper may carry a second destination.
-  const sharedSource = await readFile(path.join(repoRoot, "scripts", "prepare-application.cjs"), "utf8");
+  const sharedSource = await readFile(path.join(repoRoot, "scripts", "shipped-skills.cjs"), "utf8");
   const shSource = await readFile(path.join(repoRoot, "scripts", "pi-review-gate.sh"), "utf8");
   assert.match(sharedSource, /"\.agents", "skills", skill\.name/);
   assert.doesNotMatch(shSource, /SKILLS_DIR=/, "the POSIX wrapper must not carry its own skill destination");
@@ -648,14 +648,16 @@ test("one shared skill manifest is the only shipped copy", async () => {
   // hand-maintained manifest could silently skip provisioning on one platform.
   const shSource = await readFile(path.join(repoRoot, "scripts", "pi-review-gate.sh"), "utf8");
   const cjsSource = await readFile(path.join(repoRoot, "scripts", "pi-review-gate-launcher.cjs"), "utf8");
-  const sharedSource = await readFile(path.join(repoRoot, "scripts", "prepare-application.cjs"), "utf8");
+  const sharedSource = await readFile(path.join(repoRoot, "scripts", "shipped-skills.cjs"), "utf8");
 
   assert.doesNotMatch(shSource, /SKILL_PUBLISH_PLAN=/, "the POSIX wrapper must not carry its own manifest");
   assert.doesNotMatch(cjsSource, /const SKILL_PUBLISH_PLAN = \[/, "the helper must not declare a second manifest");
   assert.match(cjsSource, /SKILL_PUBLISH_PLAN: prepare\.SKILL_PUBLISH_PLAN/, "the helper re-exports the shared manifest");
+  const prepareSource = await readFile(path.join(repoRoot, "scripts", "prepare-application.cjs"), "utf8");
+  assert.doesNotMatch(prepareSource, /const SKILL_(?:PUBLISH|MIGRATION)_PLAN = \[/, "the preparation authority must not declare a second manifest");
 
   const sharedPlan = sharedSource.match(/const SKILL_PUBLISH_PLAN = \[([\s\S]*?)\n\];/);
-  assert.ok(sharedPlan, "prepare-application.cjs must declare SKILL_PUBLISH_PLAN");
+  assert.ok(sharedPlan, "shipped-skills.cjs must declare SKILL_PUBLISH_PLAN");
   const sharedSources = [...sharedPlan[1].matchAll(/source: \[([^\]]+)\]/g)].map((m) =>
     m[1].split(",").map((part) => part.trim().replace(/^"|"$/g, "")).join("/"),
   );
@@ -674,7 +676,7 @@ test("the pre-#151 migration has one canonical shipped implementation (#154)", a
   // platforms, so pi-review-gate.sh must only invoke the helper's dedicated
   // --migrate-prior-skill-files mode.
   const shSource = await readFile(path.join(repoRoot, "scripts", "pi-review-gate.sh"), "utf8");
-  const sharedSource = await readFile(path.join(repoRoot, "scripts", "prepare-application.cjs"), "utf8");
+  const sharedSource = await readFile(path.join(repoRoot, "scripts", "shipped-skills.cjs"), "utf8");
   // Strip comment lines: the shell may document where the canonical
   // implementation lives without carrying any of its data or code.
   const shCode = shSource.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
@@ -685,7 +687,7 @@ test("the pre-#151 migration has one canonical shipped implementation (#154)", a
   assert.match(sharedSource, /migrateGenericSkillFiles/, "the shared authority owns the migration implementation");
 
   const cjsPlan = sharedSource.match(/const SKILL_MIGRATION_PLAN = \[([\s\S]*?)\n\];/);
-  assert.ok(cjsPlan, "prepare-application.cjs must declare SKILL_MIGRATION_PLAN");
+  assert.ok(cjsPlan, "shipped-skills.cjs must declare SKILL_MIGRATION_PLAN");
   // Split on the exact two-space entry opener with an LF or CRLF boundary
   // so the manifest parses in a CRLF working-tree checkout too (#833).
   const entryBlocks = cjsPlan[1].split(/ {2}\{\r?\n/).slice(1);

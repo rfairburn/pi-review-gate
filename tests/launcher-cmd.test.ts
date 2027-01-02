@@ -376,6 +376,7 @@ async function stageLauncherScripts(stage: string): Promise<void> {
     "application-build.cjs",
     "managed-generations.cjs",
     "setup-process.cjs",
+    "shipped-skills.cjs",
   ]) {
     await copyFile(resolve("scripts", name), join(stage, "scripts", name));
   }

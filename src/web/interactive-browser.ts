@@ -126,11 +126,9 @@ import {
 import { BrowserTabHistory } from "./browser-tab-history.js";
 import { handleLiveWebSocket, type WebSocketAdmissionDeps } from "./browser-websocket-admission.js";
 import {
-  accountInteractionEffects,
-  newInteractionCapture,
-  interactionEffects,
-  interactionResult,
-  type InteractionCapture,
+  BrowserInteractionEffectLifecycle,
+  type InteractionCaptureToken,
+  type InteractionObservationToken,
   type BrowserInteractionResult,
 } from "./browser-interaction-effects.js";
 import {
@@ -525,7 +523,8 @@ interface Session {
   createdAt: number;
   navigations: number;
   mainDocumentRequests: number;
-  interactionCapture?: InteractionCapture;
+  /** Per-session owner of active interaction captures and event fan-in. */
+  readonly interactionEffects: BrowserInteractionEffectLifecycle;
   /** Window mode this session was launched with; drives visibility idempotence. */
   visible: boolean;
   /** Service-worker policy pinned at context creation (issue #27); changing
@@ -963,6 +962,7 @@ export class InteractiveBrowserManager {
         createdAt: this.now(),
         navigations: 0,
         mainDocumentRequests: 0,
+        interactionEffects: new BrowserInteractionEffectLifecycle(),
         visible: !plan.headless,
         serviceWorkers: pinnedServiceWorkers,
         humanInputVerifier,
@@ -1650,7 +1650,7 @@ export class InteractiveBrowserManager {
         const capturedGeneration = tab.generation;
         const capturedOrigin = interactionIdentityUrl(tab.page.url());
         let started = false;
-        let capture: InteractionCapture | undefined;
+        let capture: InteractionCaptureToken<"upload"> | undefined;
         try {
           // Issue #27 capability gate fails fast before any approval prompt:
           // a disabled model upload permission is not an approval question.
@@ -1714,18 +1714,18 @@ export class InteractiveBrowserManager {
             this.confirmationPermits.revoke(permit);
             throw error;
           }
-          capture = newInteractionCapture();
-          session.interactionCapture = capture;
+          capture = session.interactionEffects.beginUpload();
           started = true;
           await operation.run(locator.setInputFiles(sources.realPaths, { timeout: operation.remainingMs() }), "bounded upload dispatch");
-          const accounting = await accountInteractionEffects(capture, operation);
+          const accounting = await session.interactionEffects.account(capture, operation);
           if (session.life.fatalError) throw session.life.fatalError;
           const navigated = tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin;
           this.invalidateInteractionRefs(tab, capturedGeneration);
           return {
-            ...interactionResult(
+            ...session.interactionEffects.result(
+              capture,
               { session: session.handle, tab: tab.handle, generation: tab.generation, url: redactedInteractionUrl(tab.page.url()) },
-              "upload", "file_upload", approval, capture, accounting, navigated,
+              "upload", "file_upload", approval, accounting, navigated,
             ),
             uploadedFiles: sources.files.length,
             uploadedBytes: sources.totalBytes,
@@ -1735,7 +1735,7 @@ export class InteractiveBrowserManager {
           this.invalidateInteractionRefs(tab, capturedGeneration);
           throw await this.lifecycle.containUnknownEffect(session, name);
         } finally {
-          if (session.interactionCapture === capture) session.interactionCapture = undefined;
+          session.interactionEffects.finish(capture);
           operation.dispose();
         }
       });
@@ -2053,9 +2053,9 @@ export class InteractiveBrowserManager {
           // No page dispatch occurred for the local copy, so there are no
           // pending page effects to observe; the bounded-stable accounting is
           // truthful without an observation window.
-          const result = interactionResult(
+          const result = session.interactionEffects.downloadSaveResult(
             { session: session.handle, tab: tab.handle, generation: tab.generation, url: redactedInteractionUrl(tab.page.url()) },
-            "download_save", "file_download_save", approval, newInteractionCapture(), "bounded_stable", false,
+            approval,
           );
           return { ...result, savedDestination: destinationFacts.real, savedBytes };
         } catch (error) {
@@ -2093,7 +2093,7 @@ export class InteractiveBrowserManager {
         const valueDigest = action.values.length > 0 ? digestExactValues(action.values) : null;
         const valueLengths = action.values.map((value) => value.length);
         let started = false;
-        let capture: InteractionCapture | undefined;
+        let capture: InteractionCaptureToken<"form"> | undefined;
         try {
           // Retain even denied attempts: a page may already echo this literal
           // in an origin/label shown by the approval prompt.
@@ -2195,8 +2195,7 @@ export class InteractiveBrowserManager {
             this.outputPrivacy.remember(selected.labels);
             selectedKinds = selected.kinds;
           }
-          capture = newInteractionCapture();
-          session.interactionCapture = capture;
+          capture = session.interactionEffects.beginForm();
           started = true;
           if (action.operation === "fill") {
             await operation.run(locator.fill(action.values[0]!, { timeout: operation.remainingMs() }), "bounded fill dispatch");
@@ -2214,20 +2213,21 @@ export class InteractiveBrowserManager {
           } else {
             await operation.run(locator.press(action.key!, { timeout: operation.remainingMs() }), "bounded key dispatch");
           }
-          const accounting = await accountInteractionEffects(capture, operation);
+          const accounting = await session.interactionEffects.account(capture, operation);
           if (session.life.fatalError) throw session.life.fatalError;
           const navigated = tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin;
           this.invalidateInteractionRefs(tab, capturedGeneration);
-          return interactionResult(
+          return session.interactionEffects.result(
+            capture,
             { session: session.handle, tab: tab.handle, generation: tab.generation, url: redactedInteractionUrl(tab.page.url()) },
-            action.operation, decision.consequence, approval, capture, accounting, navigated,
+            action.operation, decision.consequence, approval, accounting, navigated,
           );
         } catch (error) {
           if (!started) throw error;
           this.invalidateInteractionRefs(tab, capturedGeneration);
           throw await this.lifecycle.containUnknownEffect(session, name);
         } finally {
-          if (session.interactionCapture === capture) session.interactionCapture = undefined;
+          session.interactionEffects.finish(capture);
           operation.dispose();
         }
       });
@@ -2260,7 +2260,7 @@ export class InteractiveBrowserManager {
       const capturedGeneration = tab.generation;
       const capturedOrigin = interactionIdentityUrl(tab.page.url());
       let started = false;
-      let capture: InteractionCapture | undefined;
+      let capture: InteractionCaptureToken<"click"> | undefined;
       try {
         const locator = this.currentRefLocator(tab, ref);
         await operation.run(locator.waitFor({ state: "visible", timeout: operation.remainingMs() }), "semantic target validation");
@@ -2352,8 +2352,7 @@ export class InteractiveBrowserManager {
           await operation.run(assertControlledTopNavigation(locator, tab.page), "controlled browsing-context validation");
           if (tab.generation !== capturedGeneration) throw new Error("BrowserClick not_started: the document changed during frame validation.");
         }
-        capture = newInteractionCapture();
-        session.interactionCapture = capture;
+        capture = session.interactionEffects.beginClick();
         started = true;
         if (operationName === "hover") {
           await operation.run(locator.hover({ timeout: operation.remainingMs() }), "semantic hover dispatch");
@@ -2370,7 +2369,7 @@ export class InteractiveBrowserManager {
         } else {
           await operation.run(locator.click({ timeout: operation.remainingMs() }), "approved semantic click dispatch");
         }
-        const accounting = await accountInteractionEffects(capture, operation);
+        const accounting = await session.interactionEffects.account(capture, operation);
         if (session.life.fatalError) throw session.life.fatalError;
 
         const navigated = tab.generation !== capturedGeneration || interactionIdentityUrl(tab.page.url()) !== capturedOrigin;
@@ -2385,7 +2384,7 @@ export class InteractiveBrowserManager {
           confirmed: approval === "human",
           approval,
           effect: "completed",
-          effects: interactionEffects(capture, navigated, accounting),
+          effects: session.interactionEffects.effects(capture, navigated, accounting),
           url: redactedInteractionUrl(tab.page.url()),
         };
       } catch (error) {
@@ -2393,7 +2392,7 @@ export class InteractiveBrowserManager {
         this.invalidateInteractionRefs(tab, capturedGeneration);
         throw await this.lifecycle.containUnknownEffect(session, name);
       } finally {
-        if (session.interactionCapture === capture) session.interactionCapture = undefined;
+        session.interactionEffects.finish(capture);
         operation.dispose();
       }
     });
@@ -2433,7 +2432,7 @@ export class InteractiveBrowserManager {
       const capturedGeneration = tab.generation;
       const capturedOrigin = interactionIdentityUrl(tab.page.url());
       let started = false;
-      let capture: InteractionCapture | undefined;
+      let capture: InteractionCaptureToken<"click"> | undefined;
       let resized = false;
       let restored = false;
       const prior = tab.page.viewportSize();
@@ -2510,11 +2509,10 @@ export class InteractiveBrowserManager {
           // approval path stays single-use exactly as for ref clicks.
           this.confirmationPermits.revoke(permit);
         }
-        capture = newInteractionCapture();
-        session.interactionCapture = capture;
+        capture = session.interactionEffects.beginClick();
         started = true;
         await operation.run(tab.page.mouse.click(x, y, { button }), "approved coordinate click dispatch");
-        const accounting = await accountInteractionEffects(capture, operation);
+        const accounting = await session.interactionEffects.account(capture, operation);
         if (session.life.fatalError) throw session.life.fatalError;
         if (resized) {
           try {
@@ -2537,7 +2535,7 @@ export class InteractiveBrowserManager {
           confirmed: approval === "human",
           approval,
           effect: "completed",
-          effects: interactionEffects(capture, navigated, accounting),
+          effects: session.interactionEffects.effects(capture, navigated, accounting),
           url: redactedInteractionUrl(tab.page.url()),
         };
       } catch (error) {
@@ -2545,7 +2543,7 @@ export class InteractiveBrowserManager {
         this.invalidateInteractionRefs(tab, capturedGeneration);
         throw await this.lifecycle.containUnknownEffect(session, name);
       } finally {
-        if (session.interactionCapture === capture) session.interactionCapture = undefined;
+        session.interactionEffects.finish(capture);
         if (resized && !restored) {
           // Failure/cancellation path: best-effort restore. Cancellation and
           // post-dispatch containment close the page anyway; a live failure
@@ -3205,10 +3203,7 @@ export class InteractiveBrowserManager {
     }
     tab.page.on("request", (request: Request) => {
       this.tabDiagnostics.networkRequest(session, tab, request);
-      if (session.interactionCapture) {
-        session.interactionCapture.networkRequests += 1;
-        session.interactionCapture.events += 1;
-      }
+      session.interactionEffects.observe({ kind: "request" });
       if (!request.isNavigationRequest() || request.frame() !== tab.page.mainFrame()) return;
       session.mainDocumentRequests += 1;
       tab.generation = this.randomHandle("generation");
@@ -3244,7 +3239,7 @@ export class InteractiveBrowserManager {
         tab.semanticRefs.clear();
         return;
       }
-      if (session.interactionCapture) session.interactionCapture.events += 1;
+      session.interactionEffects.observe({ kind: "navigation" });
       if (!tab.documentRequestPending) {
         // A generation is a capability epoch, not a guess at history identity.
         // Conservatively stale refs on SPA commits, including identical URLs.
@@ -3354,31 +3349,30 @@ export class InteractiveBrowserManager {
   }
 
   private dismissDialog(session: Session, dialog: Dialog): void {
-    const capture = session.interactionCapture;
-    if (capture) {
-      capture.dialogs += 1;
-      capture.events += 1;
-    }
+    const observation = session.interactionEffects.observe({ kind: "dialog" });
     const settlement = dialog.dismiss().then(() => undefined, () => {
       const failure = new Error("Browser dialog could not be default-dismissed; teardown started.");
       this.lifecycle.fail(session, failure);
       throw failure;
     });
     settlement.catch(() => undefined);
-    if (capture) capture.settlements.push(settlement);
+    session.interactionEffects.settle(observation, settlement);
   }
 
-  private cancelDownload(session: Session, download: Download): void {
+  private cancelDownload(
+    session: Session,
+    download: Download,
+    observation: InteractionObservationToken | undefined,
+  ): void {
     // The caller (handleModelDownload) already accounted the observed
-    // download; only the settlement is tracked here.
-    const capture = session.interactionCapture;
+    // download; only the settlement is tracked here, on that same capture.
     const settlement = download.cancel().then(() => undefined, () => {
       const failure = new Error("Unexpected browser download could not be canceled; teardown started.");
       this.lifecycle.fail(session, failure);
       throw failure;
     });
     settlement.catch(() => undefined);
-    if (capture) capture.settlements.push(settlement);
+    session.interactionEffects.settle(observation, settlement);
   }
 
   /**
@@ -3390,17 +3384,13 @@ export class InteractiveBrowserManager {
    * to this session and tab; saving it still requires the approval policy.
    */
   private handleModelDownload(session: Session, tab: BrowserTab, download: Download): void {
-    const capture = session.interactionCapture;
-    if (capture) {
-      capture.downloads += 1;
-      capture.events += 1;
-    }
+    const observation = session.interactionEffects.observe({ kind: "download" });
     if (!this.effectivePolicy.modelDownloadSaving || session.life.teardown) {
-      this.cancelDownload(session, download);
+      this.cancelDownload(session, download, observation);
       return;
     }
     const record = retainPendingDownload(session, tab.handle, download, { cap: this.downloadRetention, newHandle: () => this.randomHandle("download") });
-    if (record && capture) capture.retainedDownloads.push(record.handle);
+    session.interactionEffects.retainDownload(observation, record?.handle);
   }
 
 
@@ -3489,16 +3479,13 @@ export class InteractiveBrowserManager {
    * exactly the same rules as one arriving outside the window. */
   private evaluateUnownedPage(session: Session, candidate: Page): void {
     const adopted = this.adoptPage(session, candidate, { kind: "popup" });
-    const capture = session.interactionCapture;
-    if (!capture) return;
-    capture.events += 1;
-    if (adopted) {
-      capture.popupTabs.add(adopted.handle);
-    } else {
-      capture.overflowPopups += 1;
-      const closure = session.tabOwnership.pendingClosure(candidate);
-      if (closure) capture.settlements.push(closure);
-    }
+    const observation = session.interactionEffects.observe({
+      kind: "popup",
+      ...(adopted ? { tab: adopted.handle } : {}),
+    });
+    if (!observation) return;
+    const closure = adopted ? undefined : session.tabOwnership.pendingClosure(candidate);
+    session.interactionEffects.settle(observation, closure);
   }
 
   /** Close a visibility-restore creation window: clear the armed flag and

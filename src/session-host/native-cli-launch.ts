@@ -25,24 +25,22 @@ import {
   CLAUDE_INBOX_DARWIN_PLATFORM, CLAUDE_INBOX_PROVABLE_PLATFORMS,
   isClaudeInboxSupportedCliVersion,
 } from "./native-claude-inbox-delivery";
-import { resolveNativeClaudeAttachRouteCarrier } from "./native-claude-attach-route-carrier";
-import { createPeerStatePermissionPolicy } from "./network/peer-state-permissions";
 import type { NativeClaudeHostedRoute } from "./instances";
 import {
   buildNativeClaudeAttachInvocation,
   resolveNativeClaudeDaemonAttach,
 } from "./native-claude-daemon-attach";
 import {
-  createNativeClaudeAttachSeed, isNativeClaudeAttachLaunchId, isNativeClaudeAttachRouteForSeed, isNativeClaudeAttachRouteForTarget,
-  nativeClaudeAttachSeedPath, readNativeClaudeAttachRouteForLaunch, readNativeClaudeAttachSeed,
-  rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox, writeNativeClaudeAttachRoute,
-  type NativeClaudeAttachRoute, type NativeClaudeAttachRouteReadResult, type NativeClaudeAttachRouteRearmResult,
-  type NativeClaudeAttachSeed, type NativeClaudeAttachRouteInput, type NativeClaudeAttachRouteWriteResult,
-  type NativeClaudeAttachSeedCreateResult, type NativeClaudeAttachSeedReadResult, type NativeClaudeAttachStorageOptions,
-  type NativeClaudeAttachWindowsDaemonInbox,
+  createNativeClaudeAttachSeed, isNativeClaudeAttachRouteForTarget, nativeClaudeAttachSeedPath,
+  readNativeClaudeAttachRouteForLaunch, readNativeClaudeAttachSeed, writeNativeClaudeAttachRoute,
+  type NativeClaudeAttachRoute, type NativeClaudeAttachRouteInput, type NativeClaudeAttachSeed,
 } from "./native-claude-attach-routing-store";
-import { CLAUDE_SHORT_JOB_ID } from "./native-claude-agents-inventory-rows";
 import { readWindowsClaudeAgentJob } from "./native-windows-claude-daemon-inventory";
+import {
+  createWindowsClaudeManagedRoutes,
+  type PendingWindowsClaudeLaunch,
+  type WindowsClaudeAttachRouteStore,
+} from "./native-windows-claude-managed-route";
 import {
   declineClaudeInboxCompatibility,
   probeClaudeInboxCompatibility,
@@ -120,7 +118,6 @@ import {
   type NativeArgPositionScan,
 } from "./native-cli-argv-plan";
 import { isValidRenameName, MAX_SESSION_SPAWN_TITLE_BYTES } from "./protocol";
-import { isValidRosterWorkspace } from "./roster-store";
 
 /**
  * Native interactive CLI launch descriptors (issue #277, launch-adapter slice).
@@ -892,151 +889,18 @@ export interface NativeCliLauncherOptions {
    * fresh Windows managed route of `claudeDaemonRestore`, with the Windows
    * permission policy as its storage opt-in. Meaningless otherwise.
    */
-  windowsClaudeAttachRouteStore?: NativeCliWindowsClaudeAttachRouteStore;
+  windowsClaudeAttachRouteStore?: WindowsClaudeAttachRouteStore;
 }
 
 /**
- * The store operations a Windows managed route performs; see the launcher seam.
- * `seedPath` is the store's own lexical seed derivation
- * (`nativeClaudeAttachSeedPath`), so the locator is always the store's spelling,
- * never one this launcher builds.
+ * The attach-route store seam and its in-turn slot check, owned by the managed
+ * route transaction (./native-windows-claude-managed-route); re-exported as types
+ * only, so this module's option keeps its named types.
  */
-export interface NativeCliWindowsClaudeAttachRouteStore {
-  seedPath(stateRoot: string, launchId: string): string | undefined;
-  createSeed(stateRoot: string, storage: NativeClaudeAttachStorageOptions): Promise<NativeClaudeAttachSeedCreateResult>;
-  /**
-   * Publish one route through the store's own rules. `expectSlot` is passed ONLY
-   * for a saved-slot resume's stored write (see
-   * {@link NativeCliWindowsClaudeSlotCheck}).
-   */
-  writeRoute(
-    stateRoot: string,
-    seed: NativeClaudeAttachSeed,
-    input: NativeClaudeAttachRouteInput,
-    storage: NativeClaudeAttachStorageOptions,
-    expectSlot?: NativeCliWindowsClaudeSlotCheck,
-  ): Promise<NativeClaudeAttachRouteWriteResult>;
-  /**
-   * The saved Windows slot of a daemon-restore launcher (see
-   * `NativeCliLauncherOptions.claudeDaemonRestore`): the store's own typed seed
-   * and seed-bound route reads for one exact saved `launchId`, with the Windows
-   * permission policy as the storage opt-in. A seam without them refuses every
-   * saved-slot reopen (typed unavailable) instead of trusting anything else.
-   */
-  readSeed?(stateRoot: string, launchId: string, storage: NativeClaudeAttachStorageOptions): Promise<NativeClaudeAttachSeedReadResult>;
-  readRoute?(stateRoot: string, launchId: string, storage: NativeClaudeAttachStorageOptions): Promise<NativeClaudeAttachRouteReadResult>;
-  /**
-   * The store's candidate-preserving republication
-   * (`rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox`): the attached
-   * saved-slot rearm and every later republication of a daemon-restore Windows
-   * route that carries no new candidate. A seam without it refuses the attached
-   * rearm and republishes candidate-free through `writeRoute`. `expectSlot` is
-   * passed ONLY for the attached saved-slot rearm.
-   */
-  rearmRoute?(
-    stateRoot: string,
-    seed: NativeClaudeAttachSeed,
-    input: NativeClaudeAttachRouteInput,
-    storage: NativeClaudeAttachStorageOptions,
-    expectSlot?: NativeCliWindowsClaudeSlotCheck,
-  ): Promise<NativeClaudeAttachRouteRearmResult>;
-}
-
-/**
- * A saved-slot restore write's in-turn identity check. The store runs it inside
- * its serialized publication, after it has loaded the prior route and before it
- * stages anything (the production store passes it as the publication's
- * `beforeStaging` step, whose loaded target the commit then requires unchanged).
- * It re-reads the exact workspace, slot, and UUID under the original seed and
- * throws on any mismatch, or when route metadata the prepared write relied on
- * (such as the logical owner) has changed since, so a route an earlier queued
- * publication rebound to another UUID or updated for the same UUID is never
- * replaced: the write refuses and nothing is staged.
- */
-export type NativeCliWindowsClaudeSlotCheck = () => Promise<void>;
-
-/** A saved launch id's final stopped-slot confirmation: the slot's latest owner and its write's in-turn check. */
-interface WindowsSavedSlotConfirmation {
-  readonly ownerConversationId?: string;
-  readonly expectSlot: NativeCliWindowsClaudeSlotCheck;
-}
-
-/**
- * Production store writes: the store's own exports. Every publication is the
- * ordinary one. The only publication hook ever passed is a saved-slot restore
- * write's exact-slot check, as `beforeStaging`.
- */
-const WINDOWS_CLAUDE_ATTACH_ROUTE_STORE: NativeCliWindowsClaudeAttachRouteStore = Object.freeze({
-  seedPath: (stateRoot: string, launchId: string) => nativeClaudeAttachSeedPath(stateRoot, launchId),
-  createSeed: (stateRoot: string, storage: NativeClaudeAttachStorageOptions) => createNativeClaudeAttachSeed(stateRoot, {}, storage),
-  writeRoute: (stateRoot: string, seed: NativeClaudeAttachSeed, input: NativeClaudeAttachRouteInput,
-    storage: NativeClaudeAttachStorageOptions, expectSlot?: NativeCliWindowsClaudeSlotCheck) =>
-    writeNativeClaudeAttachRoute(stateRoot, seed, input,
-      expectSlot === undefined ? {} : { beforeStaging: expectSlot }, storage),
-  readSeed: (stateRoot: string, launchId: string, storage: NativeClaudeAttachStorageOptions) =>
-    readNativeClaudeAttachSeed(stateRoot, launchId, {}, storage),
-  readRoute: (stateRoot: string, launchId: string, storage: NativeClaudeAttachStorageOptions) =>
-    readNativeClaudeAttachRouteForLaunch(stateRoot, launchId, {}, storage),
-  rearmRoute: (stateRoot: string, seed: NativeClaudeAttachSeed, input: NativeClaudeAttachRouteInput,
-    storage: NativeClaudeAttachStorageOptions, expectSlot?: NativeCliWindowsClaudeSlotCheck) =>
-    rearmNativeClaudeAttachRoutePreservingWindowsDaemonInbox(stateRoot, seed, input,
-      expectSlot === undefined ? {} : { beforeStaging: expectSlot }, storage),
-});
-
-/**
- * #911/#912 Windows: the hosted route every daemon-restore Windows route answers
- * (fresh, attached saved slot, and resumed saved slot). `windowsManaged` lets the
- * manager tell an ordinary owned Windows route from every other route;
- * `windowsDaemonInbox` is the exact stored candidate of an ATTACHED saved slot
- * for its own provider UUID (lexical only: never a process, peer, or readiness
- * proof); `publish` accepts the manager's freshly authenticated candidate as its
- * optional fifth argument. Structural, so it stays assignable to
- * {@link NativeClaudeHostedRoute} with or without those shared typings.
- */
-type WindowsManagedHostedRoute = NativeClaudeHostedRoute & {
-  readonly windowsManaged: true;
-  readonly windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox;
-  readonly publish: (conversationId: string, transcriptPath?: string,
-    inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string,
-    windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox) => Promise<boolean>;
-};
-
-/** An own-data copy of exactly the three candidate fields, or `undefined` for anything else. */
-function copyWindowsDaemonInboxCandidate(value: unknown): NativeClaudeAttachWindowsDaemonInbox | undefined {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const read = (key: string): unknown => {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
-  };
-  const sessionId = read("sessionId");
-  const endpoint = read("endpoint");
-  const hookToken = read("hookToken");
-  if (typeof sessionId !== "string" || typeof endpoint !== "string" || typeof hookToken !== "string") return undefined;
-  return { sessionId, endpoint, hookToken };
-}
-
-/**
- * One fixed refusal of a fresh Windows managed route (`claudeDaemonRestore`);
- * `reason` is always a fixed phrase, never a path, id, or credential.
- */
-function refuseFreshWindowsClaudeRoute(reason: string): Error {
-  return refuse(`the managed Windows Claude attach route could not be established, so this fresh launch is refused rather than started without it: ${reason}`);
-}
-
-/**
- * The one refusal of a daemon-restore Windows managed route: a FRESH launch keeps
- * its fixed redacted diagnostic; an exact saved-slot resume (validation, lane
- * checks, initial publication) reaches the owner as the typed
- * `managed-route-unavailable` restore failure, never a generic error.
- */
-function refuseWindowsManagedClaudeRoute(resumeConversationId: string | undefined, reason: string): Error {
-  return resumeConversationId === undefined
-    ? refuseFreshWindowsClaudeRoute(reason)
-    : new NativeClaudeDaemonRestoreError("managed-route-unavailable");
-}
-
-/** The canonical file of a direct native Windows Claude image (never a `.cmd`/`.bat` shim). */
-const WINDOWS_DIRECT_NATIVE_IMAGE = /\.exe$/iu;
+export type {
+  WindowsClaudeAttachRouteStore as NativeCliWindowsClaudeAttachRouteStore,
+  WindowsClaudeSlotCheck as NativeCliWindowsClaudeSlotCheck,
+} from "./native-windows-claude-managed-route";
 
 /** The descriptor field that marks a #912 Windows marked descriptor (looked up by name only, never through a getter or a proxy trap). */
 const WINDOWS_MARKED_DESCRIPTOR_FIELD = "windowsClaudeAttachRouteStaging";
@@ -1097,42 +961,6 @@ export function fenceUnsupportedWindowsMarkedDescriptor(descriptor: unknown): Na
     return UNAUTHENTICATED_FENCE;
   }
   return UNMARKED_FENCE;
-}
-
-/**
- * An EMPTY plain environment record: a non-array object whose prototype is
- * exactly `Object.prototype` or `null` (never a `Map`, a class instance, or an
- * object inheriting marker properties) and that has no own property at all,
- * symbols included. Never throws.
- */
-function isEmptyLaneEnvironment(value: unknown): boolean {
-  try {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-    const prototype: unknown = Object.getPrototypeOf(value);
-    return (prototype === Object.prototype || prototype === null) && Reflect.ownKeys(value).length === 0;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The store-derived seed path of `launchId` under `stateRoot`, but only when the
- * closed Windows carrier accepts it byte for byte; otherwise `undefined`.
- */
-function carriedWindowsClaudeAttachSeedPath(
-  store: NativeCliWindowsClaudeAttachRouteStore,
-  stateRoot: string,
-  launchId: string,
-): string | undefined {
-  let seedPath: unknown;
-  try {
-    seedPath = store.seedPath(stateRoot, launchId);
-  } catch {
-    return undefined;
-  }
-  if (typeof seedPath !== "string") return undefined;
-  const carrier = resolveNativeClaudeAttachRouteCarrier({ platform: "win32", attachRouteSeedPath: seedPath });
-  return carrier.carrier === "ready" && carrier.seedPath === seedPath ? seedPath : undefined;
 }
 
 /**
@@ -2349,27 +2177,13 @@ export function createNativeCliLauncher(
   if (options.windowsClaudeAgentJob !== undefined && typeof options.windowsClaudeAgentJob !== "function") {
     throw refuse("the Windows Claude agent job reader launcher option must be a function or absent");
   }
-  const readWindowsAgentJob = options.windowsClaudeAgentJob ?? readWindowsClaudeAgentJob;
-  const storeSeam: unknown = options.windowsClaudeAttachRouteStore;
-  if (storeSeam !== undefined && (storeSeam === null || typeof storeSeam !== "object"
-    || typeof (storeSeam as { seedPath?: unknown }).seedPath !== "function"
-    || typeof (storeSeam as { createSeed?: unknown }).createSeed !== "function"
-    || typeof (storeSeam as { writeRoute?: unknown }).writeRoute !== "function")) {
-    throw refuse("the Windows Claude attach-route store launcher option must provide seedPath, createSeed, and writeRoute functions or be absent");
-  }
-  for (const member of ["readSeed", "readRoute", "rearmRoute"]) {
-    const value: unknown = storeSeam === undefined ? undefined : (storeSeam as Record<string, unknown>)[member];
-    if (value !== undefined && typeof value !== "function") {
-      throw refuse("the Windows Claude attach-route store saved-slot reads and rearm must be functions or absent");
-    }
-  }
-  const windowsAttachRouteStore = options.windowsClaudeAttachRouteStore ?? WINDOWS_CLAUDE_ATTACH_ROUTE_STORE;
-  // #911/#912 Windows: the storage opt-in of the fresh managed route (see
-  // `claudeDaemonRestore`): the repository's Windows permission policy, created
-  // once and only when such a route is actually staged.
-  let freshWindowsRouteStorage: NativeClaudeAttachStorageOptions | undefined;
-  const freshWindowsStorage = (): NativeClaudeAttachStorageOptions =>
-    freshWindowsRouteStorage ??= Object.freeze({ windowsPermissions: createPeerStatePermissionPolicy({ platform: "win32" }) });
+  // #911/#912 Windows: the one owner of this launcher's managed routes (see
+  // `claudeDaemonRestore`), from admission to the initial publication.
+  const windowsManagedRoutes = createWindowsClaudeManagedRoutes({
+    store: options.windowsClaudeAttachRouteStore,
+    readAgentJob: options.windowsClaudeAgentJob ?? readWindowsClaudeAgentJob,
+    restoreFailure: (reason) => new NativeClaudeDaemonRestoreError(reason),
+  });
   const launchAttempt = async (
     backend: NativeCliBackend,
     request: NativeCliLaunchRequest,
@@ -2652,8 +2466,6 @@ export function createNativeCliLauncher(
         return undefined;
       }
     };
-    const sameWindowsRestoreIdentity = (a: WindowsExecutableIdentity, b: WindowsExecutableIdentity): boolean =>
-      a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
     const claudeManagedRoutingRequested = backend === "claude" && CLAUDE_INBOX_PROVABLE_PLATFORMS.includes(platform)
       && (request.claudeAttachRouting !== undefined || options.claudeDaemonRestore === true);
     const claudeInventoryEligible = claudeManagedRoutingRequested && await isClaudeInventoryTarget();
@@ -2890,496 +2702,83 @@ export function createNativeCliLauncher(
 
     // #911/#912 Windows: the managed route of a daemon-restore launcher (see
     // `NativeCliLauncherOptions.claudeDaemonRestore`), carried by the ordinary
-    // owned launch. Admitted only for a Claude request with the manager's attach
-    // routing on the plain default target whose canonical file is a direct
-    // native `.exe`; a wrapper, a shim, and a saved `launchId` WITHOUT an exact
-    // resume keep their unchanged path. A FRESH request gets a new seed. An exact
-    // resume reopens its saved slot: a live exact job is attached here, with no
-    // lane staged; a job that is positively not live is resumed with freshly
-    // generated route-only lanes under the saved seed (or a new seed when no
-    // launch id was saved). Everything is validated and the seed settled BEFORE
-    // any lane is staged, so every lane is handed the same exact locator; from
-    // here on every shortfall refuses this launch (never an unrouted,
-    // inline-bootstrap, attach, or resume fallback). No seed or route is ever
-    // deleted here: it stays under the store's own protection.
-    let freshWindowsRoute: {
-      readonly stateRoot: string;
-      readonly slotId: string;
-      readonly seed: NativeClaudeAttachSeed;
-      readonly seedPath: string;
-      readonly storage: NativeClaudeAttachStorageOptions;
-      /** The status registration without any ordering bit the request carried. */
-      readonly status: NativeHookBootstrap;
-      readonly mcp: NativeMcpBootstrap;
-      /** The parsed Claude review bootstrap, published only when its lane ends up prepared. */
-      readonly review?: NativeReviewBootstrap;
-      /** A saved-slot resume: the exact UUID resumed with `--resume` (never a fresh `--session-id`). */
-      readonly resumeConversationId?: string;
-      /**
-       * A saved-slot resume's post-preparation recheck: throws unless no job is
-       * positively live and (with a saved launch id) the exact slot is still bound
-       * to the original seed. For a saved launch id it answers that slot's latest
-       * owner and the in-turn check its stored write carries.
-       */
-      readonly confirmNoLiveJob?: () => Promise<WindowsSavedSlotConfirmation | undefined>;
-      /** The saved route's logical owner, kept across a saved-slot resume. */
-      readonly ownerConversationId?: string;
-    } | undefined;
+    // owned launch. The route owner admits it BEFORE any lane is staged: a live
+    // saved job is answered here by the direct attach client with no lane at all,
+    // and every other admitted launch leaves a pending route whose one locator
+    // every lane is handed. From there on every shortfall refuses this launch.
+    let pendingWindowsRoute: PendingWindowsClaudeLaunch | undefined;
     if (options.claudeDaemonRestore === true && backend === "claude"
-      && platform === "win32" && request.claudeAttachRouting !== undefined
-      && isPlainDefaultTarget("claude", target, command, args, sharedEnv) && WINDOWS_DIRECT_NATIVE_IMAGE.test(file)) {
-      const routing: unknown = request.claudeAttachRouting;
-      const fields = routing !== null && typeof routing === "object" && !Array.isArray(routing)
-        ? routing as { stateRoot?: unknown; slotId?: unknown; launchId?: unknown } : undefined;
-      const savedSlot = resumeConversationId;
-      if (savedSlot !== undefined || fields?.launchId === undefined) {
-        const refuseRoute = (reason: string): Error => refuseWindowsManagedClaudeRoute(savedSlot, reason);
-        // The slot rule mirrors the store's own route-target rule, so a slot the
-        // store would refuse at publication is refused before any seed exists.
-        if (typeof fields?.stateRoot !== "string" || typeof fields.slotId !== "string" || fields.slotId.length === 0
-          || fields.slotId.length > 128 || /[\u0000-\u001f\u007f-\u009f\p{Zl}\p{Zp}]/u.test(fields.slotId)) {
-          throw refuseRoute("the attach routing must name one exact state root and roster slot");
-        }
-        if (fields.launchId !== undefined && !isNativeClaudeAttachLaunchId(fields.launchId)) {
-          throw refuseRoute("the saved route reference is not one exact launch id");
-        }
-        if (carriedWindowsClaudeAttachSeedPath(windowsAttachRouteStore, fields.stateRoot, "0".repeat(32)) === undefined) {
-          throw refuseRoute("the state root cannot carry an exact route locator");
-        }
-        if (!isValidRosterWorkspace(cwd)) throw refuseRoute("the workspace cannot be bound to a route");
-        const status = parseNativeHookBootstrap(request.nativeHook?.bootstrap);
-        if (status === undefined || status.backend !== "claude") {
-          throw refuseRoute("an explicit Claude status bootstrap is required");
-        }
-        if (mcpBootstrap === undefined || mcpBootstrap.claudeContinuity !== true || mcpServerName === undefined) {
-          throw refuseRoute("an explicit Claude MCP continuity bootstrap is required");
-        }
-        // A malformed or cross-backend review bootstrap keeps its ordinary
-        // `unavailable` lane outcome below and is simply not part of the route.
-        const review = reviewBootstrap?.backend === "claude" ? reviewBootstrap : undefined;
-        for (const other of [mcpBootstrap, ...(review === undefined ? [] : [review])]) {
-          if (other.socketPath !== status.socketPath || other.generation !== status.generation) {
-            throw refuseRoute("every bootstrap must belong to one broker endpoint and generation");
-          }
-        }
-        const { claudeStatusLineOrdering: _ordering, ...registration } = status;
-        const storage = freshWindowsStorage();
-        const stateRoot = fields.stateRoot;
-        const slotId = fields.slotId;
-        let saved: { readonly seed: NativeClaudeAttachSeed; readonly seedPath: string; readonly route: NativeClaudeAttachRoute } | undefined;
-        let confirmNoLiveJob: (() => Promise<WindowsSavedSlotConfirmation | undefined>) | undefined;
-        if (savedSlot !== undefined) {
-          const unavailable = (reason: NativeClaudeDaemonRestoreError["reason"] = "managed-route-unavailable") =>
-            new NativeClaudeDaemonRestoreError(reason);
-          // (a) A saved launch id must name the stored seed and a route bound to
-          // it for exactly this workspace, slot, and UUID: nothing else is trusted.
-          if (typeof fields.launchId === "string") {
-            saved = await readSavedWindowsSlot(stateRoot, fields.launchId, slotId, savedSlot, storage);
-            if (saved === undefined) throw unavailable();
-          }
-          // The exact slot again: the same workspace, slot, and UUID, still bound
-          // to the ORIGINAL seed (the same launch id and secret). A route the same
-          // seed was rebound to for another UUID, or anything unverifiable, refuses.
-          const original = saved;
-          let waitedForInteractive = false;
-          // #953: an opted-in restoration records the WINDOWS FINGERPRINT of the
-          // executable it admitted — device, file index, length, and change times,
-          // in the shape the Windows target proof already uses — BEFORE its first
-          // job read, so every delayed observation is compared against that image
-          // and not merely against the path. An in-place rewrite of `claude.exe`
-          // keeps the device and file index, so the length and change times are
-          // what refuse it; a same-path replacement changes the index, and a
-          // restoration whose fingerprint could not be recorded is never trusted
-          // later. Any other Windows restore — ordinary startup without the
-          // opt-in, a deliberate Retry — records and checks nothing here.
-          let admittedWindowsIdentity: WindowsExecutableIdentity | undefined;
-          const windowsImageAdmissionAttempted = request.claudeRestoreWait !== undefined;
-          if (windowsImageAdmissionAttempted) admittedWindowsIdentity = await restoreWindowsIdentity();
-          // #953: everything a delayed restoration observes must be attributed to
-          // the executable this launch admitted and to a row that is still there.
-          // A pre-read check alone cannot catch a retarget or a rewrite that
-          // happens DURING a read, so this runs on both sides of every delayed
-          // read, and again in the store's serialized in-turn fence — always
-          // re-resolving first and taking the fingerprint observation last.
-          // Ordinary starts and a deliberate Retry never reach it.
-          const requireDelayedWindowsTarget = async (signal?: AbortSignal): Promise<void> => {
-            const aborted = (): boolean => signal?.aborted === true || request.claudeRestoreWait?.signal.aborted === true;
-            if (aborted() || !await stillResolvesRestoreExecutable()) throw unavailable("inventory-unavailable");
-            const current = await restoreWindowsIdentity();
-            if (aborted() || current === undefined || !windowsImageAdmissionAttempted
-              || admittedWindowsIdentity === undefined
-              || !sameWindowsRestoreIdentity(current, admittedWindowsIdentity)) {
-              throw unavailable("inventory-unavailable");
-            }
-          };
-          const requireExactSlot = async (): Promise<NonNullable<typeof saved>> => {
-            const latest = original === undefined ? undefined
-              : await readSavedWindowsSlot(stateRoot, original.route.launchId, slotId, savedSlot, storage);
-            if (original === undefined || latest === undefined || latest.seed.secret !== original.seed.secret) throw unavailable();
-            return latest;
-          };
-          // The same check inside the store's serialized restore write, after it
-          // has loaded the prior route: an earlier queued publication that rebound
-          // the seed after the launcher's own re-read is never replaced, and a
-          // same-UUID route whose metadata the prepared write used has changed
-          // since is refused too (kept for an explicit Retry, never overwritten).
-          const expectSlotWith = (
-            matchesPreparedRoute: (route: NativeClaudeAttachRoute) => boolean,
-          ): NativeCliWindowsClaudeSlotCheck => async () => {
-            const { route } = await requireExactSlot();
-            if (!matchesPreparedRoute(route)) throw unavailable();
-            // A delayed restoration's write is fenced against the target too, in
-            // the same serialized turn the store already gives this slot.
-            if (waitedForInteractive) await requireDelayedWindowsTarget();
-          };
-          // The bounded same-profile job read, in a copy of the child environment
-          // that carries no bootstrap or route marker.
-          const inventoryEnv: NodeJS.ProcessEnv = { ...env };
-          delete inventoryEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
-          delete inventoryEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
-          delete inventoryEnv.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
-          const readJob = async (signal?: AbortSignal) => {
-            try {
-              // A recovery confirmation that names no signal of its own still
-              // belongs to this row: Quit ends it instead of leaving a late
-              // affirmative answer to authorize a route write.
-              const readSignal = signal ?? (waitedForInteractive ? request.claudeRestoreWait?.signal : undefined);
-              // #953: every read made after the wait started is re-attributed to
-              // what it observes: the exact saved slot is required again, and the
-              // configured target must still resolve to this launch's image both
-              // before the query and after it returned.
-              if (waitedForInteractive) {
-                if (original !== undefined) await requireExactSlot();
-                await requireDelayedWindowsTarget(readSignal);
-              }
-              const answer = await readWindowsAgentJob({ file, workspace: cwd, sessionId: savedSlot, env: { ...inventoryEnv },
-                ...(readSignal === undefined ? {} : { signal: readSignal }) });
-              if (waitedForInteractive) await requireDelayedWindowsTarget(readSignal);
-              return answer;
-            } catch {
-              return undefined;
-            }
-          };
-          const exactJob = (job: Awaited<ReturnType<typeof readJob>>) => job !== undefined && job !== null
-            && job.outcome === "exact-live-job" && job.sessionId === savedSlot && job.workspace === cwd
-            && job.selector?.kind === "short-id" && typeof job.selector.value === "string"
-            && CLAUDE_SHORT_JOB_ID.test(job.selector.value) && Number.isSafeInteger(job.pid) && job.pid > 0 ? job : undefined;
-          let job = await readJob();
-          // #953: the exact remembered conversation is still open in an
-          // interactive Claude session in its own remembered workspace. Only an
-          // automatic roster restoration (the owner's `claudeRestoreWait`) waits,
-          // and it runs the SAME shared bounded wait as a POSIX restore — one
-          // notice, one cadence, one bound, one cancellation. The only Windows
-          // part is the probe: this same-profile job read. Every Windows route,
-          // seed, ownership, and review proof below still runs, unchanged, on the
-          // answer the wait hands back. Without the opt-in the row keeps the
-          // answer this shape always produced: `session-not-attachable`.
-          if (job?.outcome === "exact-interactive-session") {
-            const restoreWait = request.claudeRestoreWait;
-            if (restoreWait === undefined) {
-              job = { outcome: "unavailable", reason: "session-not-attachable" };
-            } else {
-              waitedForInteractive = true;
-              job = await awaitClaudeRestoreJobClosed({
-                probe: async (probeSignal: AbortSignal): Promise<Awaited<ReturnType<typeof readWindowsAgentJob>>> => {
-                  const answer = await readJob(probeSignal);
-                  // A read that could not answer at all is unproven, never "closed".
-                  return answer ?? { outcome: "unavailable", reason: "inventory-output-failed" };
-                },
-                signal: restoreWait.signal,
-                onWaiting: restoreWait.onWaiting,
-                intervalMs: claudeRestoreWaitIntervalMs,
-                deadlineMs: claudeRestoreWaitDeadlineMs,
-                clock: claudeRestoreWaitClock,
-                sleep: claudeRestoreWaitSleep,
-              });
-            }
-          }
-          if (job?.outcome === "exact-live-job") {
-            // (b) An exact live job. Only its own protected binding may be rearmed.
-            const live = exactJob(job);
-            if (live === undefined) throw unavailable("inventory-unavailable");
-            if (saved === undefined) throw unavailable();
-            // The live daemon's hooks were staged at its own launch. A review lane
-            // that appeared or disappeared since cannot be rearmed: the prior
-            // generation's bootstrap is never re-sent, and the job is left running.
-            if ((saved.route.reviewBootstrap === undefined) !== (review === undefined)) throw unavailable();
-            const rearm = windowsAttachRouteStore.rearmRoute;
-            if (typeof rearm !== "function") throw unavailable();
-            // An explicit compatibility request keeps the existing exact-image
-            // Windows version receipt; an unsettled probe child refuses the attach.
-            let compatibility: NativeClaudeInboxCompatibilityOutcome | undefined;
-            if (claudeInboxCompatibilityRequested) {
-              // The version probe is another observation of this launch's image:
-              // a delayed restoration re-attributes it before running it.
-              if (waitedForInteractive) await requireDelayedWindowsTarget();
-              const probed = await composeWindowsClaudeInboxCompatibility({
-                file,
-                rowId: status.instanceId,
-                env: { ...inventoryEnv },
-                runnerFactory: windowsClaudeVersionRunner,
-                targetTrust: windowsClaudeTargetTrust,
-                ...(windowsClaudeVersionProbe === undefined ? {} : { probe: windowsClaudeVersionProbe }),
-              });
-              // An unsettled probe child is unknown settlement: typed, never an attach.
-              if (probed.compatibility === "unsettled") throw unavailable("inventory-cleanup-unconfirmed");
-              compatibility = probed;
-            }
-            // The same seed may have been rebound while the inventory and probe ran.
-            // Immediately before the rearm, the exact tuple is read again under the
-            // ORIGINAL seed: a route now bound to another UUID refuses with no write,
-            // and a same-UUID route lends its latest metadata to the rearm. The
-            // rearm repeats the tuple check inside its serialized turn.
-            const latest = await requireExactSlot();
-            if ((latest.route.reviewBootstrap === undefined) !== (review === undefined)) throw unavailable();
-            const previous = latest.route;
-            const bootstraps = {
-              mcpBootstrap,
-              statusBootstrap: previous.statusBootstrap.claudeStatusLineOrdering === true
-                ? { ...registration, claudeStatusLineOrdering: true as const } : registration,
-              ...(review === undefined ? {} : { reviewBootstrap: review }),
-            };
-            let rearmed: NativeClaudeAttachRouteRearmResult | undefined;
-            try {
-              rearmed = await Reflect.apply(rearm, windowsAttachRouteStore, [stateRoot, saved.seed, {
-                ...bootstraps, workspace: cwd, slotId, providerConversationId: savedSlot,
-                ownerConversationId: previous.ownerConversationId,
-                ...(previous.transcriptPath === undefined ? {} : { transcriptPath: previous.transcriptPath }),
-              }, storage, expectSlotWith((current) =>
-                current.ownerConversationId === previous.ownerConversationId
-                && current.transcriptPath === previous.transcriptPath
-                && (current.statusBootstrap.claudeStatusLineOrdering === true)
-                  === (previous.statusBootstrap.claudeStatusLineOrdering === true)
-                && (current.reviewBootstrap === undefined) === (review === undefined),
-              )]) as NativeClaudeAttachRouteRearmResult;
-            } catch {
-              rearmed = undefined;
-            }
-            if (rearmed?.status !== "published") throw unavailable();
-            // The same UUID, selector, and PID are read again BEFORE the committed
-            // route read-back, so the read-back (with its exact revision check) is the
-            // last await and a republication during this inventory query is caught.
-            const again = exactJob(await readJob());
-            if (again === undefined || again.selector.value !== live.selector.value || again.pid !== live.pid) {
-              throw unavailable("inventory-unavailable");
-            }
-            // The candidate the store preserved is the one in the route this rearm
-            // REPLACED, which may differ from the earlier read. So the committed
-            // revision is read back (same seed, exact tuple, this rearm's revision and
-            // bootstraps) and only its candidate is exposed; anything unverifiable refuses.
-            const committed = await readSavedWindowsSlot(stateRoot, saved.route.launchId, slotId, savedSlot, storage);
-            const committedRoute = committed?.route;
-            if (committed === undefined || committedRoute === undefined || committed.seed.secret !== saved.seed.secret
-              || committedRoute.revision !== rearmed.revision
-              || committedRoute.mcpBootstrap.token !== mcpBootstrap.token
-              || committedRoute.statusBootstrap.token !== registration.token
-              || committedRoute.reviewBootstrap?.token !== review?.token) {
-              throw unavailable();
-            }
-            let candidate: NativeClaudeAttachWindowsDaemonInbox | undefined;
-            if (rearmed.windowsDaemonInbox === "preserved") {
-              candidate = committedRoute.windowsDaemonInbox;
-              if (candidate === undefined || candidate.sessionId !== savedSlot) throw unavailable();
-            } else if (rearmed.windowsDaemonInbox !== "absent" || committedRoute.windowsDaemonInbox !== undefined) {
-              throw unavailable();
-            }
-            const route = makeFreshWindowsClaudeRoute({ stateRoot, slotId, seed: saved.seed, storage },
-              { providerConversationId: savedSlot, ...bootstraps }, {
-                attached: true,
-                ownerConversationId: previous.ownerConversationId,
-                ...(previous.transcriptPath === undefined ? {} : { transcriptPath: previous.transcriptPath }),
-                ...(candidate === undefined ? {} : { windowsDaemonInbox: candidate }),
-                refresh: attachedRefresh(savedSlot, live.selector.value, live.pid, inventoryEnv),
-              });
-            // The ordinary direct attach client: no wrapper, lane, or hook argv.
-            const invocation = renderNativeInvocation(file, ["attach", live.selector.value], platform,
-              options.parentEnvironment ?? process.env, { ...inventoryEnv });
-            return {
-              ...invocation,
-              cwd,
-              claudeAttachRouting: route,
-              ...(compatibility === undefined ? {} : { claudeInboxCompatibility: compatibility }),
-            };
-          }
-          // (c) Only a positive "no live job" answer resumes; anything else is unknown.
-          // This first answer authorizes preparation only; the same positive answer
-          // is required again right before the resume route is written.
-          const requireNoLiveJob = (answer: Awaited<ReturnType<typeof readJob>>): void => {
-            if (answer?.outcome !== "no-matching-live-job" || (answer.reason !== "no-entry" && answer.reason !== "exact-job-not-live")) {
-              throw unavailable(answer?.outcome === "unavailable" && answer.reason === "workspace-mismatch" ? "workspace-mismatch" : "inventory-unavailable");
-            }
-          };
-          requireNoLiveJob(job);
-          confirmNoLiveJob = async () => {
-            requireNoLiveJob(await readJob());
-            // After the final inventory and before the stored-resume write: the
-            // exact tuple must still be bound to the ORIGINAL seed; a route rebound
-            // to another UUID meanwhile refuses with no write. The latest owner of
-            // the same UUID is what the descriptor and the write carry, and the
-            // write repeats the tuple check inside its serialized turn.
-            if (original === undefined) {
-              // Even a slot this launch is arming fresh keeps its in-turn delayed
-              // target fence, so a recovery never writes from a stale image.
-              return waitedForInteractive ? { expectSlot: () => requireDelayedWindowsTarget() } : undefined;
-            }
-            const latest = await requireExactSlot();
-            const { ownerConversationId } = latest.route;
-            return {
-              ownerConversationId,
-              expectSlot: expectSlotWith((current) => current.ownerConversationId === ownerConversationId),
-            };
-          };
-        }
-        let seed: NativeClaudeAttachSeed;
-        let seedPath: string | undefined;
-        if (saved !== undefined) {
-          ({ seed, seedPath } = saved);
-        } else {
-          let created: NativeClaudeAttachSeedCreateResult | undefined;
-          try {
-            created = await windowsAttachRouteStore.createSeed(stateRoot, storage);
-          } catch {
-            created = undefined;
-          }
-          if (created?.status !== "created") throw refuseRoute("the private route seed could not be created");
-          seed = created.seed;
-          seedPath = carriedWindowsClaudeAttachSeedPath(windowsAttachRouteStore, stateRoot, created.seed.launchId);
-        }
-        if (seedPath === undefined) {
-          throw refuseRoute("the created seed cannot be carried as an exact route locator");
-        }
-        freshWindowsRoute = Object.freeze({
-          stateRoot, slotId, seed, seedPath, storage,
-          status: registration, mcp: mcpBootstrap, ...(review === undefined ? {} : { review }),
-          ...(savedSlot === undefined ? {} : { resumeConversationId: savedSlot }),
-          ...(confirmNoLiveJob === undefined ? {} : { confirmNoLiveJob }),
-          ...(saved === undefined ? {} : { ownerConversationId: saved.route.ownerConversationId }),
-        });
-      }
-    }
-    // (a) of the saved-slot reopen: the store's own typed seed and seed-bound
-    // route reads for exactly this launch id, accepted only for exactly this
-    // workspace, slot, and UUID and the carried exact locator. Anything else is
-    // `undefined` (typed unavailable at the caller).
-    async function readSavedWindowsSlot(stateRoot: string, launchId: string, slotId: string, sessionId: string,
-      storage: NativeClaudeAttachStorageOptions) {
-      const readSeed = windowsAttachRouteStore.readSeed;
-      const readRoute = windowsAttachRouteStore.readRoute;
-      if (typeof readSeed !== "function" || typeof readRoute !== "function") return undefined;
-      try {
-        const seed = await Reflect.apply(readSeed, windowsAttachRouteStore, [stateRoot, launchId, storage]) as NativeClaudeAttachSeedReadResult;
-        if (seed?.status !== "loaded" || seed.seed.launchId !== launchId) return undefined;
-        const read = await Reflect.apply(readRoute, windowsAttachRouteStore, [stateRoot, launchId, storage]) as NativeClaudeAttachRouteReadResult;
-        if (read?.status !== "loaded") return undefined;
-        const route = read.route;
-        if (route.launchId !== launchId || route.inbox !== undefined || !isNativeClaudeAttachRouteForSeed(route, seed.seed)
-          || !isNativeClaudeAttachRouteForTarget(route, { workspace: cwd, slotId, providerConversationId: sessionId })) {
-          return undefined;
-        }
-        const seedPath = carriedWindowsClaudeAttachSeedPath(windowsAttachRouteStore, stateRoot, launchId);
-        return seedPath === undefined ? undefined : { seed: seed.seed, seedPath, route };
-      } catch {
-        return undefined;
-      }
-    }
-    // One (re)publication of a daemon-restore Windows route, through the store's
-    // Windows rules for exactly this seed, canonical workspace, and slot, unfenced,
-    // never with a POSIX inbox (a Windows route has none). A freshly authenticated
-    // daemon inbox candidate (the manager's fifth `publish` argument) is written
-    // as given; the store refuses one announced for another UUID. Without one, a
-    // republication goes through the store's candidate-preserving rearm, which
-    // keeps a stored candidate only for the same workspace, slot, and UUID. The
-    // INITIAL publication of a fresh or resumed launch is a plain write, so no
-    // older candidate is ever carried into a new process.
-    async function publishWindowsManagedRoute(
-      target: { readonly stateRoot: string; readonly slotId: string; readonly seed: NativeClaudeAttachSeed;
-        readonly storage: NativeClaudeAttachStorageOptions },
-      initial: Pick<NativeClaudeAttachRouteInput, "mcpBootstrap" | "statusBootstrap" | "reviewBootstrap">,
-      providerConversationId: string,
-      facts: { readonly transcriptPath?: string; readonly ownerConversationId?: string;
-        readonly inbox?: unknown; readonly candidate?: unknown },
-      mode: "initial" | "republish",
-      expectSlot?: NativeCliWindowsClaudeSlotCheck,
-    ): Promise<boolean> {
-      if (facts.inbox !== undefined) return false;
-      const candidate = facts.candidate === undefined ? undefined : copyWindowsDaemonInboxCandidate(facts.candidate);
-      if (facts.candidate !== undefined && candidate === undefined) return false;
-      const input: NativeClaudeAttachRouteInput = {
-        ...initial, workspace: cwd, slotId: target.slotId, providerConversationId,
-        ...(facts.transcriptPath === undefined ? {} : { transcriptPath: facts.transcriptPath }),
-        ...(facts.ownerConversationId === undefined ? {} : { ownerConversationId: facts.ownerConversationId }),
-      };
-      try {
-        const rearm = windowsAttachRouteStore.rearmRoute;
-        const result = candidate !== undefined
-          ? await windowsAttachRouteStore.writeRoute(target.stateRoot, target.seed, { ...input, windowsDaemonInbox: candidate }, target.storage)
-          : mode === "republish" && typeof rearm === "function"
-            ? await Reflect.apply(rearm, windowsAttachRouteStore, [target.stateRoot, target.seed, input, target.storage]) as NativeClaudeAttachRouteRearmResult
-            : expectSlot === undefined
-              ? await windowsAttachRouteStore.writeRoute(target.stateRoot, target.seed, input, target.storage)
-              : await windowsAttachRouteStore.writeRoute(target.stateRoot, target.seed, input, target.storage, expectSlot);
-        return result?.status === "published";
-      } catch {
-        return false;
-      }
-    }
-    // The hosted route of one daemon-restore Windows launch. A fresh or resumed
-    // route is never an attachment and claims no daemon status of its own; an
-    // attached saved slot reports status only for its original UUID and only from
-    // the exact daemon PID it attached to (see `attachedRefresh`).
-    function makeFreshWindowsClaudeRoute(
-      fresh: { readonly stateRoot: string; readonly slotId: string; readonly seed: NativeClaudeAttachSeed;
-        readonly storage: NativeClaudeAttachStorageOptions },
-      initial: Pick<NativeClaudeAttachRouteInput, "providerConversationId" | "mcpBootstrap" | "statusBootstrap" | "reviewBootstrap">,
-      facts: {
-        readonly attached?: true;
-        readonly ownerConversationId?: string;
-        readonly transcriptPath?: string;
-        readonly windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox;
-        readonly refresh?: NativeClaudeHostedRoute["refresh"];
-      } = {},
-    ): WindowsManagedHostedRoute {
-      const { providerConversationId: _initialConversation, ...bootstraps } = initial;
-      return Object.freeze({
-        launchId: fresh.seed.launchId,
-        conversationId: initial.providerConversationId,
-        attached: facts.attached === true,
-        windowsManaged: true as const,
-        ...(facts.ownerConversationId === undefined ? {} : { ownerConversationId: facts.ownerConversationId }),
-        ...(facts.transcriptPath === undefined ? {} : { transcriptPath: facts.transcriptPath }),
-        ...(facts.windowsDaemonInbox === undefined ? {} : { windowsDaemonInbox: Object.freeze({ ...facts.windowsDaemonInbox }) }),
-        ...(initial.reviewBootstrap === undefined ? {} : { reviewPrepared: true as const }),
-        ...(initial.statusBootstrap.claudeStatusLineOrdering === true ? { statusLinePrepared: true as const } : {}),
-        refresh: facts.refresh ?? (async () => undefined),
-        publish: (providerConversationId: string, transcriptPath?: string,
-          inbox?: { readonly socketPath: string; readonly hookToken: string }, ownerConversationId?: string,
-          windowsDaemonInbox?: NativeClaudeAttachWindowsDaemonInbox) => publishWindowsManagedRoute(fresh, bootstraps,
-          providerConversationId, { transcriptPath, ownerConversationId, inbox, candidate: windowsDaemonInbox }, "republish"),
+      && platform === "win32" && request.claudeAttachRouting !== undefined) {
+      // No bootstrap or route marker reaches the job read, the probe, or the attach client.
+      const unmarkedEnv: NodeJS.ProcessEnv = { ...env };
+      delete unmarkedEnv[NATIVE_HOOK_BOOTSTRAP_ENV];
+      delete unmarkedEnv[NATIVE_REVIEW_HOOK_BOOTSTRAP_ENV];
+      delete unmarkedEnv.PI_REVIEW_GATE_CLAUDE_ATTACH_ROUTE;
+      const restoreWait = request.claudeRestoreWait;
+      const admission = windowsManagedRoutes.admit({
+        target: {
+          file, workspace: cwd, env: unmarkedEnv,
+          plainDefault: isPlainDefaultTarget("claude", target, command, args, sharedEnv),
+          stillResolves: stillResolvesRestoreExecutable,
+          fingerprint: restoreWindowsIdentity,
+        },
+        routing: request.claudeAttachRouting,
+        resumeConversationId,
+        statusBootstrap: request.nativeHook?.bootstrap,
+        mcpBootstrap,
+        reviewBootstrap,
+        // #953: the SAME shared bounded wait as a POSIX restore — one notice, one
+        // cadence, one bound, one cancellation. Only the probe is the route's own.
+        ...(restoreWait === undefined ? {} : {
+          restoreWait: {
+            signal: restoreWait.signal,
+            untilClosed: (probe) => awaitClaudeRestoreJobClosed({
+              probe,
+              signal: restoreWait.signal,
+              onWaiting: restoreWait.onWaiting,
+              intervalMs: claudeRestoreWaitIntervalMs,
+              deadlineMs: claudeRestoreWaitDeadlineMs,
+              clock: claudeRestoreWaitClock,
+              sleep: claudeRestoreWaitSleep,
+            }),
+          },
+        }),
+        // An explicit compatibility request keeps the existing exact-image
+        // Windows version receipt on the attach path too.
+        ...(claudeInboxCompatibilityRequested ? {
+          probeInboxCompatibility: (rowId) => composeWindowsClaudeInboxCompatibility({
+            file,
+            rowId,
+            env: { ...unmarkedEnv },
+            runnerFactory: windowsClaudeVersionRunner,
+            targetTrust: windowsClaudeTargetTrust,
+            ...(windowsClaudeVersionProbe === undefined ? {} : { probe: windowsClaudeVersionProbe }),
+          }),
+        } : {}),
       });
-    }
-    // The attached saved slot's refresh: the ordinary inventory for the ORIGINAL
-    // UUID only, answered only while it reports the same selector and daemon PID.
-    function attachedRefresh(sessionId: string, selector: string, pid: number, inventoryEnv: NodeJS.ProcessEnv): NativeClaudeHostedRoute["refresh"] {
-      return async (conversationId: string, signal: AbortSignal) => {
-        if (conversationId !== sessionId) return undefined;
-        try {
-          const current = await readWindowsAgentJob({ file, workspace: cwd, sessionId, env: inventoryEnv, signal });
-          return current.outcome === "exact-live-job" && current.sessionId === sessionId && current.workspace === cwd
-            && current.selector.value === selector && current.pid === pid ? current.providerStatus : undefined;
-        } catch {
-          return undefined;
-        }
-      };
+      const admitted = admission === undefined ? undefined : await admission;
+      if (admitted?.outcome === "attach") {
+        // The ordinary direct attach client: no wrapper, lane, or hook argv.
+        const invocation = renderNativeInvocation(file, ["attach", admitted.selector], platform,
+          options.parentEnvironment ?? process.env, { ...unmarkedEnv });
+        return {
+          ...invocation,
+          cwd,
+          claudeAttachRouting: admitted.route,
+          ...(admitted.compatibility === undefined ? {} : { claudeInboxCompatibility: admitted.compatibility }),
+        };
+      }
+      pendingWindowsRoute = admitted?.launch;
     }
 
     // The artifact parent a routed POSIX Claude launch offers its preparations
     // (exactly as before).
     const routeArtifactParent = attachRouting?.stateRoot;
-    // A fresh Windows managed route hands its lanes only the exact locator: each
+    // A pending Windows managed route hands its lanes only the exact locator: each
     // keeps its ordinary private staging (no protected root, no artifact parent).
-    const routeLaneStaging = freshWindowsRoute === undefined
+    const routeLaneStaging = pendingWindowsRoute === undefined
       ? {}
-      : { claudeAttachRouteSeedPath: freshWindowsRoute.seedPath };
+      : { claudeAttachRouteSeedPath: pendingWindowsRoute.seedPath };
 
     // Owner-supplied native status hooks. This runs only when the request
     // explicitly armed them, and only after the shared sanitizer already
@@ -3435,10 +2834,10 @@ export function createNativeCliLauncher(
             : {}),
         });
         if (nativeHook.observation === "prepared") {
-          // A fresh Windows managed route never applies a lane environment: its
-          // route-only outcome must be empty, which is checked (and refused
-          // otherwise) before the descriptor is composed.
-          if (freshWindowsRoute === undefined) applyNativeHookBootstrapEnvironment(env, nativeHook.environment, platform);
+          // A Windows managed route never applies a lane environment: its
+          // route-only outcome must be empty, which binding the lanes checks (and
+          // refuses otherwise) before the descriptor is composed.
+          if (pendingWindowsRoute === undefined) applyNativeHookBootstrapEnvironment(env, nativeHook.environment, platform);
           nativeHookInstanceId = (bootstrap as { instanceId?: unknown }).instanceId;
         }
       }
@@ -3502,7 +2901,7 @@ export function createNativeCliLauncher(
           nativeReview = { review: "unavailable", backend, reason: "artifact-staging-failed" };
         }
       }
-      if (nativeReview.review === "prepared" && nativeReview.route === "claude-plugin-dir" && freshWindowsRoute === undefined) {
+      if (nativeReview.review === "prepared" && nativeReview.route === "claude-plugin-dir" && pendingWindowsRoute === undefined) {
         // The same single-spelling, Windows-safe helper the observer marker uses:
         // any other casing of this name is dropped first, so the child resolves
         // exactly one canonical entry — this launch's own. An owned Codex marker is
@@ -3676,38 +3075,17 @@ export function createNativeCliLauncher(
         // artifacts roll back below) instead of starting a competing Claude beside it.
         // A managed saved-slot resume reports it as the typed unknown-settlement
         // restore failure; every other launch keeps its existing refusal.
-        if (freshWindowsRoute?.resumeConversationId !== undefined) throw new NativeClaudeDaemonRestoreError("inventory-cleanup-unconfirmed");
+        if (pendingWindowsRoute?.resumes === true) throw new NativeClaudeDaemonRestoreError("inventory-cleanup-unconfirmed");
         throw refuse("the Windows Claude version probe could not settle its exact child, so this launch attempt is refused rather than started beside it");
       }
-      // #911/#912 Windows fresh managed route: the observer and the MCP relay must
-      // both be prepared route-only (no inline marker, no bootstrap record, the
-      // relay placed on the Claude TUI), and a prepared review lane must carry no
-      // inline marker either. Anything else refuses here, where the failure path
-      // below releases every lease this launch was handed; the route-marked
-      // argv is never launched without its route. The fresh UUID becomes the
-      // launch's own `--session-id` and the initial route's conversation.
-      let freshWindowsUuid: string | undefined;
-      if (freshWindowsRoute !== undefined) {
-        const resumeId = freshWindowsRoute.resumeConversationId;
-        if (nativeHook === undefined || nativeHook.observation !== "prepared" || !isEmptyLaneEnvironment(nativeHook.environment)) {
-          throw refuseWindowsManagedClaudeRoute(resumeId, "the status hooks could not be prepared with the route locator");
-        }
-        if (preparedMcp === undefined || preparedMcp.backend !== "claude" || preparedMcp.route !== "claude-mcp-config"
-          || preparedMcp.placement !== "claude-tui" || preparedMcp.lease.bootstrapFile !== undefined) {
-          throw refuseWindowsManagedClaudeRoute(resumeId, "the MCP relay could not be prepared with the route locator");
-        }
-        if (nativeReview !== undefined && nativeReview.review === "prepared"
-          && (nativeReview.route !== "claude-plugin-dir" || !isEmptyLaneEnvironment(nativeReview.environment))) {
-          throw refuseWindowsManagedClaudeRoute(resumeId, "the review lane could not be prepared with the route locator");
-        }
-        // A saved-slot resume keeps its exact `--resume <UUID>`; only a fresh
-        // launch is given a new `--session-id`.
-        if (freshWindowsRoute.resumeConversationId !== undefined) {
-          freshWindowsUuid = freshWindowsRoute.resumeConversationId;
-        } else {
-          freshWindowsUuid = randomUUID();
-          restoreArgs = ["--session-id", freshWindowsUuid];
-        }
+      // #911/#912 Windows managed route: the prepared lanes must all be route-only.
+      // Anything else refuses here, where the failure path below releases every
+      // lease this launch was handed; the route-marked argv is never launched
+      // without its route. A saved-slot resume keeps its exact `--resume <UUID>`;
+      // a fresh launch starts as the conversation its route was bound to.
+      const boundWindowsRoute = pendingWindowsRoute?.bindLanes({ hook: nativeHook, mcp: preparedMcp, review: nativeReview });
+      if (boundWindowsRoute !== undefined && pendingWindowsRoute?.resumes === false) {
+        restoreArgs = ["--session-id", boundWindowsRoute.conversationId];
       }
       // #953: a delayed restoration confirms the saved binding before its saved
       // owner is carried into a newly armed route.
@@ -3840,40 +3218,13 @@ export function createNativeCliLauncher(
         await dropPreparedReview("artifact-staging-failed");
         invocation = render(composeArgv(false));
       }
-      // #911/#912 Windows fresh managed route: the argv is final and rendered, so
-      // the exact initial route is published now, before the descriptor exists
-      // for any caller. Its status ordering bit and review presence follow what
-      // the final descriptor actually carries (a review lane dropped above for
-      // the argument budget or a render refusal is not part of the route). A
-      // refused publication refuses the launch; nothing is retried or unrouted.
-      if (freshWindowsRoute !== undefined && freshWindowsUuid !== undefined) {
-        const hook = nativeHook?.observation === "prepared" ? nativeHook : undefined;
-        const review = freshWindowsRoute.review !== undefined && nativeReview !== undefined && nativeReview.review === "prepared"
-          ? freshWindowsRoute.review : undefined;
-        const bootstraps = {
-          statusBootstrap: hook?.claudeStatusLinePrepared === true
-            ? { ...freshWindowsRoute.status, claudeStatusLineOrdering: true as const }
-            : freshWindowsRoute.status,
-          mcpBootstrap: freshWindowsRoute.mcp,
-          ...(review === undefined ? {} : { reviewBootstrap: review }),
-        };
-        // A saved-slot resume re-reads the inventory after all preparation: only a
-        // second positive "no live job" authorizes the write and the descriptor
-        // (a refusal here releases every staged lease through the failure path).
-        // With a saved launch id it also re-reads the exact slot, whose latest
-        // owner the descriptor and the write both carry.
-        const confirmed = freshWindowsRoute.confirmNoLiveJob === undefined ? undefined : await freshWindowsRoute.confirmNoLiveJob();
-        const owner = confirmed === undefined ? freshWindowsRoute.ownerConversationId : confirmed.ownerConversationId;
-        const route = makeFreshWindowsClaudeRoute(freshWindowsRoute, { providerConversationId: freshWindowsUuid, ...bootstraps },
-          owner === undefined ? {} : { ownerConversationId: owner });
-        // A plain write: the initial route carries only this host's current
-        // bootstraps, never a candidate or bootstrap of an earlier process. A
-        // saved launch id's write repeats the exact-slot check inside its turn.
-        if (!await publishWindowsManagedRoute(freshWindowsRoute, bootstraps, freshWindowsUuid,
-          owner === undefined ? {} : { ownerConversationId: owner }, "initial", confirmed?.expectSlot)) {
-          throw refuseWindowsManagedClaudeRoute(freshWindowsRoute.resumeConversationId, "the initial route could not be published");
-        }
-        claudeHostedRoute = route;
+      // #911/#912 Windows managed route: the argv is final and rendered, so the
+      // exact initial route is published now, before the descriptor exists for any
+      // caller. A review lane dropped above for the argument budget or a render
+      // refusal is not part of it. A refused publication refuses the launch, and
+      // the failure path releases every staged lease.
+      if (boundWindowsRoute !== undefined) {
+        claudeHostedRoute = await boundWindowsRoute.publish({ reviewCarried: nativeReview?.review === "prepared" });
       }
       // #911: the Codex startup catalog, staged last, after the callback receipt
       // is known and before the caller can spawn anything: only into the lease of

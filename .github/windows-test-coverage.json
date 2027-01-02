@@ -3110,6 +3110,13 @@
       "reason": "The renamed lane guard case runs on Windows; it lists and calls the managed tools in process and starts no executor.",
       "invocations": [{ "job": "ci.yml#windows-shell", "filter": ["^guarded Start, Add, Inspect, Continue, Steer, Interrupt, ForceMerge, and MarkClean and lane-fenced Watch and Models are offered; an action outside the scope stays unavailable$"] }]
     },
+    "tests/contract-route.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Managed Claude route transaction.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/boundary-mcp.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Native MCP scope and revocation.",

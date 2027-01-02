@@ -196,7 +196,6 @@ import {
   matchesKey,
   parseKey,
   truncateToWidth,
-  TUI_KEYBINDINGS,
   visibleWidth,
 } from "pi-session-host-tui";
 import { resolve } from "node:path";
@@ -364,6 +363,18 @@ import type {
   SidebarSavedRow,
 } from "./sidebar-saved-types";
 import { sanitizeBounded, sanitizeCellText } from "./sidebar-text";
+import {
+  SettingsNoticeReader,
+  markerSuffixLength,
+  settingsNoticeReaderBindingClaims,
+  wrapSettingsNoticeLines as wrapNoticeLines,
+  type SettingsNotice as ReviewSettingsNotice,
+  type SettingsNoticeAnchor,
+  type SettingsNoticeReaderSuspension,
+  type SettingsPaneFrame,
+  type SidebarReviewSettingsPresentation,
+} from "./sidebar-settings-notice-reader";
+export type { SidebarReviewSettingsPresentation } from "./sidebar-settings-notice-reader";
 
 export type { SidebarNativeCliTarget } from "./sidebar-dto-fields";
 export type { SidebarFieldFactoryOptions, SidebarFieldFactoryResult } from "./sidebar-form-field";
@@ -1036,12 +1047,6 @@ interface ReviewSettingsComponent {
   readonly disclosure?: string;
 }
 
-/** One bounded notice the shared settings transaction reported. */
-interface ReviewSettingsNotice {
-  readonly text: string;
-  readonly type: "info" | "warning" | "error";
-}
-
 /**
  * Ephemeral UI state of ONE open of the LOCAL review settings (#653). It holds
  * only the current screen, the pending text edit, and bounded notices — never
@@ -1146,7 +1151,7 @@ interface ReviewSettingsLeave {
   readonly notices: ReviewSettingsNotice[];
   readonly formError: string | undefined;
   /** The suspended notice reader (position included), if one was open. */
-  readonly reader: SettingsNoticeReader | undefined;
+  readonly reader: SettingsNoticeReaderSuspension | undefined;
   /** The confirmation screen's id once the shared confirm opened it. */
   screenId: number | undefined;
   /**
@@ -1175,13 +1180,6 @@ interface ReviewSettingsCandidate {
   written: boolean;
   /** True when this frame shows the screen's mandatory disclosure (or the screen has none). */
   readonly disclosed: boolean;
-}
-
-/** The drawn review-settings frame Main pairs with its writer receipt. */
-export interface SidebarReviewSettingsPresentation {
-  readonly renderToken: number;
-  readonly cols: number;
-  readonly rows: number;
 }
 
 /**
@@ -1473,14 +1471,6 @@ function assertPaneDimension(value: number, max: number, label: "cols" | "rows")
   }
 }
 
-function markerSuffixLength(value: string, marker: string): number {
-  const limit = Math.min(value.length, marker.length - 1);
-  for (let length = limit; length > 0; length -= 1) {
-    if (value.endsWith(marker.slice(0, length))) return length;
-  }
-  return 0;
-}
-
 export class SidebarController {
   private toggleKey: string;
   private toggleLabel: string;
@@ -1517,48 +1507,8 @@ export class SidebarController {
   private readonly reviewSettingsHeldActions = createMenuActionFence();
   /** Result notice carried back to the Settings submenu (never a value). */
   private settingsReturnNotice: ReviewSettingsNotice | undefined;
-  /**
-   * The read-only reader of the settings notice the last complete render had
-   * to clip (#653). It holds no action authority: while it is open neither the
-   * screen nor its field is drawn, and no key it consumes reaches them.
-   */
-  private noticeReader: SettingsNoticeReader | undefined;
-  /** The clipped notice the last complete settings render offered to read whole. */
-  private noticeReaderOffer: SettingsNoticeAnchor | undefined;
-  /** The reader key whose press opened or closed the reader, until its release or a fresh press. */
-  private noticeReaderKeyClaim: string | undefined;
-  /** Rows of notice text the last reader frame showed: its page size. */
-  private noticeReaderPage = 1;
-  /**
-   * The pane the reader just returned to: until Main's writer acknowledges a
-   * complete frame of it, every key event (and any paste begun meanwhile) is consumed; after
-   * that only fresh presses act, and a repeat only of a key freshly pressed on
-   * the presented pane, so no key pressed or held in the reader acts there.
-   */
-  private noticeReaderReturn: (SettingsNoticeAnchor & {
-    /**
-     * The exact notice reader a declined left-bar leave restored (#723): it is
-     * fenced like a returned pane until Main has written a frame of it.
-     */
-    reader?: SettingsNoticeReader;
-    /** Main's writer acknowledged a complete frame of the returned pane. */
-    presented: boolean;
-    /**
-     * Main's writer acknowledged only the returned pane's too-small fallback,
-     * which advertises Escape: a fresh Escape may cancel; nothing else acts.
-     */
-    cancelOnly: boolean;
-    /**
-     * The latest complete frame of the returned pane, offered to Main for its
-     * writer receipt (the screen candidate's own token when there is one).
-     * A return-only token is never a confirmation candidate.
-     */
-    frame: (SidebarReviewSettingsPresentation & { signature: string; drawn: boolean; cancelOnly: boolean }) | undefined;
-    /** Keys freshly pressed on the re-presented pane: only their repeats pass. */
-    freshKeys: Set<string>;
-    /** A bracketed paste begun before the pane was presented again: discarded to its end. */
-    discardingPaste: boolean;
-  }) | undefined;
+  /** The one private owner of the settings reader and its return fence. */
+  private readonly settingsNoticeReader: SettingsNoticeReader;
   /** Clock for the bounded human consent window only; never used for IO. */
   private readonly now: () => number;
   /**
@@ -1625,11 +1575,7 @@ export class SidebarController {
     const previous = this.formKindValue;
     this.formKindValue = next;
     // A notice reader belongs to the pane that offered it.
-    if (previous !== next) {
-      this.noticeReader = undefined;
-      this.noticeReaderOffer = undefined;
-      this.noticeReaderReturn = undefined;
-    }
+    if (previous !== next) this.settingsNoticeReader.reset();
     if (previous === "review-settings" && next !== "review-settings") this.abortReviewSettings();
     if (previous === "host-resources" && next !== "host-resources") {
       if (this.hostResourcesTransaction) {
@@ -1775,6 +1721,31 @@ export class SidebarController {
     this.themePane = this.createThemePane();
     this.onAction = options.onAction;
     this.onInvalidate = options.onInvalidate;
+    this.settingsNoticeReader = new SettingsNoticeReader({
+      anchor: (owner) => this.currentNoticeAnchor(owner),
+      hostKeys: () => ({ toggleKey: this.toggleKey, returnToMainKey: this.returnToMainKey, toggleLabel: this.toggleLabel }),
+      keyEventType: (data, key) => hostKeyEventType(data, key),
+      keyClaims: (owner, packet) => this.settingsNoticeReaderKeyClaims(owner, packet),
+      currentCandidateToken: () => this.reviewSettingsCandidate?.token,
+      nextRenderToken: () => this.reviewSettingsTokenSequence++,
+      cover: (owner) => this.coverSettingsNoticeReader(owner),
+      uncover: (owner) => this.uncoverSettingsNoticeReader(owner),
+      cancelReturn: (owner) => this.cancelReturnedSettingsPane(owner),
+      invalidate: () => this.onInvalidate?.(),
+      claimReturnChord: () => this.claimReturnToMainChord(),
+      claimEscape: () => { this.formEscapeClaimed = true; },
+      consumeFormEscapeClaim: (data) => this.consumeFormEscapeClaim(data),
+      consumeClaimedReturnChord: (data) => this.consumeClaimedReturnChord(data),
+      handleReservedToggle: (data, beforeToggle) => this.handleReservedToggle(data, beforeToggle),
+      paint: (role) => this.paint(role),
+      renderTooSmall: (cols, rows) => this.renderTooSmall(cols, rows),
+      paste: {
+        snapshot: () => ({ active: this.formPasteActive, carry: this.formPasteCarry }),
+        route: (data) => this.routeBracketedPaste(data),
+        unblockLoneEscape: (data) => this.unblockLoneEscape(data),
+        clearCarry: () => { this.formPasteCarry = ""; },
+      },
+    });
     this._visible = options.initialVisible ?? true;
     this.workspaceBasePath = resolve(options.workspaceBasePath ?? "/");
     this.createTextField = options.createTextField;
@@ -3674,9 +3645,7 @@ export class SidebarController {
     if (this.formKind !== "theme") this.themePane.forgetDisplay();
     // Only a complete review-settings render may keep its drawn frame (#653),
     // and only a complete settings render that clipped a notice offers its reader.
-    this.noticeReaderOffer = undefined;
-    // Only this render, if complete, may offer the returned pane's frame for a receipt.
-    if (this.noticeReaderReturn?.frame !== undefined) this.noticeReaderReturn.frame.drawn = false;
+    this.settingsNoticeReader.beginFrame();
     const previousReviewSettings = this.reviewSettingsCandidate;
     this.reviewSettingsCandidate = undefined;
     this.reviewSettingsScreenDisplay = undefined;
@@ -3710,7 +3679,7 @@ export class SidebarController {
       // selector: it never keeps the keyboard behind the fallback (#493).
       this.invalidateFormPanePresentations();
       this.newSession.unshowable();
-      return this.offerNoticeReaderReturnFallback(this.renderTooSmall(cols, rows), cols, rows);
+      return this.settingsNoticeReader.offerReturnFallback(this.renderTooSmall(cols, rows), cols, rows);
     }
     if (this.peerConsentConfirmationActive || this.peerRepairConfirmationActive) {
       // Wide hostConfirmation slot: the security-sensitive consent and
@@ -3724,7 +3693,7 @@ export class SidebarController {
     if (this.formKind === "host-resources") {
       this.invalidateFormPanePresentations();
       return this.hostResourcesTransaction
-        ? this.offerNoticeReaderReturnFallback(
+        ? this.settingsNoticeReader.offerReturnFallback(
           this.renderReviewSettingsPane(cols, rows, previousReviewSettings), cols, rows,
         )
         : this.renderHostResourcesPane(cols, rows);
@@ -3751,7 +3720,7 @@ export class SidebarController {
     }
     if (this.formKind === "settings") {
       this.invalidateFormPanePresentations();
-      return this.offerNoticeReaderReturnFallback(this.renderSettingsMenuPane(cols, rows), cols, rows);
+      return this.settingsNoticeReader.offerReturnFallback(this.renderSettingsMenuPane(cols, rows), cols, rows);
     }
     if (this.formKind === "theme") {
       this.invalidateFormPanePresentations();
@@ -3759,7 +3728,7 @@ export class SidebarController {
     }
     if (this.formKind === "review-settings") {
       this.invalidateFormPanePresentations();
-      return this.offerNoticeReaderReturnFallback(this.renderReviewSettingsPane(cols, rows, previousReviewSettings), cols, rows);
+      return this.settingsNoticeReader.offerReturnFallback(this.renderReviewSettingsPane(cols, rows, previousReviewSettings), cols, rows);
     }
     if (this.formKind === "edit") {
       this.invalidateCreateFormPresentation();
@@ -5259,13 +5228,13 @@ export class SidebarController {
   }
 
   private handleSettingsMenuInput(data: string): void {
-    if (this.activeNoticeReader("settings") !== undefined) {
-      this.handleNoticeReaderInput(data, () => this.closeSettingsMenu());
+    if (this.settingsNoticeReader.isActive("settings")) {
+      this.settingsNoticeReader.handleInput(data, () => this.closeSettingsMenu());
       return;
     }
     // Back from the reader, a paste begun before the menu is drawn again is
     // discarded (before a lone Escape could drop a carried opener).
-    if (this.discardPasteBeforeReturn(data, "settings")) return;
+    if (this.settingsNoticeReader.discardPasteBeforeReturn(data, "settings")) return;
     // No text target: a pasted body can never open a settings pane.
     this.unblockLoneEscape(data);
     if (this.routeBracketedPaste(data)) return;
@@ -5274,11 +5243,11 @@ export class SidebarController {
     if (this.handleReservedToggle(data, () => this.closeSettingsMenu())) return;
     // Back from the reader, the menu acts only once drawn again and never on
     // a key held from the reader.
-    if (this.consumeNoticeReaderReturn(data, "settings")) return;
+    if (this.settingsNoticeReader.consumeReturn(data, "settings")) return;
     // The advertised reader key of a clipped result notice opens its reader
     // (before the inert return chord, which is the last-resort reader key).
-    if (this.consumeNoticeReaderKeyClaim(data)) return;
-    if (this.openNoticeReaderFromKey(data, "settings")) return;
+    if (this.settingsNoticeReader.consumeKeyClaim(data)) return;
+    if (this.settingsNoticeReader.openFromKey(data, "settings")) return;
     const returnEvent = hostKeyEventType(data, this.returnToMainKey);
     if (returnEvent !== undefined) {
       if (returnEvent === "press") this.claimReturnToMainChord();
@@ -5631,7 +5600,7 @@ export class SidebarController {
       // own anchor can neither clear nor consume it. Any return fence is
       // rebuilt for the restored view, never carried over: it may still name
       // a screen the operator has since navigated away from.
-      reader: this.activeNoticeReader("review-settings"),
+      reader: this.settingsNoticeReader.suspend("review-settings"),
       screenId: undefined,
       accepted: false,
     };
@@ -5640,9 +5609,6 @@ export class SidebarController {
     session.text = undefined;
     session.noticesSinceScreen = [];
     this.formError = undefined;
-    this.noticeReader = undefined;
-    this.noticeReaderOffer = undefined;
-    this.noticeReaderReturn = undefined;
     this.reviewSettingsPointer = undefined;
     this.reviewSettingsCandidate = undefined;
     this.reviewSettingsScreenDisplay = undefined;
@@ -5671,7 +5637,10 @@ export class SidebarController {
    * so the closing pane settles it as a cancel.
    */
   private restoreReviewSettingsLeave(session: ReviewSettingsSession, leave: ReviewSettingsLeave, mode: "view" | "close"): void {
-    if (session.leave !== leave) return;
+    if (session.leave !== leave) {
+      this.settingsNoticeReader.discard(leave.reader);
+      return;
+    }
     session.leave = undefined;
     leave.accepted = false;
     session.screen = leave.screen;
@@ -5684,21 +5653,9 @@ export class SidebarController {
     // The restored view must be written again before it authorizes anything.
     this.reviewSettingsViewRevision += 1;
     if (mode === "view" && this.reviewSettingsSession === session && !session.closed) {
-      this.noticeReaderOffer = undefined;
-      this.noticeReader = leave.reader;
-      // A fresh return fence for exactly the view now restored (its reader,
-      // if one was open, shares that anchor).
-      const fenceKey = this.currentNoticeAnchor("review-settings")?.key;
-      this.noticeReaderReturn = fenceKey === undefined ? undefined : {
-          owner: "review-settings",
-          key: fenceKey,
-          ...(leave.reader === undefined ? {} : { reader: leave.reader }),
-          presented: false,
-          cancelOnly: false,
-          frame: undefined,
-          freshKeys: new Set(),
-          discardingPaste: this.formPasteActive || this.formPasteCarry.length > 0,
-        };
+      this.settingsNoticeReader.restore("review-settings", leave.reader);
+    } else {
+      this.settingsNoticeReader.discard(leave.reader);
     }
     if (this.reviewSettingsSession === session) this.onInvalidate?.();
   }
@@ -5726,7 +5683,10 @@ export class SidebarController {
    * returned to the suspended screen or edit, fenced as on a No.
    */
   private finishReviewSettingsLeave(session: ReviewSettingsSession, leave: ReviewSettingsLeave, yes: boolean): void {
-    if (session.leave !== leave) return;
+    if (session.leave !== leave) {
+      this.settingsNoticeReader.discard(leave.reader);
+      return;
+    }
     const accepted = yes && leave.accepted;
     const current = accepted && !session.closed && this.reviewSettingsSession === session
       && this._visible && this._focus === "form" && this.formKind === "review-settings";
@@ -5993,32 +5953,25 @@ export class SidebarController {
     // Without a screen candidate, a complete frame of the pane the notice
     // reader returned to may still be captured: its receipt only unlocks that
     // pane's input fence and never authorizes a confirming or saving action.
-    if (candidate === undefined) return this.drawnNoticeReaderReturnPresentation();
+    if (candidate === undefined) return this.settingsNoticeReader.returnPresentation();
     return Object.freeze({ renderToken: candidate.token, cols: candidate.cols, rows: candidate.rows });
   }
 
   /** True while this token is still the renderer's current complete review-settings frame. */
   isReviewSettingsRenderCurrent(renderToken: number): boolean {
     return this.reviewSettingsCandidate?.token === renderToken
-      || this.drawnNoticeReaderReturnPresentation()?.renderToken === renderToken;
+      || this.settingsNoticeReader.returnPresentation()?.renderToken === renderToken;
   }
 
   /** Main's actual-writer receipt for the exact review-settings frame it captured. */
   settleReviewSettingsRender(renderToken: number): boolean {
     const candidate = this.reviewSettingsCandidate;
-    const returned = this.drawnNoticeReaderReturnPresentation();
+    const returned = this.settingsNoticeReader.returnPresentation();
     if (candidate?.token !== renderToken && returned?.renderToken !== renderToken) return false;
-    if (candidate !== undefined && candidate.token === renderToken) {
-      candidate.written = true;
-    }
-    const fence = this.noticeReaderReturn;
-    if (fence !== undefined && returned?.renderToken === renderToken) {
-      // The returned pane is on screen: its input fence opens (per key). A
-      // written too-small fallback opens only its advertised Escape.
-      fence.cancelOnly = fence.frame?.cancelOnly === true;
-      fence.presented = !fence.cancelOnly;
-      fence.frame = undefined;
-    }
+    if (candidate !== undefined && candidate.token === renderToken) candidate.written = true;
+    // A returned pane's receipt opens only its input fence; it never becomes a
+    // screen confirmation or save candidate.
+    this.settingsNoticeReader.settleReturn(renderToken);
     return true;
   }
 
@@ -6031,13 +5984,7 @@ export class SidebarController {
     this.reviewSettingsWheelBurst = undefined;
     // The reader cue is no longer known to be on screen, and a pane the reader
     // returned to must be presented again.
-    this.noticeReaderOffer = undefined;
-    if (this.noticeReaderReturn !== undefined) {
-      this.noticeReaderReturn.presented = false;
-      this.noticeReaderReturn.cancelOnly = false;
-      this.noticeReaderReturn.frame = undefined;
-      this.noticeReaderReturn.freshKeys.clear();
-    }
+    this.settingsNoticeReader.invalidate();
   }
 
   /**
@@ -6051,24 +5998,24 @@ export class SidebarController {
       else this.returnToSettingsMenu();
       return true;
     }
-    if (this.activeNoticeReader("review-settings") !== undefined) {
+    if (this.settingsNoticeReader.isActive("review-settings")) {
       // The reader owns every key while it is open: nothing reaches the
       // screen or the field, and none of its keys is a settings action.
-      this.handleNoticeReaderInput(data, () => { this.formKind = undefined; });
+      this.settingsNoticeReader.handleInput(data, () => { this.formKind = undefined; });
       return true;
     }
     if (session.text !== undefined && this.formField !== undefined) {
       // Back from the reader, a paste begun before the field is drawn again is
       // discarded; the field acts only once drawn again and never on a key
       // held from the reader; a later paste keeps its own opaque route.
-      if (this.discardPasteBeforeReturn(data, "review-settings")) return true;
+      if (this.settingsNoticeReader.discardPasteBeforeReturn(data, "review-settings")) return true;
       if (!this.formPasteActive && !(this.formPasteCarry + data).includes(BRACKETED_PASTE_START)
-        && this.consumeNoticeReaderReturn(data, "review-settings")) return true;
+        && this.settingsNoticeReader.consumeReturn(data, "review-settings")) return true;
       if (!this.formPasteActive && this.formPasteCarry.length === 0 && !data.includes(BRACKETED_PASTE_START)) {
         // The advertised reader key of a clipped notice opens the reader; a
         // pasted chord stays text.
-        if (this.consumeNoticeReaderKeyClaim(data)) return true;
-        if (this.openNoticeReaderFromKey(data, "review-settings")) return true;
+        if (this.settingsNoticeReader.consumeKeyClaim(data)) return true;
+        if (this.settingsNoticeReader.openFromKey(data, "review-settings")) return true;
       }
       // A typed field is finished (submit) or cancelled before Ctrl+S: the
       // save chord is inert while it is open, and a pasted chord stays text.
@@ -6097,43 +6044,16 @@ export class SidebarController {
     return { owner, key: screen === undefined ? `${session.id}:between:${session.screenSequence}` : `${session.id}:screen:${screen.id}` };
   }
 
-  /** The open reader, only while its anchor is still the pane's current one. */
-  private activeNoticeReader(owner: SettingsNoticeAnchor["owner"]): SettingsNoticeReader | undefined {
-    const reader = this.noticeReader;
-    if (reader === undefined || reader.owner !== owner) return undefined;
-    const anchor = this.currentNoticeAnchor(owner);
-    if (anchor === undefined || anchor.key !== reader.key) {
-      this.noticeReader = undefined;
-      return undefined;
-    }
-    return reader;
-  }
-
-  /**
-   * The reader key the pane advertises: the first candidate that no host
-   * chord, no configured `tui.*` binding of the open, no Save, Confirm, or
-   * Cancel, no field submit/cancel binding, and no open field's own effective
-   * clear or external-editor binding claims, so taking it never shadows a
-   * configured action. The Settings submenu's own keys are fixed and use
-   * none of the candidates. When every candidate is claimed, the configured
-   * return-to-Main chord — reserved and inert in every settings pane — is the
-   * reader key, and only while a drawn reader offer advertises it.
-   */
-  private noticeReaderKey(owner: SettingsNoticeAnchor["owner"]): string {
+  /** Whether the open session or shared field claims one reader candidate. */
+  private settingsNoticeReaderKeyClaims(owner: SettingsNoticeAnchor["owner"], packet: string): boolean {
     const session = owner === "review-settings" ? this.reviewSettingsSession : undefined;
     const editing = session?.text !== undefined && this.formField !== undefined;
-    for (const candidate of SETTINGS_NOTICE_READER_KEYS) {
-      const packet = candidate.packet;
-      if (hostKeyEventType(packet, this.toggleKey) !== undefined || hostKeyEventType(packet, this.returnToMainKey) !== undefined) continue;
-      if (session !== undefined) {
-        if (session.matchesConfirm(packet) || session.matchesCancel(packet) || matchesKey(packet, "ctrl+s")) continue;
-        if (reviewSettingsBindingClaims(session.keybindings.manager, packet)) continue;
-      }
-      if (editing && (this.formMatchesSubmit(packet) || this.formMatchesCancel(packet)
-        || this.formFieldClaimsClearOrExternalEditor(packet))) continue;
-      return candidate.key;
+    if (session !== undefined) {
+      if (session.matchesConfirm(packet) || session.matchesCancel(packet) || matchesKey(packet, "ctrl+s")) return true;
+      if (settingsNoticeReaderBindingClaims(session.keybindings.manager, packet)) return true;
     }
-    return this.returnToMainKey;
+    return editing && (this.formMatchesSubmit(packet) || this.formMatchesCancel(packet)
+      || this.formFieldClaimsClearOrExternalEditor(packet));
   }
 
   /** The open field's own clear/external-editor claim on a packet; a failing check claims it. */
@@ -6147,375 +6067,48 @@ export class SidebarController {
     }
   }
 
-  /** Consume the held reader key's repeat/release after it opened or closed the reader. */
-  private consumeNoticeReaderKeyClaim(data: string): boolean {
-    const claimed = this.noticeReaderKeyClaim;
-    if (claimed === undefined) return false;
-    const event = hostKeyEventType(data, claimed);
-    if (event === undefined) return false;
-    if (event === "repeat") return true;
-    this.noticeReaderKeyClaim = undefined;
-    return event === "release";
-  }
-
-  /**
-   * A fresh press of the advertised reader key while the last complete render
-   * offered THIS anchor's clipped notice opens the reader. Anything else is
-   * left to the pane exactly as before.
-   */
-  private openNoticeReaderFromKey(data: string, owner: SettingsNoticeAnchor["owner"]): boolean {
-    const offer = this.noticeReaderOffer;
-    if (offer === undefined || offer.owner !== owner) return false;
-    const key = this.noticeReaderKey(owner);
-    if (hostKeyEventType(data, key) !== "press") return false;
-    const anchor = this.currentNoticeAnchor(owner);
-    if (anchor === undefined || anchor.key !== offer.key) return false;
-    this.noticeReaderKeyClaim = key;
-    if (key === this.returnToMainKey) this.claimReturnToMainChord();
-    this.noticeReader = { owner, key: anchor.key, notice: undefined, offset: 0 };
-    this.noticeReaderOffer = undefined;
-    // A held list press cannot survive the pane being covered (#723).
+  /** Cover the anchor and revoke the old screen or menu authority. */
+  private coverSettingsNoticeReader(owner: SettingsNoticeAnchor["owner"]): void {
     this.reviewSettingsPointer = undefined;
-    // The covered screen's drawn frame no longer stands: returning needs a
-    // fresh, written frame before any confirm or save.
     this.reviewSettingsCandidate = undefined;
     this.reviewSettingsScreenDisplay = undefined;
     if (owner === "review-settings") this.reviewSettingsViewRevision += 1;
     else this.settingsDisplay = undefined;
     this.onInvalidate?.();
-    return true;
   }
 
-  /** Leave the reader for the pane it covered (which must be drawn and written afresh). */
-  private closeNoticeReader(): void {
-    const reader = this.noticeReader;
-    this.noticeReader = undefined;
-    // The pane the reader covered is redrawn from scratch: a held list press
-    // of the covered frame is retired with it (#723).
+  /** Uncover the anchor and revoke the covered view's old authority. */
+  private uncoverSettingsNoticeReader(owner: SettingsNoticeAnchor["owner"] | undefined): void {
     this.reviewSettingsPointer = undefined;
-    if (reader !== undefined) {
-      this.noticeReaderReturn = {
-        owner: reader.owner,
-        key: reader.key,
-        presented: false,
-        cancelOnly: false,
-        frame: undefined,
-        freshKeys: new Set(),
-        // A possible paste opener begun inside the reader stays opaque across Back.
-        discardingPaste: this.formPasteActive || this.formPasteCarry.length > 0,
-      };
-    }
-    if (reader?.owner === "review-settings") this.reviewSettingsViewRevision += 1;
+    if (owner === "review-settings") this.reviewSettingsViewRevision += 1;
     this.onInvalidate?.();
   }
 
-  /**
-   * The returned pane's latest complete frame while it is still the current
-   * render and anchor; only Main's writer receipt for it unlocks Back.
-   */
-  private drawnNoticeReaderReturnPresentation(): SidebarReviewSettingsPresentation | undefined {
-    const fence = this.noticeReaderReturn;
-    const frame = fence?.frame;
-    if (fence === undefined || frame === undefined || !frame.drawn || this.currentNoticeAnchor(fence.owner)?.key !== fence.key) return undefined;
-    return Object.freeze({ renderToken: frame.renderToken, cols: frame.cols, rows: frame.rows });
-  }
-
-  /**
-   * Records a complete render of the pane the reader returned to, for Main's
-   * writer receipt: the screen candidate's own token when this render made
-   * one, the same token for an identical redraw, otherwise a new token.
-   */
-  private markNoticeReaderReturnDrawn(
-    owner: SettingsNoticeAnchor["owner"],
-    cols: number,
-    rows: number,
-    lines: readonly string[],
-    cancelOnly = false,
-  ): void {
-    const fence = this.noticeReaderReturn;
-    if (fence === undefined || fence.owner !== owner || this.currentNoticeAnchor(owner)?.key !== fence.key) return;
-    // Already acknowledged for this kind of frame: nothing changes.
-    if (cancelOnly ? fence.cancelOnly : fence.presented) return;
-    // A different kind of frame is on its way: until Main writes it, the pane
-    // is fenced again (a written pane that became too small loses its keys;
-    // a written fallback that became complete gains them only on receipt).
-    fence.presented = false;
-    fence.cancelOnly = false;
-    fence.freshKeys.clear();
-    const signature = lines.join("\n");
-    const previous = fence.frame;
-    const sameFrame = previous !== undefined && previous.cols === cols && previous.rows === rows
-      && previous.signature === signature && previous.cancelOnly === cancelOnly;
-    // A fallback never shares a screen candidate's token.
-    const renderToken = (cancelOnly ? undefined : this.reviewSettingsCandidate?.token)
-      ?? (sameFrame ? previous.renderToken : this.reviewSettingsTokenSequence++);
-    fence.frame = { renderToken, cols, rows, signature, drawn: true, cancelOnly };
-  }
-
-  /**
-   * A too-small frame of the pane the notice reader returned to advertises
-   * Escape and is offered for a cancel-only writer receipt, so shrinking the
-   * pane while reading never leaves the settings without a way back. It is
-   * never a confirmation candidate and unlocks no other key or paste.
-   */
-  private offerNoticeReaderReturnFallback(frame: SettingsPaneFrame, cols: number, rows: number): SettingsPaneFrame {
-    const fence = this.noticeReaderReturn;
-    if (frame.tooSmall !== true || fence === undefined
-      || (this.noticeReader !== undefined && this.noticeReader !== fence.reader)
-      || this.currentNoticeAnchor(fence.owner)?.key !== fence.key) return frame;
-    const hint = "esc back";
-    if (rows >= 2 && cols >= visibleWidth(hint)) frame.lines[1] = wrapRow(hint, cols, this.paint("hint"));
-    else if (cols >= visibleWidth(`too small | ${hint}`)) frame.lines[0] = wrapRow(`too small | ${hint}`, cols, this.paint("hint"));
-    else return frame;
-    this.markNoticeReaderReturnDrawn(fence.owner, cols, rows, frame.lines, true);
-    return frame;
-  }
-
-
-  /**
-   * Fences the pane the reader returned to (#653). Before that pane is drawn
-   * again, every key event except a host chord is consumed: the terminal may
-   * still show the reader, so nothing may submit, confirm, save, cancel, or
-   * edit from it. Afterwards each key is fenced on its own: a release is
-   * consumed, and a repeat passes only for a key freshly pressed on the
-   * presented pane, so a key held from the reader (a held Enter) never acts,
-   * whatever else is pressed meanwhile. Bracketed paste is handled by
-   * {@link discardPasteBeforeReturn} and the pane's own opaque paste route.
-   */
-  private consumeNoticeReaderReturn(data: string, owner: SettingsNoticeAnchor["owner"]): boolean {
-    const fence = this.noticeReaderReturn;
-    if (fence === undefined) return false;
-    if (fence.owner !== owner || this.currentNoticeAnchor(owner)?.key !== fence.key) {
-      this.noticeReaderReturn = undefined;
-      return false;
-    }
-    // A reader a declined leave restored (#723) is fenced like a returned pane.
-    const restoredReader = fence.reader !== undefined && this.noticeReader === fence.reader;
-    if (hostKeyEventType(data, this.toggleKey) !== undefined) return false;
-    const returnEvent = hostKeyEventType(data, this.returnToMainKey);
-    if (returnEvent !== undefined) {
-      if (!restoredReader) return false;
-      if (!fence.presented && returnEvent === "press") this.claimReturnToMainChord();
-    }
-    if (!fence.presented) {
-      // A lone Escape consumed here was a whole key: it never joins the next one.
-      if (this.formPasteCarry === "\x1b") this.formPasteCarry = "";
-      if (fence.cancelOnly && !isKeyRepeat(data) && !isKeyRelease(data) && matchesKey(data, "escape")) {
-        // The written too-small fallback advertised Escape: it cancels the
-        // returned pane exactly as Escape would there, and nothing else acts.
-        this.formEscapeClaimed = true;
-        const session = this.reviewSettingsSession;
-        if (restoredReader) {
-          // The fallback stands in for the reader: Escape leaves only it.
-          this.closeNoticeReader();
-        } else if (owner === "settings") {
-          this.closeSettingsMenu();
-          this._focus = "sidebar";
-          this.onInvalidate?.();
-        } else if (session?.text !== undefined) {
-          this.settleReviewSettingsText(undefined);
-        } else if (session?.screen !== undefined) {
-          this.formError = undefined;
-          session.screen.settle(undefined);
-        } else if (this.formKind === "host-resources" && this.hostResourcesTransaction) {
-          this.dismissHostResourcesPane();
-        } else {
-          this.returnToSettingsMenu();
-        }
-      }
-      return true;
-    }
-    const key = parseKey(data);
-    if (isKeyRelease(data)) {
-      if (key !== undefined) fence.freshKeys.delete(key);
-      return true;
-    }
-    if (isKeyRepeat(data)) return key === undefined || !fence.freshKeys.has(key);
-    if (key !== undefined) fence.freshKeys.add(key);
-    return false;
-  }
-
-  /**
-   * Discards a bracketed paste begun before the pane the reader returned to
-   * was presented again, to the end of that paste: its body never reaches a
-   * field or screen the operator could not see.
-   */
-  private discardPasteBeforeReturn(data: string, owner: SettingsNoticeAnchor["owner"]): boolean {
-    const fence = this.noticeReaderReturn;
-    if (fence === undefined || fence.owner !== owner || this.currentNoticeAnchor(owner)?.key !== fence.key) return false;
-    if (fence.presented && !fence.discardingPaste) return false;
-    if ((fence.presented || fence.cancelOnly) && !this.formPasteActive && this.formPasteCarry === "\x1b" && data === "\x1b") {
-      // Two separate Escape bytes cannot continue a bracketed paste opener:
-      // the second is an ordinary Escape on the presented pane.
-      this.formPasteCarry = "";
-      fence.discardingPaste = false;
-      return false;
-    }
-    if (fence.cancelOnly && !this.formPasteActive && this.formPasteCarry.length === 0 && data === "\x1b") {
-      // On the written fallback, which advertises Escape, a lone Escape is
-      // that Escape (any paste it might begin follows the ordinary route).
-      return false;
-    }
-    // A partial opener (even a lone ESC prefix) is retained by the paste
-    // parser across the redraw; one that turns out not to be a paste is
-    // cleared there, and the next genuine key takes the normal route.
-    const combined = this.formPasteCarry + data;
-    const pasting = this.formPasteActive || this.formPasteCarry.length > 0
-      || combined.includes(BRACKETED_PASTE_START) || markerSuffixLength(combined, BRACKETED_PASTE_START) > 0;
-    if (!pasting && !fence.discardingPaste) return false;
-    const owned = this.routeBracketedPaste(data);
-    fence.discardingPaste = this.formPasteActive || this.formPasteCarry.length > 0;
-    return owned || fence.discardingPaste;
-  }
-
-  /**
-   * The reader's keys: up/down and page up/down (or space) move through the
-   * notice, home/end jump; a fresh Escape or reader key returns. Every other
-   * key — Enter, Ctrl+S, Confirm, Cancel, a pasted body, a held repeat — is
-   * consumed and does nothing. Host chords keep their usual meaning.
-   */
-  private handleNoticeReaderInput(data: string, beforeToggle: () => void): void {
-    const reader = this.noticeReader;
-    if (reader === undefined) return;
-    // A reader a declined left-bar leave restored (#723) takes no key or paste
-    // until Main has written a frame of it.
-    const restored = this.noticeReaderReturn?.reader === reader;
-    if (restored && this.discardPasteBeforeReturn(data, reader.owner)) return;
-    this.unblockLoneEscape(data);
-    if (this.routeBracketedPaste(data)) return;
-    if (this.consumeFormEscapeClaim(data)) return;
-    if (this.consumeClaimedReturnChord(data)) return;
-    if (this.consumeNoticeReaderKeyClaim(data)) return;
-    if (this.handleReservedToggle(data, beforeToggle)) return;
-    if (restored && this.consumeNoticeReaderReturn(data, reader.owner)) return;
-    const key = this.noticeReaderKey(reader.owner);
-    if (hostKeyEventType(data, key) === "press") {
-      this.noticeReaderKeyClaim = key;
-      if (key === this.returnToMainKey) this.claimReturnToMainChord();
-      this.closeNoticeReader();
+  /** Cancel the ordinary pane represented by a written cancel-only return. */
+  private cancelReturnedSettingsPane(owner: SettingsNoticeAnchor["owner"]): void {
+    if (owner === "settings") {
+      this.closeSettingsMenu();
+      this._focus = "sidebar";
+      this.onInvalidate?.();
       return;
     }
-    const returnEvent = hostKeyEventType(data, this.returnToMainKey);
-    if (returnEvent !== undefined) {
-      if (returnEvent === "press") this.claimReturnToMainChord();
-      return;
+    const session = this.reviewSettingsSession;
+    if (session?.text !== undefined) {
+      this.settleReviewSettingsText(undefined);
+    } else if (session?.screen !== undefined) {
+      this.formError = undefined;
+      session.screen.settle(undefined);
+    } else if (this.formKind === "host-resources" && this.hostResourcesTransaction) {
+      this.dismissHostResourcesPane();
+    } else {
+      this.returnToSettingsMenu();
     }
-    if (isKeyRelease(data)) return;
-    const fresh = !isKeyRepeat(data);
-    if (matchesKey(data, "escape")) {
-      if (fresh) {
-        // Claimed so its held repeat/release cannot then leave the screen.
-        this.formEscapeClaimed = true;
-        // A lone Escape may also be the first chunk of a paste opener: that
-        // ambiguity is carried across Back until the next chunk resolves it.
-        this.closeNoticeReader();
-      }
-      return;
-    }
-    const step = matchesKey(data, "up") ? -1
-      : matchesKey(data, "down") ? 1
-        : matchesKey(data, "pageUp") ? -Infinity
-          : matchesKey(data, "pageDown") || matchesKey(data, "space") ? Infinity
-            : matchesKey(data, "home") ? -Number.MAX_SAFE_INTEGER
-              : matchesKey(data, "end") ? Number.MAX_SAFE_INTEGER
-                : 0;
-    if (step === 0) return;
-    // A page is the rows the last reader frame showed (clamped when drawn).
-    const page = Math.max(1, this.noticeReaderPage);
-    const delta = step === -Infinity ? -page : step === Infinity ? page : step;
-    reader.offset = Math.max(0, reader.offset + delta);
-    this.onInvalidate?.();
-  }
-
-  /**
-   * The reader frame: the anchor's ONE current notice, wrapped whole and
-   * paged, with its position and keys. It draws no list, field, or caret, and
-   * leaves no candidate, so nothing it shows can authorize an action.
-   */
-  private renderNoticeReader(
-    reader: SettingsNoticeReader,
-    header: string,
-    notice: { readonly notice: ReviewSettingsNotice; readonly disclosure: boolean },
-    cols: number,
-    rows: number,
-  ): SettingsPaneFrame {
-    // A different current notice (not a redraw of the same one) starts at its top.
-    if (reader.notice?.text !== notice.notice.text || reader.notice.type !== notice.notice.type) {
-      reader.notice = notice.notice;
-      reader.offset = 0;
-    }
-    const key = this.noticeReaderKey(reader.owner);
-    const prefix = notice.disclosure || notice.notice.type === "info" ? "" : "! ";
-    const wrapped = wrapNoticeLines(`${prefix}${notice.notice.text}`, cols);
-    // The full footer, or — only when it would leave no row of text — a
-    // compact one that still names scrolling, the position, and Escape.
-    const footerFor = (first: number, last: number, compact: boolean): string[] | undefined => {
-      const position = `lines ${first}-${last} of ${wrapped.length}`;
-      return wrapHintLines(compact
-        ? ["up/down scroll", "pgup/pgdn page", "esc back", position]
-        : [
-          `${this.toggleLabel} toggle`,
-          "up/down pgup/pgdn scroll",
-          `esc or ${key} back`,
-          position,
-          notice.disclosure ? "read only: answer on the screen" : "read only",
-        ], cols);
-    };
-    // Measure the footer at its widest position text, then page the notice.
-    let compact = false;
-    let widest = footerFor(wrapped.length, wrapped.length, compact);
-    if (widest === undefined || widest.length > rows - 2) {
-      compact = true;
-      widest = footerFor(wrapped.length, wrapped.length, compact);
-    }
-    if (widest === undefined || visibleWidth(header) > cols) return this.renderTooSmall(cols, rows);
-    const page = rows - 1 - widest.length;
-    if (page < 1) return this.renderTooSmall(cols, rows);
-    this.noticeReaderPage = page;
-    reader.offset = Math.min(reader.offset, Math.max(0, wrapped.length - page));
-    const shown = wrapped.slice(reader.offset, reader.offset + page);
-    const footerLines = footerFor(reader.offset + 1, reader.offset + shown.length, compact) ?? widest;
-    const role = notice.disclosure ? undefined : notice.notice.type === "info" ? "secondary" : "error";
-    const lines: string[] = [wrapRow(header, cols, this.paint("header"))];
-    for (const line of shown) lines.push(role === undefined ? wrapRow(line, cols) : wrapRow(line, cols, this.paint(role)));
-    lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
-    for (const line of footerLines.slice(0, Math.max(0, rows - lines.length))) lines.push(wrapRow(line, cols, this.paint("hint")));
-    // A restored reader's frame is offered for the return fence's receipt (#723).
-    if (this.noticeReaderReturn?.reader === reader) this.markNoticeReaderReturnDrawn(reader.owner, cols, rows, lines);
-    return { lines };
-  }
-
-  /**
-   * A notice clipped to `budget` rows: whole when it fits; otherwise its
-   * leading rows ending with the reader cue that names the key showing it
-   * whole — on the last row when the pane is wide enough, else on its own
-   * rows. Returns undefined when not even the cue fits.
-   */
-  private clippedNoticeLines(
-    wrapped: readonly string[],
-    cols: number,
-    budget: number,
-    key: string,
-    suffix = "",
-  ): { lines: string[]; clipped: boolean } | undefined {
-    if (wrapped.length <= budget) return { lines: [...wrapped], clipped: false };
-    if (budget < 1) return undefined;
-    const cueText = `... ${key} read all${suffix}`;
-    const room = cols - visibleWidth(cueText) - 1;
-    if (room >= SETTINGS_NOTICE_CUE_MIN_TEXT) {
-      const kept = wrapped.slice(0, budget);
-      kept[budget - 1] = `${truncateToWidth(kept[budget - 1] ?? "", room, "")} ${cueText}`;
-      return { lines: kept, clipped: true };
-    }
-    const cue = wrapHintLines([cueText], cols);
-    if (cue === undefined || cue.length > budget) return undefined;
-    return { lines: [...wrapped.slice(0, budget - cue.length), ...cue], clipped: true };
   }
 
   private handleReviewSettingsScreenInput(session: ReviewSettingsSession, data: string): void {
     // Back from the reader, a paste begun before the screen is drawn again is
     // discarded (before a lone Escape could drop a carried opener).
-    if (this.discardPasteBeforeReturn(data, "review-settings")) return;
+    if (this.settingsNoticeReader.discardPasteBeforeReturn(data, "review-settings")) return;
     this.unblockLoneEscape(data);
     if (this.routeBracketedPaste(data)) {
       // A pasted body is opaque: it never saves, closes, toggles, or confirms.
@@ -6535,11 +6128,11 @@ export class SidebarController {
     })) return;
     // Back from the reader, the screen acts only once drawn again and never
     // on a key held from the reader.
-    if (this.consumeNoticeReaderReturn(data, "review-settings")) return;
+    if (this.settingsNoticeReader.consumeReturn(data, "review-settings")) return;
     // The advertised reader key of a clipped notice opens the read-only reader
     // (before the inert return chord, which is the last-resort reader key).
-    if (this.consumeNoticeReaderKeyClaim(data)) return;
-    if (this.openNoticeReaderFromKey(data, "review-settings")) return;
+    if (this.settingsNoticeReader.consumeKeyClaim(data)) return;
+    if (this.settingsNoticeReader.openFromKey(data, "review-settings")) return;
     const returnEvent = hostKeyEventType(data, this.returnToMainKey);
     if (returnEvent !== undefined) {
       if (returnEvent === "press") this.claimReturnToMainChord();
@@ -6696,23 +6289,26 @@ export class SidebarController {
       screen.disclosureClipped = true;
       screen.disclosureOverflow = screen.disclosure !== undefined;
     }
-    const reader = this.activeNoticeReader("review-settings");
     const text = session.text;
     if (text !== undefined && this.formField !== undefined) {
-      if (reader !== undefined) {
-        const picked = this.reviewSettingsTextNotice(session, text).picked;
-        if (picked !== undefined) return this.renderNoticeReader(reader, header, { notice: picked, disclosure: false }, cols, rows);
-        this.noticeReader = undefined;
-      }
+      const picked = this.reviewSettingsTextNotice(session, text).picked;
+      const readerFrame = this.settingsNoticeReader.renderActive(
+        "review-settings",
+        header,
+        picked === undefined ? undefined : { notice: picked, disclosure: false },
+        cols,
+        rows,
+      );
+      if (readerFrame !== undefined) return readerFrame;
       return this.renderReviewSettingsTextPane(session, text, header, cols, rows);
     }
     const paneError: ReviewSettingsNotice[] = this.formError === undefined ? [] : [{ text: this.formError, type: "error" }];
     let slot: ReviewSettingsSlot | undefined = this.reviewSettingsSlot(session, screen, paneError);
-    if (reader !== undefined) {
-      if (slot !== undefined) return this.renderNoticeReader(reader, header, slot, cols, rows);
-      this.noticeReader = undefined;
-    }
-    const readerKey = this.noticeReaderKey("review-settings");
+    const readerFrame = this.settingsNoticeReader.renderActive(
+      "review-settings", header, slot, cols, rows,
+    );
+    if (readerFrame !== undefined) return readerFrame;
+    const readerKey = this.settingsNoticeReader.key("review-settings");
     const footerFor = (overflow: boolean): string[] | undefined => wrapHintLines(
       hostResources
         ? this.hostResourcesPickerActive
@@ -6748,7 +6344,7 @@ export class SidebarController {
         // renders completely in: when both fit, nothing is clipped and the
         // screen's list takes every remaining row.
         if (area >= 2 && slot !== undefined && !slot.whole) {
-          const wholeRows = area - this.reviewSettingsNoticeWrapped(slot.notice, cols).length;
+          const wholeRows = area - this.settingsNoticeReader.wrapNotice(slot.notice, cols).length;
           if (wholeRows >= 1) {
             const trial = session.keybindings.run(() => screen.component.render(cols, wholeRows));
             if (trial.length <= wholeRows) rendered = trial;
@@ -6759,7 +6355,7 @@ export class SidebarController {
           // row: its reader cue) whenever the area has two; the screen keeps the rest.
           const reserved = area < 2 || slot === undefined || slot.whole
             ? 0
-            : this.reviewSettingsNoticeFit(slot.notice, cols, Math.max(1, Math.floor(area / 2)), readerKey).lines.length;
+            : this.settingsNoticeReader.fitNotice(slot.notice, cols, Math.max(1, Math.floor(area / 2)), readerKey).lines.length;
           const maxRows = Math.max(0, area - reserved);
           rendered = session.keybindings.run(() => screen.component.render(cols, maxRows));
         }
@@ -6790,7 +6386,7 @@ export class SidebarController {
       if (slot?.disclosure !== true || !drawable) return this.renderTooSmall(cols, rows);
       const overflow = this.renderReviewSettingsDisclosureOverflow(header, wholeLines, footerFor(true), readerKey, cols, rows);
       if (!overflow.drawn) return this.renderTooSmall(cols, rows);
-      this.markNoticeReaderReturnDrawn("review-settings", cols, rows, overflow.lines);
+      this.settingsNoticeReader.markReturnDrawn("review-settings", cols, rows, overflow.lines);
       return { lines: overflow.lines };
     }
     let noticeLines: string[] = [];
@@ -6798,10 +6394,10 @@ export class SidebarController {
     if (slot !== undefined && slot.whole) {
       noticeLines = wholeLines;
     } else if (slot !== undefined) {
-      const fit = this.reviewSettingsNoticeFit(slot.notice, cols, rows - fixed, readerKey);
+      const fit = this.settingsNoticeReader.fitNotice(slot.notice, cols, rows - fixed, readerKey);
       noticeLines = fit.lines;
-      if (fit.clipped) this.noticeReaderOffer = this.currentNoticeAnchor("review-settings");
-      if (fit.cueInChrome) drawnHeader = this.noticeReaderChrome(header, footerLines, readerKey, cols);
+      if (fit.clipped) this.settingsNoticeReader.offerCurrent("review-settings");
+      if (fit.cueInChrome) drawnHeader = this.settingsNoticeReader.chrome(header, footerLines, readerKey, cols);
     }
     const lines: string[] = [wrapRow(drawnHeader, cols, this.paint("header"))];
     const noticeRole = slot?.disclosure === true ? undefined : slot?.notice.type === "info" ? "secondary" : "error";
@@ -6847,7 +6443,7 @@ export class SidebarController {
         });
       }
     }
-    this.markNoticeReaderReturnDrawn("review-settings", cols, rows, lines);
+    this.settingsNoticeReader.markReturnDrawn("review-settings", cols, rows, lines);
     return { lines };
   }
 
@@ -6877,7 +6473,7 @@ export class SidebarController {
     } else {
       // Even a disclosure that would just fit alone must say why no choice is
       // drawn: the cue then shares (and clips) its last row.
-      const fit = this.clippedNoticeLines(wholeLines.length <= budget ? [...wholeLines, ""] : wholeLines, cols, budget, readerKey, "; enlarge the pane to answer");
+      const fit = this.settingsNoticeReader.clipNoticeLines(wholeLines.length <= budget ? [...wholeLines, ""] : wholeLines, cols, budget, readerKey, "; enlarge the pane to answer");
       if (fit?.clipped === true) {
         noticeLines = fit.lines;
       } else {
@@ -6886,65 +6482,15 @@ export class SidebarController {
         const resize = enlarge !== undefined && enlarge.length < budget ? enlarge : ["resize to answer"];
         if (resize.length > budget || resize.some((line) => visibleWidth(line) > cols)) return { ...this.renderTooSmall(cols, rows), drawn: false };
         noticeLines = [...wholeLines.slice(0, budget - resize.length), ...resize];
-        drawnHeader = this.noticeReaderChrome(header, footerLines, readerKey, cols);
+        drawnHeader = this.settingsNoticeReader.chrome(header, footerLines, readerKey, cols);
       }
-      this.noticeReaderOffer = this.currentNoticeAnchor("review-settings");
+      this.settingsNoticeReader.offerCurrent("review-settings");
     }
     const lines: string[] = [wrapRow(drawnHeader, cols, this.paint("header"))];
     for (const line of noticeLines) lines.push(wrapRow(line, cols));
     lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
     for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
     return { lines, drawn: true };
-  }
-
-  /**
-   * The selected notice within `budget` rows: whole when it fits; otherwise
-   * its leading rows and the reader cue (`clipped`), so the advertised key
-   * shows it whole. When the cue cannot take a notice row (no row is left, or
-   * it is too wide), as many leading rows as fit and `cueInChrome`: the cue
-   * then joins the pane's header or footer instead of taking a menu or field
-   * row (see {@link noticeReaderChrome}).
-   */
-  private reviewSettingsNoticeFit(
-    notice: ReviewSettingsNotice,
-    cols: number,
-    budget: number,
-    readerKey: string,
-  ): { lines: string[]; clipped: boolean; cueInChrome?: boolean } {
-    const rowsLeft = Math.max(0, budget);
-    const wrapped = this.reviewSettingsNoticeWrapped(notice, cols);
-    if (wrapped.length <= rowsLeft) return { lines: wrapped, clipped: false };
-    const fit = rowsLeft >= 1 ? this.clippedNoticeLines(wrapped, cols, rowsLeft, readerKey) : undefined;
-    if (fit !== undefined) return fit;
-    return { lines: wrapped.slice(0, rowsLeft), clipped: true, cueInChrome: true };
-  }
-
-  /**
-   * The reader cue in existing chrome, never in a menu or field row: appended
-   * to the pane header when it fits there (the returned header), otherwise to
-   * the footer's last row, or in place of that row as a last resort.
-   */
-  private noticeReaderChrome(header: string, footer: string[], key: string, cols: number): string {
-    let cue = `${key} read all`;
-    if (visibleWidth(cue) > cols) {
-      // The same key, abbreviated: nothing about which key matches changes.
-      const compact = key.replace(/ctrl\+/g, "C-").replace(/shift\+/g, "S-").replace(/alt\+/g, "A-").replace(/super\+/g, "Win-")
-        .replace(/pageUp$/, "PgUp").replace(/pageDown$/, "PgDn");
-      cue = `${compact} read all`;
-    }
-    const title = `${header.trimEnd()} | ${cue} `;
-    if (visibleWidth(title) <= cols) return title;
-    const last = footer.length - 1;
-    if (last >= 0) {
-      const combined = `${footer[last]} | ${cue}`;
-      footer[last] = visibleWidth(combined) <= cols ? combined : cue;
-    }
-    return header;
-  }
-
-  /** A selected (non-disclosure) notice wrapped whole to the pane width. */
-  private reviewSettingsNoticeWrapped(notice: ReviewSettingsNotice, cols: number): string[] {
-    return wrapNoticeLines(`${notice.type === "info" ? "" : "! "}${notice.text}`, cols);
   }
 
   /**
@@ -7001,11 +6547,11 @@ export class SidebarController {
     ], cols);
     if (footerLines === undefined) return this.renderTooSmall(cols, rows);
     const { picked, fieldOwned } = this.reviewSettingsTextNotice(session, text);
-    const readerKey = this.noticeReaderKey("review-settings");
+    const readerKey = this.settingsNoticeReader.key("review-settings");
     // The field keeps its minimum three rows; the notice gets the rest.
     const fit = picked === undefined
       ? undefined
-      : this.reviewSettingsNoticeFit(picked, cols, rows - 1 - titleLines.length - footerLines.length - 3, readerKey);
+      : this.settingsNoticeReader.fitNotice(picked, cols, rows - 1 - titleLines.length - footerLines.length - 3, readerKey);
     const noticeLines = fit?.lines ?? [];
     const fieldRows = rows - 1 - titleLines.length - noticeLines.length - footerLines.length;
     if (fieldRows < 3) return this.renderTooSmall(cols, rows);
@@ -7013,8 +6559,8 @@ export class SidebarController {
     if (!frame.cursor.visible || frame.lines.length === 0) return this.renderTooSmall(cols, rows);
     const fieldLines = labeledFieldRows(frame, Math.min(fieldRows, frame.lines.length), "", 0, cols);
     if (fieldLines === undefined) return this.renderTooSmall(cols, rows);
-    if (fit?.clipped === true) this.noticeReaderOffer = this.currentNoticeAnchor("review-settings");
-    const drawnHeader = fit?.cueInChrome === true ? this.noticeReaderChrome(header, footerLines, readerKey, cols) : header;
+    if (fit?.clipped === true) this.settingsNoticeReader.offerCurrent("review-settings");
+    const drawnHeader = fit?.cueInChrome === true ? this.settingsNoticeReader.chrome(header, footerLines, readerKey, cols) : header;
     const lines: string[] = [wrapRow(drawnHeader, cols, this.paint("header"))];
     for (const line of titleLines) lines.push(wrapRow(line, cols, this.paint("accent")));
     const noticeRole = picked?.type === "info" && !fieldOwned ? "secondary" : "error";
@@ -7025,7 +6571,7 @@ export class SidebarController {
     this.captureFormTextFieldDisplay(field, frame, "", 0, fieldTop, fieldLines.length, cols, rows);
     lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
     for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
-    this.markNoticeReaderReturnDrawn("review-settings", cols, rows, lines);
+    this.settingsNoticeReader.markReturnDrawn("review-settings", cols, rows, lines);
     return {
       lines,
       cursor: { column: Math.min(frame.cursor.column, cols - 1), row: fieldTop + frame.cursor.row },
@@ -8009,11 +7555,14 @@ export class SidebarController {
     const header = " Settings ";
     // #653: the read-only reader of a clipped result notice covers the menu.
     const returnNotice = this.settingsReturnNotice;
-    const reader = this.activeNoticeReader("settings");
-    if (reader !== undefined) {
-      if (returnNotice !== undefined) return this.renderNoticeReader(reader, header, { notice: returnNotice, disclosure: false }, cols, rows);
-      this.noticeReader = undefined;
-    }
+    const readerFrame = this.settingsNoticeReader.renderActive(
+      "settings",
+      header,
+      returnNotice === undefined ? undefined : { notice: returnNotice, disclosure: false },
+      cols,
+      rows,
+    );
+    if (readerFrame !== undefined) return readerFrame;
     const contextLines = wrapHintLines([
       `theme: ${sidebarThemeLabel(this.themeId)}`,
       ...(this.legacyToggleOverride ? [`Legacy --sidebar-key override active: ${this.toggleLabel}`] : []),
@@ -8038,11 +7587,11 @@ export class SidebarController {
       // Without room for every entry the menu is too small, as before; a
       // result never takes an entry's row (its cue joins the chrome instead).
       if (budget < 0) return this.renderTooSmall(cols, rows);
-      const readerKey = this.noticeReaderKey("settings");
-      const fit = this.reviewSettingsNoticeFit(returnNotice, cols, budget, readerKey);
+      const readerKey = this.settingsNoticeReader.key("settings");
+      const fit = this.settingsNoticeReader.fitNotice(returnNotice, cols, budget, readerKey);
       returnLines = fit.lines;
-      if (fit.clipped) this.noticeReaderOffer = this.currentNoticeAnchor("settings");
-      if (fit.cueInChrome === true) drawnHeader = this.noticeReaderChrome(header, footerLines, readerKey, cols);
+      if (fit.clipped) this.settingsNoticeReader.offerCurrent("settings");
+      if (fit.cueInChrome === true) drawnHeader = this.settingsNoticeReader.chrome(header, footerLines, readerKey, cols);
     }
     const listRows = rows - 1 - contextLines.length - noticeLines.length - returnLines.length - footerLines.length;
     // The grouped menu has no scrolling: it always draws from the first entry,
@@ -8073,7 +7622,7 @@ export class SidebarController {
     }
     lines.push(...blankLines(Math.max(0, rows - lines.length - footerLines.length)));
     for (const line of footerLines) lines.push(wrapRow(line, cols, this.paint("hint")));
-    this.markNoticeReaderReturnDrawn("settings", cols, rows, lines);
+    this.settingsNoticeReader.markReturnDrawn("settings", cols, rows, lines);
     this.settingsDisplay = {
       cols,
       rows,
@@ -8247,69 +7796,6 @@ interface ReviewSettingsSlot {
   readonly disclosure: boolean;
 }
 
-/**
- * Where a clipped settings notice was drawn (#653): the Settings submenu, or
- * one review-settings open and its exact screen, edit, or between-screens
- * state. A reader opened for one anchor never shows another's notice.
- */
-interface SettingsNoticeAnchor {
-  readonly owner: "review-settings" | "settings";
-  readonly key: string;
-}
-
-/** One settings pane frame; `tooSmall` marks the truthful too-small fallback. */
-interface SettingsPaneFrame {
-  lines: string[];
-  cursor?: { column: number; row: number };
-  tooSmall?: true;
-}
-
-/** The read-only reader's position in the anchor's ONE current notice. */
-interface SettingsNoticeReader extends SettingsNoticeAnchor {
-  /** The notice the reader last showed; a different current notice starts at its top. */
-  notice: ReviewSettingsNotice | undefined;
-  offset: number;
-}
-
-/**
- * The reader key, in preference order, with the packet a terminal sends for
- * it: the first that no host chord (toggle, return to Main), configured
- * `tui.*` binding of the open, or other action listed at
- * `SidebarController.noticeReaderKey` (including an open field's own clear
- * and external-editor bindings) claims is advertised, so it never shadows a
- * configured action. None is bound by default in the settings
- * screens or the shared field, and the two host chords can never claim all
- * of them; the key is taken only while a clipped notice is advertised.
- */
-const SETTINGS_NOTICE_READER_KEYS: ReadonlyArray<{ readonly key: string; readonly packet: string }> = [
-  { key: "ctrl+o", packet: "\x0f" },
-  { key: "f2", packet: "\x1bOQ" },
-  { key: "f3", packet: "\x1bOR" },
-  { key: "f4", packet: "\x1bOS" },
-  { key: "f5", packet: "\x1b[15~" },
-  { key: "f6", packet: "\x1b[17~" },
-  { key: "f7", packet: "\x1b[18~" },
-  { key: "f8", packet: "\x1b[19~" },
-];
-
-/** Every native `tui.*` action a settings screen or the shared field may bind. */
-const SETTINGS_NOTICE_READER_ACTIONS: readonly string[] = Object.keys(TUI_KEYBINDINGS);
-
-/** True when any configured native `tui.*` action of the open matches this packet (a failing matcher claims it). */
-function reviewSettingsBindingClaims(manager: SidebarMenuKeybindings["manager"], packet: string): boolean {
-  for (const action of SETTINGS_NOTICE_READER_ACTIONS) {
-    try {
-      if (manager.matches(packet, action)) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Columns of notice text a clipped row keeps before its reader cue shares the row. */
-const SETTINGS_NOTICE_CUE_MIN_TEXT = 8;
-
 /** Error over warning over info; the newest (last) of the highest type. */
 function pickReviewSettingsNotice(notices: readonly ReviewSettingsNotice[]): ReviewSettingsNotice | undefined {
   let picked: ReviewSettingsNotice | undefined;
@@ -8352,26 +7838,4 @@ function sanitizeReviewSettingsLine(line: string): string {
     last = index + match[0].length;
   }
   return out + sanitizeCellText(line.slice(last));
-}
-
-/**
- * Wraps bounded notice text to the pane width: words first, then a hard break
- * for a single word (an absolute path) wider than the pane. Never truncates.
- */
-function wrapNoticeLines(text: string, cols: number): string[] {
-  const words = wrapHintLines([text], cols);
-  if (words !== undefined) return words;
-  const lines: string[] = [];
-  let current = "";
-  for (const character of text) {
-    const candidate = current + character;
-    if (current !== "" && visibleWidth(candidate) > cols) {
-      lines.push(current);
-      current = character === " " ? "" : character;
-    } else {
-      current = candidate;
-    }
-  }
-  if (current !== "" || lines.length === 0) lines.push(current);
-  return lines;
 }

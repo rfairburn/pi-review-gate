@@ -158,6 +158,11 @@
  * and the closed frame type, never the instance id — and it never becomes a Pi
  * reporter or gains any Pi command authority.
  *
+ * What an authenticated native delivery holds, and when it gives that back, is
+ * owned per family by ./broker-hook-delivery, ./broker-mcp-delivery, and
+ * ./broker-review-delivery. The broker authenticates, decodes, and moves bytes;
+ * it only tells a delivery's owner that its connection closed.
+ *
  * Safety contract (fail closed):
  *
  * - Hello frames are authenticated FIRST, timing-safe on instance id, host
@@ -267,7 +272,6 @@ import type { PayloadNamespace } from "./payload-namespace";
 import {
   decodeNativeHookFrame,
   encodeNativeHookFrame,
-  nativeHookMonotonicMs,
   isValidNativeHookInstanceId,
   readNativeHookClaudeInboxAttachment,
   readNativeHookWindowsClaudeDaemonAttachment,
@@ -289,15 +293,13 @@ import {
   type WindowsClaudeDaemonInboxAnnouncementCandidate,
 } from "./native-windows-claude-daemon-inbox-announcement";
 import {
-  MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION,
-  MAX_NATIVE_MCP_REQUEST_FRAME_BYTES,
   MAX_NATIVE_MCP_RESPONSE_FRAME_BYTES,
-  NativeMcpFrameReader,
   decodeNativeMcpClientFrame,
   decodeNativeMcpHello,
   encodeNativeMcpServerFrame,
   isValidNativeMcpInstanceId,
   type NativeMcpBootstrap,
+  type NativeMcpClientFrame,
   type NativeMcpHelloFrame,
   type NativeMcpRequestFrame,
   type NativeMcpResponseFrame,
@@ -306,20 +308,34 @@ import {
   decodeNativeReviewClientFrame,
   MAX_NATIVE_REVIEW_CLIENT_FRAME_BYTES,
   NATIVE_REVIEW_TOOL_OBSERVATION_ACK,
-  encodeNativeReviewServerFrame,
   isValidNativeReviewInstanceId,
-  parseNativeReviewVerdict,
   redactNativeReviewToolObservation,
   type DecodedNativeReviewClientFrame,
   type DecodedNativeReviewRequest,
   type NativeReviewBootstrap,
   type NativeReviewRequest,
-  type NativeReviewServerFrame,
   type NativeReviewToolObservation,
   type NativeReviewVerdict,
 } from "./native-review-hook-protocol";
-import { takeNativeReviewHandoff, type Handoff } from "./native-review-handoff";
 import type { NativeMcpToolEndpoint } from "./native-mcp-stdio";
+import { abortQuietly } from "./broker-delivery-primitives";
+import { HookDeliveryLane, type HookDelivery, type HookDeliverySource } from "./broker-hook-delivery";
+import {
+  MAX_NATIVE_MCP_CLAUDE_CONTINUITY_CONNECTIONS,
+  MAX_NATIVE_MCP_CODEX_ADMISSIONS,
+  MAX_NATIVE_MCP_CODEX_CONNECTIONS,
+  McpDeliveryLane,
+  mcpAdmissionPolicy,
+  type McpCallOutcome,
+  type McpDelivery,
+  type McpDeliverySource,
+} from "./broker-mcp-delivery";
+import {
+  ReviewDeliveryLane,
+  type NativeReviewer,
+  type ReviewDelivery,
+  type ReviewDeliverySource,
+} from "./broker-review-delivery";
 import { isNativeCliBackend, type NativeCliBackend } from "./session-backend";
 
 /** Options accepted by {@link createStatusBroker}. */
@@ -826,89 +842,11 @@ const MAX_COMPLETED_PEER_DELIVERY_IDS = 64;
 const MAX_PEER_PENDING_OUTBOUND_BYTES = 512 * 1024;
 
 /**
- * Per-source simultaneous authenticated native hook deliveries. Native hooks
- * may overlap inside one launch, but each one-shot delivery occupies a bounded
- * authenticated slot until its acknowledgement close.
- */
-const MAX_NATIVE_HOOK_DELIVERIES_PER_SOURCE = 8;
-
-/**
- * Broker-wide simultaneous authenticated native hook deliveries. The existing
- * shared pre-auth listener pool (32 pending, AUTH_DEADLINE_MS) is unchanged and
- * honestly shared by both families; this separate bound is applied only AFTER
- * a native source authenticates.
- */
-const MAX_NATIVE_HOOK_DELIVERIES = 32;
-
-// Display-only statusLine callbacks have their own post-auth budget: even
-// clients that hold these sockets open cannot consume a lifecycle slot.
-const MAX_CLAUDE_STATUS_LINE_DELIVERIES = 8;
-const MAX_CLAUDE_STATUS_LINE_DELIVERIES_PER_SOURCE = 2;
-
-/** Bound on an authenticated native one-shot socket lingering after its ACK. */
-const NATIVE_HOOK_CLOSE_TIMEOUT_MS = 2000;
-
-/**
- * Separate bound for authenticated native deliveries refused by post-auth
- * admission. Each refused socket remains counted only until its fixed ACK is
- * flushed and the socket is destroyed; the cap prevents a half-open client
- * that never sends FIN from retaining connections outside both admission pools.
- */
-const MAX_NATIVE_HOOK_REFUSED_CONNECTIONS = 8;
-const NATIVE_HOOK_REFUSED_CLOSE_TIMEOUT_MS = 250;
-
-/**
- * Broker-wide authenticated native MCP requests in flight, across every lane.
- * Applied only after authentication and beside the per-connection bound.
- */
-const MAX_NATIVE_MCP_IN_FLIGHT = 32;
-
-/**
- * #839: authenticated connections one Codex native MCP registration may hold
- * open at once. The native Codex CLI starts one stdio server process per loaded
- * thread (its root, an in-session `/new`, `/resume`, or `/fork` successor, and
- * each attached child agent), so a Codex lane is not one connection. Every
- * Codex call names its provider thread, and the trusted owner serves a call
- * only when that thread is its bound root; a connection itself grants nothing.
- */
-const MAX_NATIVE_MCP_CODEX_CONNECTIONS = 16;
-
-/** #839: authenticated connections one Codex registration admits over its whole lifetime. */
-const MAX_NATIVE_MCP_CODEX_ADMISSIONS = 256;
-
-/**
- * #911: authenticated connections one Claude registration opted into
- * continuity may hold open at once. A real Claude Code Agents view was seen
- * running three stdio server processes from one configuration; this leaves
- * headroom for more views and for a relay's replacement connection while its
- * old one is still being torn down. There is deliberately no lifetime budget:
- * a closed connection frees its slot, so a long session can keep recovering.
- */
-const MAX_NATIVE_MCP_CLAUDE_CONTINUITY_CONNECTIONS = 8;
-
-/**
  * Unflushed response bytes one native MCP connection may hold. A relay that
  * stops reading is closed (aborting its in-flight work) instead of growing
  * broker memory without bound.
  */
 const MAX_NATIVE_MCP_PENDING_OUTBOUND_BYTES = 2 * MAX_NATIVE_MCP_RESPONSE_FRAME_BYTES;
-
-/**
- * Per-source simultaneous held native review requests. A row can only have one
- * turn in flight in practice, but a provider may overlap a `Stop` with a queued
- * `UserPromptSubmit`; this bound admits that much and refuses anything wider as
- * `busy` instead of letting one row occupy the whole lane.
- */
-const MAX_NATIVE_REVIEW_REQUESTS_PER_SOURCE = 2;
-
-/**
- * Broker-wide held native review requests, across every row. Each held request
- * is an in-flight host callback, so this is the lane's real concurrency bound:
- * a host that cannot answer this many turns at once answers `busy` (and the
- * relay tells the user the turn was not reviewed) rather than queueing verdicts
- * behind each other past the provider's own hook timeout.
- */
-const MAX_NATIVE_REVIEW_REQUESTS = 8;
 
 /**
  * The shared pre-auth raw-frame bound. It is the widest admitted FIRST frame of
@@ -1018,10 +956,8 @@ interface NativeHookSourceRecord {
    */
   readonly windowsClaudeDaemonInboxAnnouncementOwner:
     ((candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) => void) | undefined;
-  /** Active one-shot deliveries counted until their acknowledgement closes. */
-  activeDeliveries: number;
-  activeStatusLineDeliveries: number;
-  statusLineLossAt?: number;
+  /** Admission and lifetime of this source's one-shot deliveries. */
+  readonly deliveries: HookDeliverySource;
 }
 
 /** A single native MCP source's broker-side state; separate from every Pi and hook record. */
@@ -1029,94 +965,32 @@ interface NativeMcpSourceRecord {
   readonly instanceId: string;
   readonly backend: NativeCliBackend;
   readonly token: string;
-  readonly endpoint: NativeMcpToolEndpoint;
-  /** #911: a Claude registration opted into concurrent, re-admitted connections. */
-  readonly claudeContinuity: boolean;
-  /** A Codex registration opted into continuity: no lifetime admission budget. */
-  readonly codexContinuity: boolean;
-  released: boolean;
-  /**
-   * The one authenticated connection, while it is open. On a Codex registration
-   * (#839) or a Claude continuity registration (#911), the most recently
-   * admitted connection that is still open.
-   */
-  active: ConnectionState | undefined;
-  /**
-   * True once an authenticated connection existed. A legacy non-Codex lane is
-   * then never re-admitted; a Codex lane admits further connections up to its
-   * bounds, and a Claude continuity lane up to its concurrent bound.
-   */
-  spent: boolean;
-  /** Every authenticated connection of this registration that is still open. */
-  readonly connections: Set<ConnectionState>;
-  /** Authenticated connections ever admitted (#839 lifetime bound). */
-  admissions: number;
+  /** Admission, connections, and revocation of this registration. */
+  readonly deliveries: McpDeliverySource;
 }
 
 /**
  * A single native review source's broker-side state; separate from every Pi,
- * hook, and MCP record. It owns its own token and its own in-flight count, so
+ * hook, and MCP record. It has its own token and its own delivery source, so
  * releasing one family never touches another row's lane.
  */
 interface NativeReviewSourceRecord {
   readonly instanceId: string;
   readonly backend: NativeCliBackend;
   readonly token: string;
-  /** Read once at registration: dispatch goes only to this stored function. */
-  readonly onReviewRequest: (request: NativeReviewRequest, signal: AbortSignal) => Promise<NativeReviewVerdict>;
   readonly onToolObservation?: NativeReviewSourceHandlers["onToolObservation"];
-  released: boolean;
-  /** Held requests counted against this source's own bound. */
-  activeRequests: number;
+  /** Held requests, their verdicts, and revocation of this registration. */
+  readonly deliveries: ReviewDeliverySource;
 }
 
-/** Post-authentication state of one held native review connection. */
-interface NativeReviewConnectionState {
-  receipt?: { expected: Buffer; settle: Handoff };
-  readonly record: NativeReviewSourceRecord;
-  /** Aborted when the socket closes WHILE the host is still reviewing. */
-  readonly controller: AbortController;
-  /** True once this connection's single answer frame was written (or skipped). */
-  answered: boolean;
-  /** True while this request occupies a counted in-flight slot. */
-  slotted: boolean;
-  /**
-   * True once the host's promise has settled, whatever it settled to. From that
-   * point on the socket is only carrying a reply, so closing it is never a
-   * cancellation and must not abort the host's signal.
-   */
-  handlerSettled: boolean;
-  /**
-   * True once this connection's close has been observed. An admitted slot is held
-   * until BOTH the host settled and the socket closed, so a peer that never reads
-   * its verdict keeps counting against this family's own bound instead of
-   * accumulating unread replies and descriptors outside every limit.
-   */
-  closed: boolean;
-}
-
-interface NativeMcpInFlight {
-  readonly controller: AbortController;
-  cancelled: boolean;
-  /**
-   * True once this entry's broker-wide slot was returned. That happens only
-   * when the endpoint promise settles: closing a lane aborts the signal but
-   * cannot prove the owner stopped, so the slot stays counted until then.
-   */
-  slotReleased: boolean;
-}
-
-/** Post-authentication state of one native MCP connection. */
-interface NativeMcpConnectionState {
-  readonly record: NativeMcpSourceRecord;
-  readonly reader: NativeMcpFrameReader;
-  /** Highest accepted request seq; a request must exceed it. */
-  lastSeq: number;
-  readonly inFlight: Map<number, NativeMcpInFlight>;
-  closed: boolean;
-  /** Opaque identity of this authenticated connection (#682); never wire data. */
-  readonly identity: object;
-}
+/**
+ * The one native delivery a connection authenticated for. Each family's owner
+ * decides what the connection's close settles, aborts, or still keeps counted.
+ */
+type NativeConnection =
+  | { readonly family: "hook"; readonly record: NativeHookSourceRecord; readonly delivery: HookDelivery }
+  | { readonly family: "mcp"; readonly delivery: McpDelivery }
+  | { readonly family: "review"; readonly record: NativeReviewSourceRecord; readonly delivery: ReviewDelivery };
 
 interface PendingRename {
   connection: ConnectionState;
@@ -1197,21 +1071,8 @@ interface ConnectionState {
   pending: boolean;
   /** True once this connection's one native frame has been considered; never a second callback. */
   nativeHandled: boolean;
-  /** Set only after a native frame authenticates; never a Pi registration/active connection. */
-  native: NativeHookSourceRecord | undefined;
-  /** True while this connection occupies an authenticated native delivery slot. */
-  nativeSlotted: "hook" | "claude-status-line" | undefined;
-  /** True while this authenticated native connection is a counted admission refusal. */
-  nativeRefused: boolean;
-  nativeCloseTimer: NodeJS.Timeout | undefined;
-  /** Set only after a native MCP hello authenticates; never a Pi registration or hook delivery. */
-  mcp: NativeMcpConnectionState | undefined;
-  /**
-   * Set only after a native review request line authenticates; never a Pi
-   * registration, hook delivery, or MCP lane. While it is set the socket is
-   * HELD open awaiting the host's single answer frame.
-   */
-  review: NativeReviewConnectionState | undefined;
+  /** Set only after a native family authenticates; never a Pi registration/active connection. */
+  native: NativeConnection | undefined;
   /** At most four bounded rename/shutdown control frames are coalesced per socket write turn. */
   renameWriteQueue: string[];
   renameWriteScheduled: boolean;
@@ -1252,15 +1113,58 @@ function timingSafeTextEqual(left: string, right: string): boolean {
   );
 }
 
-/** Aborts an endpoint signal, containing any synchronous throw at the broker boundary. */
-function abortQuietly(controller: AbortController): void {
-  try {
-    controller.abort();
-  } catch {
-    // Contained: owner abort handling never affects the transport.
-  }
+function encodeNativeHookAck(accepted: boolean): string {
+  const ack: NativeHookAckFrame = { version: 1, type: "native_hook_ack", accepted };
+  return encodeNativeHookFrame(ack);
 }
 
+/**
+ * Strict decode of one relay line for a source's backend. The Claude tool-use
+ * matching key (#682) is an extra field on any other backend's lane, exactly as
+ * before it existed, and so is the Codex thread matching key (#839) on any
+ * non-Codex lane.
+ */
+function decodeNativeMcpLine(backend: NativeCliBackend, line: string): NativeMcpClientFrame | undefined {
+  let frame: NativeMcpClientFrame | undefined;
+  try {
+    frame = decodeNativeMcpClientFrame(line);
+  } catch {
+    return undefined;
+  }
+  if (frame?.type === "native_mcp_request" && frame.op === "call"
+    && ((backend !== "claude" && frame.toolUseId !== undefined)
+      || (backend !== "codex" && frame.threadId !== undefined))) return undefined;
+  return frame;
+}
+
+/** Encodes the one answer to an accepted request from how its endpoint call ended. */
+function encodeNativeMcpReply(frame: NativeMcpRequestFrame, outcome: McpCallOutcome): string {
+  const seq = frame.seq;
+  const error = (code: "busy" | "unknown_tool" | "failed" | "result_too_large"): NativeMcpResponseFrame =>
+    ({ version: 1, type: "native_mcp_response", seq, outcome: "error", code });
+  let response: NativeMcpResponseFrame;
+  if (outcome.settled !== "value") {
+    response = error(outcome.settled);
+  } else if (frame.op === "list") {
+    response = Array.isArray(outcome.value)
+      ? { version: 1, type: "native_mcp_response", seq, outcome: "result", result: { tools: outcome.value } }
+      : error("failed");
+  } else if (outcome.value === undefined) {
+    response = error("unknown_tool");
+  } else if (typeof outcome.value === "object" && outcome.value !== null && !Array.isArray(outcome.value)) {
+    response = { version: 1, type: "native_mcp_response", seq, outcome: "result", result: outcome.value as Record<string, unknown> };
+  } else {
+    response = error("failed");
+  }
+  try {
+    return encodeNativeMcpServerFrame(response);
+  } catch (encodeError) {
+    // An oversized completed call is reported as such (it ran); anything
+    // else unencodable, and any oversized list, is a plain failure.
+    const tooLarge = encodeError instanceof RangeError && frame.op === "call" && response.outcome === "result";
+    return encodeNativeMcpServerFrame(error(tooLarge ? "result_too_large" : "failed"));
+  }
+}
 
 type RenameAckClassification = "matching" | "stale-session" | "invalid";
 
@@ -1412,13 +1316,11 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   readonly #endpoint: LocalEndpoint;
   #registrations = new Map<string, RegistrationRecord>();
   #nativeSources = new Map<string, NativeHookSourceRecord>();
-  #nativeDeliveries = 0;
-  #claudeStatusLineDeliveries = 0;
-  #nativeRefusedConnections = 0;
+  readonly #hookDeliveries = new HookDeliveryLane(() => nativeHookDeliveryLimitForTests);
   #nativeMcpSources = new Map<string, NativeMcpSourceRecord>();
-  #nativeMcpInFlight = 0;
+  readonly #mcpDeliveries = new McpDeliveryLane(() => nativeMcpInFlightLimitForTests);
   #nativeReviewSources = new Map<string, NativeReviewSourceRecord>();
-  #nativeReviewInFlight = 0;
+  readonly #reviewDeliveries = new ReviewDeliveryLane(() => nativeReviewInFlightLimitForTests);
   #connections = new Set<ConnectionState>();
   #payloadCleanups = new Set<Promise<void>>();
   #unauthCount = 0;
@@ -1483,7 +1385,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       );
     }
     const existingMcp = this.#nativeMcpSources.get(instanceId);
-    if (existingMcp && !existingMcp.released) {
+    if (existingMcp && !existingMcp.deliveries.revoked) {
       // A native MCP lane belongs to a native provider launch, never to a Pi
       // reporter row with the same id.
       throw new Error(
@@ -1634,8 +1536,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       windowsClaudeDaemonInboxAnnouncementOwner: windowsClaudeDaemonInboxAnnouncementOwner as
         | ((candidate: WindowsClaudeDaemonInboxAnnouncementCandidate) => void)
         | undefined,
-      activeDeliveries: 0,
-      activeStatusLineDeliveries: 0,
+      deliveries: this.#hookDeliveries.openSource(),
     };
     this.#nativeSources.set(instanceId, record);
     return {
@@ -1647,7 +1548,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         backend,
         token: record.token,
       },
-      get statusLineLossAt() { return record.statusLineLossAt; },
+      get statusLineLossAt() { return record.deliveries.statusLineLossAt; },
       release: () => this.#releaseNativeHookSource(record),
     };
   }
@@ -1704,7 +1605,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       );
     }
     const existingMcp = this.#nativeMcpSources.get(instanceId);
-    if (existingMcp && !existingMcp.released) {
+    if (existingMcp && !existingMcp.deliveries.revoked) {
       throw new Error(`pi-review-gate: an active native MCP source already exists for instance id ${instanceId}`);
     }
     const existingPi = this.#registrations.get(instanceId);
@@ -1717,14 +1618,25 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       instanceId,
       backend,
       token: randomBytes(32).toString("hex"),
-      endpoint,
-      claudeContinuity,
-      codexContinuity,
-      released: false,
-      active: undefined,
-      spent: false,
-      connections: new Set(),
-      admissions: 0,
+      deliveries: this.#mcpDeliveries.openSource(
+        mcpAdmissionPolicy(backend, claudeContinuity || codexContinuity),
+        {
+          decode: (line) => decodeNativeMcpLine(backend, line),
+          invoke: (frame, signal) => frame.op === "list"
+            ? endpoint.listTools({ signal })
+            // Only the validated name, the freshly decoded arguments object, and
+            // the optional validated matching key of the lane's backend (a Claude
+            // tool-use id, #682, or a Codex thread id, #839; never authority)
+            // cross; the endpoint owns that object from here on.
+            : endpoint.callTool({
+              name: frame.name,
+              arguments: frame.arguments,
+              ...(frame.toolUseId === undefined ? {} : { toolUseId: frame.toolUseId }),
+              ...(frame.threadId === undefined ? {} : { threadId: frame.threadId }),
+              signal,
+            }),
+        },
+      ),
     };
     this.#nativeMcpSources.set(instanceId, record);
     return {
@@ -1740,14 +1652,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
         ...(codexContinuity ? { codexContinuity: true as const } : {}),
       },
       release: () => this.#releaseNativeMcpSource(record),
-      liveConnection: () => {
-        if (record.released) return undefined;
-        const active = record.active;
-        const mcp = active?.mcp;
-        return active === undefined || active.destroyed || mcp === undefined || mcp.closed || mcp.record !== record
-          ? undefined
-          : mcp.identity;
-      },
+      liveConnection: () => record.deliveries.liveConnection,
     };
   }
 
@@ -1793,17 +1698,15 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       );
     }
     const existingReview = this.#nativeReviewSources.get(instanceId);
-    if (existingReview && !existingReview.released) {
+    if (existingReview && !existingReview.deliveries.revoked) {
       throw new Error(`pi-review-gate: an active native review source already exists for instance id ${instanceId}`);
     }
     const record: NativeReviewSourceRecord = {
       instanceId,
       backend,
       token: randomBytes(32).toString("hex"),
-      onReviewRequest: onReviewRequest as (request: NativeReviewRequest, signal: AbortSignal) => Promise<NativeReviewVerdict>,
       ...(onToolObservation === undefined ? {} : { onToolObservation }),
-      released: false,
-      activeRequests: 0,
+      deliveries: this.#reviewDeliveries.openSource(onReviewRequest as NativeReviewer),
     };
     this.#nativeReviewSources.set(instanceId, record);
     return {
@@ -1826,9 +1729,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   __nativeMcpLaneCountsForTests(): { readonly inFlight: number; readonly activeConnections: number; readonly sources: number } {
     let activeConnections = 0;
     for (const conn of this.#connections) {
-      if (conn.mcp !== undefined && !conn.mcp.closed && !conn.destroyed) activeConnections += 1;
+      if (conn.native?.family === "mcp" && !conn.destroyed && !conn.superseded) activeConnections += 1;
     }
-    return { inFlight: this.#nativeMcpInFlight, activeConnections, sources: this.#nativeMcpSources.size };
+    return { inFlight: this.#mcpDeliveries.inFlight, activeConnections, sources: this.#nativeMcpSources.size };
   }
 
   /**
@@ -1842,9 +1745,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   } {
     let heldConnections = 0;
     for (const conn of this.#connections) {
-      if (conn.review !== undefined && !conn.destroyed && !conn.superseded) heldConnections += 1;
+      if (conn.native?.family === "review" && !conn.destroyed && !conn.superseded) heldConnections += 1;
     }
-    return { inFlight: this.#nativeReviewInFlight, heldConnections, sources: this.#nativeReviewSources.size };
+    return { inFlight: this.#reviewDeliveries.inFlight, heldConnections, sources: this.#nativeReviewSources.size };
   }
 
   /**
@@ -1858,13 +1761,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   } {
     let activeConnections = 0;
     for (const conn of this.#connections) {
-      if (conn.native !== undefined && !conn.destroyed && !conn.superseded) activeConnections += 1;
+      if (conn.native?.family === "hook" && !conn.destroyed && !conn.superseded) activeConnections += 1;
     }
-    return {
-      refused: this.#nativeRefusedConnections,
-      deliveries: this.#nativeDeliveries,
-      activeConnections,
-    };
+    return { ...this.#hookDeliveries.counts(), activeConnections };
   }
 
   #observedTuple(record: RegistrationRecord): Pick<StatusRenameResult, "observedSessionId" | "observedSessionEpoch"> {
@@ -2228,23 +2127,16 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // revoked lane family. Broker-wide slots stay held until each endpoint
     // promise settles.
     const mcpRecords = [...this.#nativeMcpSources.values()];
-    for (const mcpRecord of mcpRecords) mcpRecord.released = true;
+    for (const mcpRecord of mcpRecords) mcpRecord.deliveries.revoke();
     this.#nativeMcpSources.clear();
-    for (const mcpRecord of mcpRecords) {
-      for (const conn of [...mcpRecord.connections]) this.#destroyConnection(conn);
-      if (mcpRecord.active) this.#destroyConnection(mcpRecord.active);
-    }
+    for (const mcpRecord of mcpRecords) mcpRecord.deliveries.closeConnections();
     // Native review registrations are revoked beside the MCP lanes and before
     // any await below, so an abort listener sees a fully revoked lane family.
     // Broker-wide review slots stay held until each host promise settles.
     const reviewRecords = [...this.#nativeReviewSources.values()];
-    for (const reviewRecord of reviewRecords) reviewRecord.released = true;
+    for (const reviewRecord of reviewRecords) reviewRecord.deliveries.revoke();
     this.#nativeReviewSources.clear();
-    for (const reviewRecord of reviewRecords) {
-      for (const conn of [...this.#connections]) {
-        if (conn.review?.record === reviewRecord) this.#destroyConnection(conn);
-      }
-    }
+    for (const reviewRecord of reviewRecords) this.#destroyNativeConnections(reviewRecord);
     const records = [...this.#registrations.values()];
     for (const record of records) {
       record.released = true;
@@ -2274,15 +2166,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       conn.superseded = true;
       conn.registration = undefined;
       conn.nativeHandled = true;
-      this.#releaseNativeHookSlot(conn);
-      this.#releaseNativeRefused(conn);
-      this.#closeNativeMcpLane(conn);
-      this.#closeNativeReviewLane(conn);
-      conn.native = undefined;
-      if (conn.nativeCloseTimer) {
-        clearTimeout(conn.nativeCloseTimer);
-        conn.nativeCloseTimer = undefined;
-      }
+      conn.native?.delivery.close();
       if (conn.authTimer) {
         clearTimeout(conn.authTimer);
         conn.authTimer = undefined;
@@ -2295,13 +2179,8 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       }
     }
     this.#connections.clear();
-    this.#nativeDeliveries = 0;
-    this.#claudeStatusLineDeliveries = 0;
-    this.#nativeRefusedConnections = 0;
-    // #nativeMcpInFlight is left to settle with each aborted endpoint promise.
-    // #nativeReviewInFlight is left the same way: an aborted host review keeps
-    // its slot until that promise settles, so a later turn cannot exceed the
-    // lane bound while abandoned review work is still running.
+    // Native MCP and review slots are left to settle with each aborted owner
+    // promise, so abandoned work stays counted while it is still running.
     this.#unauthCount = 0;
     // The endpoint closes last: its server cannot finish while accepted sockets
     // live, and its private directory cannot be removed around a namespace.
@@ -2331,11 +2210,6 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       pending: false,
       nativeHandled: false,
       native: undefined,
-      nativeSlotted: undefined,
-      nativeRefused: false,
-      nativeCloseTimer: undefined,
-      mcp: undefined,
-      review: undefined,
       renameWriteQueue: [],
       renameWriteScheduled: false,
     };
@@ -2357,19 +2231,12 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       // delay indefinitely. Pi and hook connections keep their existing
       // behavior. Aborted endpoint work keeps its broker-wide slot until it
       // settles.
-      if (conn.mcp !== undefined) this.#destroyConnection(conn);
+      if (conn.native?.family === "mcp") this.#destroyConnection(conn);
       // A held native review connection needs both directions too: once the
       // provider hook ends its write side it can no longer receive a verdict,
       // so the host's in-flight review is aborted now rather than left running
       // for an answer nobody can read.
-      if (conn.review !== undefined) {
-        const receipt = conn.review.receipt;
-        if (receipt && receipt.expected.equals(conn.buffered)) {
-          conn.review.receipt = undefined;
-          receipt.settle("handed-off");
-        }
-        this.#destroyConnection(conn);
-      }
+      if (conn.native?.family === "review") conn.native.delivery.peerEnded();
     });
     socket.on("error", () => {
       this.#destroyConnection(conn);
@@ -2407,20 +2274,11 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
 
   #onData(conn: ConnectionState, chunk: Buffer): void {
     if (conn.destroyed || conn.superseded) return; // late/superseded frames are ignored
-    if (conn.mcp !== undefined) {
-      // An authenticated native MCP connection never re-enters Pi/hook framing.
-      this.#onNativeMcpData(conn, chunk);
-      return;
-    }
-    if (conn.review !== undefined) {
-      // Only a tracked answer permits trailing bytes: its fixed-size digest
-      // followed by EOF, never another request. Reject excess before buffering.
-      const receipt = conn.review.receipt;
-      if (receipt && conn.buffered.length + chunk.length <= receipt.expected.length) {
-        conn.buffered = Buffer.concat([conn.buffered, chunk]);
-        return;
-      }
-      this.#destroyConnection(conn);
+    const native = conn.native;
+    if (native !== undefined && native.family !== "hook") {
+      // An authenticated native MCP or review connection never re-enters Pi/hook
+      // framing; its delivery frames, bounds, or refuses every later byte.
+      native.delivery.receive(chunk);
       return;
     }
     let offset = 0;
@@ -2472,10 +2330,10 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       }
       offset = newlineIndex + 1;
       if (!this.#handleLine(conn, lineBytes, offset < chunk.length)) return;
-      if (conn.mcp !== undefined) {
+      if (conn.native?.family === "mcp") {
         // The hello just authenticated a native MCP lane: the rest of this
         // chunk belongs to that family's own post-auth framing and bounds.
-        if (offset < chunk.length) this.#onNativeMcpData(conn, chunk.subarray(offset));
+        if (offset < chunk.length) conn.native.delivery.receive(chunk.subarray(offset));
         return;
       }
     }
@@ -2493,7 +2351,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // either family: a coalesced Pi hello/status after a native event must never
     // supersede an active Pi reporter. Stop the current chunk and destroy on
     // any later input.
-    if (conn.nativeHandled || conn.native !== undefined || conn.mcp !== undefined || conn.review !== undefined) {
+    if (conn.nativeHandled || conn.native !== undefined) {
       this.#destroyConnection(conn);
       return false;
     }
@@ -2548,7 +2406,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       }
       if (mcpHello !== undefined) {
         this.#onNativeMcpHello(conn, mcpHello);
-        return conn.mcp !== undefined && !conn.destroyed && !conn.superseded;
+        return conn.native !== undefined && !conn.destroyed && !conn.superseded;
       }
       // Finally, the separate native review family: its one line IS its
       // authentication, never inside Pi hello/status semantics.
@@ -2615,8 +2473,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
    * row. A normal ACK close is never reported as a failure.
    */
   #onNativeHookFrame(conn: ConnectionState, decoded: DecodedNativeHookFrame): void {
-    if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.mcp !== undefined
-      || conn.review !== undefined) {
+    if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.native !== undefined) {
       // A Pi-authenticated socket can never switch families, and one connection
       // carries at most one native delivery.
       this.#destroyConnection(conn);
@@ -2649,7 +2506,55 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
 
     // Native authentication is committed only on this separate marker. It does
     // not set `conn.authed`, bind a registration, or become record.active.
-    conn.native = record;
+    const delivery = record.deliveries.open({
+      // `end` flushes the fixed ACK and then closes this one-shot socket; no
+      // source data is echoed and no further frame is accepted.
+      acknowledge: () => { conn.socket.end(encodeNativeHookAck(true)); },
+      refuse: (flushed) => { conn.socket.write(encodeNativeHookAck(false), flushed); },
+      close: () => this.#destroyConnection(conn),
+    });
+    conn.native = { family: "hook", record, delivery };
+    this.#leaveIntake(conn);
+
+    if (decoded.kind === "claude-status-line") {
+      const deliverTitle = record.claudeStatusLineOwner;
+      const { observation } = decoded;
+      delivery.deliverStatusLine(deliverTitle === undefined ? undefined : () => {
+        try {
+          void Promise.resolve(deliverTitle(observation)).catch(() => undefined);
+        } catch {
+          // A throwing display consumer cannot change lifecycle or Pi state.
+        }
+      });
+      return;
+    }
+
+    delivery.deliver({
+      deliver: () => {
+        try {
+          if (decoded.kind === "event") record.handlers.onEvent(decoded.event);
+          else record.handlers.onFailure(decoded.failure);
+        } catch {
+          // Contained: a throwing consumer never crashes the native process or the broker.
+        }
+        if (decoded.kind === "event") this.#deliverClaudeInboxAnnouncement(record, decoded);
+        if (decoded.kind === "event") this.#deliverWindowsClaudeDaemonInboxAnnouncement(record, decoded);
+      },
+      refused: () => {
+        // The delivery is discarded, so this exact current source has a known
+        // host-local observation loss. The callback carries no event data and is
+        // never a wire value.
+        try {
+          record.handlers.onFailure({ backend: record.backend, reason: "delivery-refused" });
+        } catch {
+          // Contained: a throwing consumer cannot change the refusal or Pi state.
+        }
+      },
+    });
+  }
+
+  /** An admitted native connection leaves the shared pre-auth pool and its deadline. */
+  #leaveIntake(conn: ConnectionState): void {
     if (conn.authTimer) {
       clearTimeout(conn.authTimer);
       conn.authTimer = undefined;
@@ -2658,60 +2563,6 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       conn.pending = false;
       this.#unauthCount -= 1;
     }
-
-    if (decoded.kind === "claude-status-line") {
-      const deliverTitle = record.claudeStatusLineOwner;
-      if (deliverTitle === undefined || this.#claudeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES
-        || record.activeStatusLineDeliveries >= MAX_CLAUDE_STATUS_LINE_DELIVERIES_PER_SOURCE) {
-        // Keep a single cutoff on this authenticated source. No callback
-        // runs over budget, and an older sample in flight cannot restore a
-        // model after the broker missed a possible change.
-        if (deliverTitle !== undefined) record.statusLineLossAt = nativeHookMonotonicMs();
-        // No owner or no display capacity: close without taking a lifecycle
-        // delivery or refusal slot and without an onFailure notification.
-        this.#destroyConnection(conn);
-        return;
-      }
-      conn.nativeSlotted = "claude-status-line";
-      this.#claudeStatusLineDeliveries += 1;
-      record.activeStatusLineDeliveries += 1;
-      try {
-        void Promise.resolve(deliverTitle(decoded.observation)).catch(() => undefined);
-      } catch {
-        // A throwing display consumer cannot change lifecycle or Pi state.
-      }
-      this.#sendNativeHookAck(conn, true);
-      return;
-    }
-
-    if (!this.#reserveNativeHookSlot(record)) {
-      // Authenticated but over the separate post-auth native bound. The
-      // delivery is discarded, so this exact current source has a known
-      // host-local observation loss: report it once through the callback-only
-      // closed reason, then still answer the fixed rejection. The callback
-      // carries no event data, is never a wire value, and a throwing consumer
-      // is contained without accepting the discarded delivery.
-      try {
-        record.handlers.onFailure({ backend: record.backend, reason: "delivery-refused" });
-      } catch {
-        // Contained: a throwing consumer cannot change the refusal or Pi state.
-      }
-      this.#refuseNativeHookDelivery(conn);
-      return;
-    }
-    conn.nativeSlotted = "hook";
-    try {
-      if (decoded.kind === "event") record.handlers.onEvent(decoded.event);
-      else record.handlers.onFailure(decoded.failure);
-    } catch {
-      // Contained: a throwing consumer never crashes the native process or the broker.
-    }
-    if (decoded.kind === "event") this.#deliverClaudeInboxAnnouncement(record, decoded);
-    if (decoded.kind === "event") this.#deliverWindowsClaudeDaemonInboxAnnouncement(record, decoded);
-    // The callback is never invoked twice on this connection. A release inside
-    // the callback may already have destroyed the socket, in which case the ACK
-    // is simply skipped.
-    this.#sendNativeHookAck(conn, true);
   }
 
   /**
@@ -2799,100 +2650,6 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
   }
 
   /**
-   * Counts one authenticated refusal until its fixed ACK is flushed and the
-   * socket destroyed. The separate cap means a half-open client that never
-   * sends FIN cannot retain refused sockets outside both admission pools, and
-   * the Pi listener never accumulates unbounded refusal descriptors/timers.
-   */
-  #refuseNativeHookDelivery(conn: ConnectionState): void {
-    if (conn.destroyed || conn.superseded) return;
-    if (this.#nativeRefusedConnections >= MAX_NATIVE_HOOK_REFUSED_CONNECTIONS) {
-      // Prompt refusal at the refusal bound: no ACK, no lingering socket.
-      this.#destroyConnection(conn);
-      return;
-    }
-    this.#nativeRefusedConnections += 1;
-    conn.nativeRefused = true;
-    this.#sendNativeHookAck(conn, false);
-  }
-
-  /** Idempotently frees a counted native admission refusal. */
-  #releaseNativeRefused(conn: ConnectionState): void {
-    if (!conn.nativeRefused) return;
-    conn.nativeRefused = false;
-    if (this.#nativeRefusedConnections > 0) this.#nativeRefusedConnections -= 1;
-  }
-
-  #reserveNativeHookSlot(record: NativeHookSourceRecord): boolean {
-    const limit = nativeHookDeliveryLimitForTests ?? MAX_NATIVE_HOOK_DELIVERIES;
-    if (limit < 1
-      || this.#nativeDeliveries >= limit
-      || record.activeDeliveries >= MAX_NATIVE_HOOK_DELIVERIES_PER_SOURCE) return false;
-    this.#nativeDeliveries += 1;
-    record.activeDeliveries += 1;
-    return true;
-  }
-
-  /** Idempotently frees a native delivery slot; never touches Pi state. */
-  #releaseNativeHookSlot(conn: ConnectionState): void {
-    const slot = conn.nativeSlotted;
-    if (slot === undefined) return;
-    conn.nativeSlotted = undefined;
-    const record = conn.native;
-    if (slot === "claude-status-line") {
-      if (record && record.activeStatusLineDeliveries > 0) record.activeStatusLineDeliveries -= 1;
-      if (this.#claudeStatusLineDeliveries > 0) this.#claudeStatusLineDeliveries -= 1;
-      return;
-    }
-    if (record && record.activeDeliveries > 0) record.activeDeliveries -= 1;
-    if (this.#nativeDeliveries > 0) this.#nativeDeliveries -= 1;
-  }
-
-  /** Writes one fixed-size ACK and bounds how long the one-shot socket may linger. */
-  #sendNativeHookAck(conn: ConnectionState, accepted: boolean): void {
-    if (conn.destroyed || conn.superseded) {
-      this.#releaseNativeRefused(conn);
-      return;
-    }
-    const ack: NativeHookAckFrame = { version: 1, type: "native_hook_ack", accepted };
-    let frame: string;
-    try {
-      frame = encodeNativeHookFrame(ack);
-    } catch {
-      this.#destroyConnection(conn);
-      return;
-    }
-    if (!accepted) {
-      // Refusal is bounded separately: flush the fixed ACK, then destroy
-      // promptly. A write callback normally runs as soon as the tiny frame is
-      // flushed; the short timer is only a fallback for a stuck transport.
-      if (conn.nativeCloseTimer) clearTimeout(conn.nativeCloseTimer);
-      conn.nativeCloseTimer = setTimeout(
-        () => this.#destroyConnection(conn),
-        NATIVE_HOOK_REFUSED_CLOSE_TIMEOUT_MS,
-      );
-      conn.nativeCloseTimer.unref?.();
-      try {
-        conn.socket.write(frame, () => this.#destroyConnection(conn));
-      } catch {
-        this.#destroyConnection(conn);
-      }
-      return;
-    }
-    try {
-      // `end` flushes the fixed ACK and then closes this one-shot socket; no
-      // source data is echoed and no further frame is accepted.
-      conn.socket.end(frame);
-    } catch {
-      this.#destroyConnection(conn);
-      return;
-    }
-    if (conn.nativeCloseTimer) clearTimeout(conn.nativeCloseTimer);
-    conn.nativeCloseTimer = setTimeout(() => this.#destroyConnection(conn), NATIVE_HOOK_CLOSE_TIMEOUT_MS);
-    conn.nativeCloseTimer.unref?.();
-  }
-
-  /**
    * Authenticates one native MCP hello. Every refusal (unknown, released,
    * stale generation, wrong or cross-family token, backend mismatch, a legacy
    * non-Codex lane already live or already spent, a Codex lane at its
@@ -2900,16 +2657,15 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
    * bound (an exactly authenticated hello there gets one capacity frame), a Pi
    * registration with the same id) is a
    * silent close that touches no record and never reaches the endpoint. Only
-   * success leaves the pre-auth pool, binds `conn.mcp`, and writes `ready`.
+   * success leaves the pre-auth pool, binds `conn.native`, and writes `ready`.
    */
   #onNativeMcpHello(conn: ConnectionState, hello: NativeMcpHelloFrame): void {
-    if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.native !== undefined
-      || conn.mcp !== undefined || conn.review !== undefined) {
+    if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.native !== undefined) {
       this.#destroyConnection(conn);
       return;
     }
     const record = this.#nativeMcpSources.get(hello.instanceId);
-    if (!record || record.released) {
+    if (!record || record.deliveries.revoked) {
       this.#destroyConnection(conn);
       return;
     }
@@ -2927,60 +2683,20 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       this.#destroyConnection(conn);
       return;
     }
-    if (record.backend === "codex") {
-      // #839: the native Codex CLI runs one stdio server per loaded thread, so
-      // a Codex lane admits further authenticated connections, within fixed
-      // bounds. None takes over another: each serves only calls naming the
-      // owner's bound root thread, and the live connections are untouched.
-      if (record.codexContinuity) {
-        // An opted-in Codex lane keeps the concurrent bound (answered with the
-        // retryable capacity frame) but has no lifetime admission budget, so a
-        // live thread's relay can keep replacing a lost connection.
-        if (record.connections.size >= MAX_NATIVE_MCP_CODEX_CONNECTIONS) {
-          this.#refuseNativeMcpAtCapacity(conn);
-          return;
-        }
-      } else if (record.connections.size >= MAX_NATIVE_MCP_CODEX_CONNECTIONS
-        || record.admissions >= MAX_NATIVE_MCP_CODEX_ADMISSIONS) {
-        this.#destroyConnection(conn);
-        return;
-      }
-    } else if (record.claudeContinuity) {
-      // #911: an opted-in Claude lane admits further authenticated connections
-      // (another Agents-view relay, or a relay replacing its lost connection)
-      // up to a fixed concurrent bound. A connection at the bound is refused;
-      // the live ones are never evicted or disturbed.
-      if (record.connections.size >= MAX_NATIVE_MCP_CLAUDE_CONTINUITY_CONNECTIONS) {
-        this.#refuseNativeMcpAtCapacity(conn);
-        return;
-      }
-    } else if (record.active !== undefined || record.spent) {
-      // First authenticated connection wins for the registration's lifetime:
-      // a second valid hello never takes over, and a closed lane is never
-      // re-admitted. The live connection is untouched.
+    const delivery = record.deliveries.admit({
+      reply: (frame, outcome) => this.#writeNativeMcpFrame(conn, encodeNativeMcpReply(frame, outcome)),
+      close: () => this.#destroyConnection(conn),
+    });
+    if (delivery === "capacity") {
+      this.#refuseNativeMcpAtCapacity(conn);
+      return;
+    }
+    if (delivery === "refused") {
       this.#destroyConnection(conn);
       return;
     }
-    if (conn.authTimer) {
-      clearTimeout(conn.authTimer);
-      conn.authTimer = undefined;
-    }
-    if (conn.pending) {
-      conn.pending = false;
-      this.#unauthCount -= 1;
-    }
-    conn.mcp = {
-      record,
-      reader: new NativeMcpFrameReader(MAX_NATIVE_MCP_REQUEST_FRAME_BYTES),
-      lastSeq: 0,
-      inFlight: new Map(),
-      closed: false,
-      identity: Object.freeze({}),
-    };
-    record.active = conn;
-    record.spent = true;
-    record.connections.add(conn);
-    record.admissions += 1;
+    this.#leaveIntake(conn);
+    conn.native = { family: "mcp", delivery };
     this.#writeNativeMcpFrame(conn, encodeNativeMcpServerFrame({ version: 1, type: "native_mcp_ready" }));
   }
 
@@ -3002,156 +2718,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
   }
 
-  /** Bounded post-auth framing; overflow or invalid UTF-8 closes the lane. */
-  #onNativeMcpData(conn: ConnectionState, chunk: Buffer): void {
-    const mcp = conn.mcp;
-    if (!mcp || mcp.closed || conn.destroyed) return;
-    const result = mcp.reader.push(chunk, (line) => this.#onNativeMcpLine(conn, mcp, line));
-    if (result === "overflow" || result === "invalid_utf8") this.#destroyConnection(conn);
-  }
-
-  /** One authenticated relay frame; false stops reading this chunk. */
-  #onNativeMcpLine(conn: ConnectionState, mcp: NativeMcpConnectionState, line: string): boolean {
-    if (mcp.closed || conn.destroyed || mcp.record.released) return false;
-    let frame: ReturnType<typeof decodeNativeMcpClientFrame>;
-    try {
-      frame = decodeNativeMcpClientFrame(line);
-    } catch {
-      frame = undefined;
-    }
-    if (frame === undefined
-      || (mcp.record.backend !== "claude" && frame.type === "native_mcp_request" && frame.op === "call"
-        && frame.toolUseId !== undefined)
-      || (mcp.record.backend !== "codex" && frame.type === "native_mcp_request" && frame.op === "call"
-        && frame.threadId !== undefined)) {
-      // Malformed, unknown, or extra-field frames are protocol violations. The
-      // Claude tool-use matching key (#682) is such an extra field on any other
-      // backend's lane, exactly as before it existed, and so is the Codex
-      // thread matching key (#839) on any non-Codex lane.
-      this.#destroyConnection(conn);
-      return false;
-    }
-    if (frame.type === "native_mcp_cancel") {
-      if (frame.seq > mcp.lastSeq) {
-        // Cancelling a request that was never sent is a violation.
-        this.#destroyConnection(conn);
-        return false;
-      }
-      // A cancel crossing its response is normal and changes nothing.
-      const entry = mcp.inFlight.get(frame.seq);
-      if (entry && !entry.cancelled) {
-        entry.cancelled = true;
-        abortQuietly(entry.controller);
-      }
-      return !mcp.closed && !conn.destroyed;
-    }
-    if (frame.seq <= mcp.lastSeq) {
-      // Correlation numbers are strictly increasing and never reused.
-      this.#destroyConnection(conn);
-      return false;
-    }
-    mcp.lastSeq = frame.seq;
-    const limit = nativeMcpInFlightLimitForTests ?? MAX_NATIVE_MCP_IN_FLIGHT;
-    if (mcp.inFlight.size >= MAX_NATIVE_MCP_IN_FLIGHT_PER_CONNECTION || this.#nativeMcpInFlight >= limit) {
-      // Refused before delivery: the endpoint is never called for this seq.
-      this.#sendNativeMcpResponse(conn, { version: 1, type: "native_mcp_response", seq: frame.seq, outcome: "error", code: "busy" });
-      return !mcp.closed && !conn.destroyed;
-    }
-    this.#dispatchNativeMcp(conn, mcp, frame);
-    return !mcp.closed && !conn.destroyed;
-  }
-
-  /** Calls the endpoint exactly once for one admitted request; never retried. */
-  #dispatchNativeMcp(conn: ConnectionState, mcp: NativeMcpConnectionState, frame: NativeMcpRequestFrame): void {
-    const entry: NativeMcpInFlight = { controller: new AbortController(), cancelled: false, slotReleased: false };
-    mcp.inFlight.set(frame.seq, entry);
-    this.#nativeMcpInFlight += 1;
-    const endpoint = mcp.record.endpoint;
-    const signal = entry.controller.signal;
-    let promise: Promise<unknown>;
-    try {
-      promise = Promise.resolve(frame.op === "list"
-        ? endpoint.listTools({ signal })
-        // Only the validated name, the freshly decoded arguments object, and
-        // the optional validated matching key of the lane's backend (a Claude
-        // tool-use id, #682, or a Codex thread id, #839; never authority) cross;
-        // the endpoint owns that object from here on.
-        : endpoint.callTool({
-          name: frame.name,
-          arguments: frame.arguments,
-          ...(frame.toolUseId === undefined ? {} : { toolUseId: frame.toolUseId }),
-          ...(frame.threadId === undefined ? {} : { threadId: frame.threadId }),
-          signal,
-        }));
-    } catch (error) {
-      promise = Promise.reject(error);
-    }
-    promise.then(
-      (value) => this.#settleNativeMcp(conn, mcp, frame, entry, { settled: "value", value }),
-      () => this.#settleNativeMcp(conn, mcp, frame, entry, { settled: "failed" }),
-    );
-  }
-
-  /** Answers one settled endpoint call, unless its lane closed meanwhile (then the result is dropped). */
-  #settleNativeMcp(
-    conn: ConnectionState,
-    mcp: NativeMcpConnectionState,
-    frame: NativeMcpRequestFrame,
-    entry: NativeMcpInFlight,
-    outcome: { readonly settled: "value"; readonly value: unknown } | { readonly settled: "failed" },
-  ): void {
-    // The owner's work is over: only now does the broker-wide slot return,
-    // whether or not the lane is still open to hear the answer.
-    if (!entry.slotReleased) {
-      entry.slotReleased = true;
-      if (this.#nativeMcpInFlight > 0) this.#nativeMcpInFlight -= 1;
-    }
-    if (mcp.inFlight.get(frame.seq) !== entry) return;
-    mcp.inFlight.delete(frame.seq);
-    if (mcp.closed || conn.destroyed || mcp.record.released) return;
-    const seq = frame.seq;
-    const error = (code: "unknown_tool" | "failed" | "result_too_large"): NativeMcpResponseFrame =>
-      ({ version: 1, type: "native_mcp_response", seq, outcome: "error", code });
-    let response: NativeMcpResponseFrame;
-    if (outcome.settled === "failed") {
-      response = error("failed");
-    } else if (frame.op === "list") {
-      response = Array.isArray(outcome.value)
-        ? { version: 1, type: "native_mcp_response", seq, outcome: "result", result: { tools: outcome.value } }
-        : error("failed");
-    } else if (outcome.value === undefined) {
-      response = error("unknown_tool");
-    } else if (typeof outcome.value === "object" && outcome.value !== null && !Array.isArray(outcome.value)) {
-      response = { version: 1, type: "native_mcp_response", seq, outcome: "result", result: outcome.value as Record<string, unknown> };
-    } else {
-      response = error("failed");
-    }
-    let encoded: string;
-    try {
-      encoded = encodeNativeMcpServerFrame(response);
-    } catch (encodeError) {
-      // An oversized completed call is reported as such (it ran); anything
-      // else unencodable, and any oversized list, is a plain failure.
-      const tooLarge = encodeError instanceof RangeError && frame.op === "call" && response.outcome === "result";
-      encoded = encodeNativeMcpServerFrame(error(tooLarge ? "result_too_large" : "failed"));
-    }
-    this.#writeNativeMcpFrame(conn, encoded);
-  }
-
-  #sendNativeMcpResponse(conn: ConnectionState, response: NativeMcpResponseFrame): void {
-    let encoded: string;
-    try {
-      encoded = encodeNativeMcpServerFrame(response);
-    } catch {
-      this.#destroyConnection(conn);
-      return;
-    }
-    this.#writeNativeMcpFrame(conn, encoded);
-  }
-
   /** Writes one frame; a relay that stops reading past the outbound bound is closed. */
   #writeNativeMcpFrame(conn: ConnectionState, frame: string): void {
-    if (conn.destroyed || conn.mcp === undefined || conn.mcp.closed) return;
+    if (conn.destroyed) return;
     // Queue UTF-8 bytes, never a string: net.Socket counts a queued string in
     // UTF-16 code units, so the byte cap would undercount multibyte replies.
     const bytes = Buffer.from(frame, "utf8");
@@ -3173,7 +2742,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
    * with the same id) is a silent close that touches no record and never reaches
    * the host callback — exactly like the other families, so a bad probe cannot
    * disturb a valid row. Only success leaves the pre-auth pool, binds
-   * `conn.review`, and may produce one answer frame.
+   * `conn.native`, and may produce one answer frame.
    *
    * There is deliberately NO timer on the held answer: the provider's own
    * command-hook timeout (or the user pressing Esc) is what ends a wait the
@@ -3186,8 +2755,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     conn: ConnectionState,
     frame: Pick<NativeReviewBootstrap, "instanceId" | "generation" | "token" | "backend">,
   ): NativeReviewSourceRecord | undefined {
-    if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.native !== undefined
-      || conn.mcp !== undefined) {
+    if (conn.authed || conn.registration !== undefined || conn.nativeHandled || conn.native !== undefined) {
       // A Pi-authenticated socket can never switch families, and one connection
       // carries at most one review request.
       this.#destroyConnection(conn);
@@ -3195,7 +2763,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     }
     conn.nativeHandled = true;
     const record = this.#nativeReviewSources.get(frame.instanceId);
-    if (!record || record.released) {
+    if (!record || record.deliveries.revoked) {
       this.#destroyConnection(conn);
       return undefined;
     }
@@ -3231,7 +2799,7 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     } catch {
       // The ACK acknowledges only authenticated receipt, not capture.
     }
-    if (conn.destroyed || record.released) {
+    if (conn.destroyed || record.deliveries.revoked) {
       this.#destroyConnection(conn);
       return;
     }
@@ -3251,280 +2819,45 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // Native review authentication is committed only on this separate marker.
     // It does not set `conn.authed`, bind a Pi registration, or become any
     // record's active connection.
-    const entry: NativeReviewConnectionState = {
-      record,
-      controller: new AbortController(),
-      answered: false,
-      slotted: false,
-      handlerSettled: false,
-      closed: false,
-    };
-    conn.review = entry;
-    if (!this.#reserveNativeReviewSlot(record)) {
-      // Admitted nowhere: this request is refused before it can hold anything.
-      // The intake slot and the pre-auth deadline deliberately STAY armed here, so
-      // a peer that leaves the small `busy` refusal unread — or leaves its socket
-      // half-open — is still bounded by the existing bounded intake pool and its
-      // deadline instead of drifting outside both limits. Nothing was reviewed:
-      // the closed `busy` code tells the relay this turn was not reviewed, and the
-      // refusal's flush callback destroys the socket the moment it has gone out.
-      this.#answerNativeReview(conn, entry, { version: 1, type: "native_review_error", code: "busy" });
-      return;
-    }
-    entry.slotted = true;
-    // Only an ADMITTED request leaves the bounded intake pool, and only now:
-    // admission is decided before the accounting that made it reachable is given
-    // up, so a request is never counted by neither limit.
-    if (conn.authTimer) {
-      clearTimeout(conn.authTimer);
-      conn.authTimer = undefined;
-    }
-    if (conn.pending) {
-      conn.pending = false;
-      this.#unauthCount -= 1;
-    }
+    const delivery = record.deliveries.open({
+      // Only an ADMITTED request leaves the bounded intake pool, so a request is
+      // never counted by neither limit.
+      admitted: () => this.#leaveIntake(conn),
+      write: (frame, flushed) => { conn.socket.write(frame, flushed); },
+      end: (frame) => { conn.socket.end(frame); },
+      close: () => this.#destroyConnection(conn),
+    });
+    conn.native = { family: "review", record, delivery };
     // The complete request — reviewed text included — was already decoded and
-    // authenticated above: the pre-auth deadline is cleared and the slot reserved
-    // only for a whole line, so no partial request can hold either.
-    this.#startNativeReview(conn, entry, decoded.request);
-  }
-
-  /**
-   * Invokes the host's review callback exactly once for one fully decoded and
-   * authenticated request. Only the closed, sanitized request crosses: never the
-   * token, the generation, the routing id, or any provider field the decoder
-   * dropped.
-   */
-  #startNativeReview(conn: ConnectionState, entry: NativeReviewConnectionState, request: NativeReviewRequest): void {
-    if (conn.destroyed || conn.superseded || entry.answered || entry.record.released) {
-      // The host was never reached, so no host work is abandoned and the
-      // reserved slot returns now instead of waiting on a promise that will
-      // never settle.
-      this.#releaseNativeReviewSlot(entry);
-      return;
-    }
-    const signal = entry.controller.signal;
-    // An async wrapper always yields a fresh native promise owned by this
-    // broker: a synchronous throw, a rejected promise, or a returned promise
-    // or thenable whose own `then` accessor throws all become a rejection of
-    // that wrapper (the resolve procedure catches the accessor), so attaching
-    // the callbacks below can never throw out of the socket callback.
-    const record = entry.record;
-    const promise: Promise<NativeReviewVerdict> = (async () => record.onReviewRequest(request, signal))();
-    promise.then(
-      // Both fulfillment callbacks are guarded. Their return value is
-      // deliberately not awaited, so anything thrown from inside one would
-      // otherwise surface as an unhandled rejection and could take the host
-      // process down over one row's misbehaving review callback.
-      (verdict) => {
-        try {
-          this.#settleNativeReview(conn, entry, { settled: "value", verdict });
-        } catch {
-          this.#answerNativeReview(conn, entry, { version: 1, type: "native_review_error", code: "failed" });
-          this.#destroyConnection(conn);
-        }
-      },
-      () => {
-        try {
-          this.#settleNativeReview(conn, entry, { settled: "failed" });
-        } catch {
-          this.#destroyConnection(conn);
-        }
-      },
-    );
-  }
-
-  /** Per-source and broker-wide admission for one held native review request. */
-  #reserveNativeReviewSlot(record: NativeReviewSourceRecord): boolean {
-    const limit = nativeReviewInFlightLimitForTests ?? MAX_NATIVE_REVIEW_REQUESTS;
-    if (limit < 1
-      || this.#nativeReviewInFlight >= limit
-      || record.activeRequests >= MAX_NATIVE_REVIEW_REQUESTS_PER_SOURCE) return false;
-    this.#nativeReviewInFlight += 1;
-    record.activeRequests += 1;
-    return true;
-  }
-
-  /** Idempotently frees one native review slot; never touches Pi or other-family state. */
-  #releaseNativeReviewSlot(entry: NativeReviewConnectionState): void {
-    if (!entry.slotted) return;
-    entry.slotted = false;
-    if (entry.record.activeRequests > 0) entry.record.activeRequests -= 1;
-    if (this.#nativeReviewInFlight > 0) this.#nativeReviewInFlight -= 1;
-  }
-
-  /**
-   * Answers one settled review request, unless its connection closed or its
-   * source was released meanwhile (then the verdict is dropped: the provider
-   * hook is already gone, and a late block must never be queued for a later
-   * turn). A rejected, thrown, or malformed verdict is the closed `failed`
-   * code — contained, never a crash, and never a block.
-   */
-  #settleNativeReview(
-    conn: ConnectionState,
-    entry: NativeReviewConnectionState,
-    outcome: { readonly settled: "value"; readonly verdict: NativeReviewVerdict } | { readonly settled: "failed" },
-  ): void {
-    // The host's work is over, but an admitted slot is only returned once its
-    // reply has also left the socket: a peer that never reads a verdict must keep
-    // counting against this family's own bound rather than accumulating unread
-    // replies and descriptors outside every limit. When the socket is already gone
-    // there is no reply left to drain, so the slot returns now.
-    entry.handlerSettled = true;
-    const settle = outcome.settled === "value" ? takeNativeReviewHandoff(outcome.verdict) : undefined;
-    if (entry.closed || conn.destroyed || conn.superseded || entry.record.released) {
-      settle?.("not-written");
-      this.#releaseNativeReviewSlot(entry);
-      return;
-    }
-    if (entry.answered) return;
-    if (outcome.settled === "failed") {
-      this.#answerNativeReview(conn, entry, { version: 1, type: "native_review_error", code: "failed" });
-      return;
-    }
-    let verdict: NativeReviewVerdict | undefined;
-    try {
-      // A RESOLVED verdict is still caller-supplied data: a throwing `action` or
-      // `reason` getter must become the closed `failed` code, never an exception
-      // escaping this fulfillment callback.
-      verdict = parseNativeReviewVerdict(outcome.verdict);
-    } catch {
-      verdict = undefined;
-    }
-    if (verdict === undefined) {
-      settle?.("not-written");
-      this.#answerNativeReview(conn, entry, { version: 1, type: "native_review_error", code: "failed" });
-      return;
-    }
-    this.#answerNativeReview(conn, entry, {
-      version: 1,
-      type: "native_review_response",
-      action: verdict.action,
-      ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
-      ...(verdict.userMessage === undefined ? {} : { userMessage: verdict.userMessage }),
-    }, settle);
-  }
-
-  /** Writes this connection's ONE answer frame and ends it. Never a second frame. */
-  #answerNativeReview(
-    conn: ConnectionState,
-    entry: NativeReviewConnectionState,
-    frame: NativeReviewServerFrame,
-    settle?: Handoff,
-  ): void {
-    if (entry.answered || conn.destroyed || conn.superseded) return;
-    entry.answered = true;
-    let encoded: string;
-    try {
-      encoded = encodeNativeReviewServerFrame(frame);
-    } catch {
-      settle?.("not-written");
-      settle = undefined;
-      // A verdict that cannot fit its own bound is a failed review, never a
-      // truncated frame and never a block.
-      try {
-        encoded = encodeNativeReviewServerFrame({ version: 1, type: "native_review_error", code: "failed" });
-      } catch {
-        this.#destroyConnection(conn);
-        return;
-      }
-    }
-    try {
-      if (frame.type === "native_review_error" && frame.code === "busy") {
-        // A refusal was never admitted, so it must not linger holding a socket
-        // outside both limits: write the small frame and destroy the connection as
-        // soon as it has flushed. Until that flush lands the connection is still
-        // inside the bounded intake pool and still under the pre-auth deadline, so
-        // an unread refusal is bounded twice over rather than not at all.
-        conn.socket.write(encoded, () => this.#destroyConnection(conn));
-        return;
-      }
-      if (settle) {
-        entry.receipt = { expected: createHash("sha256").update(encoded).digest(), settle };
-        conn.socket.write(encoded);
-      } else conn.socket.end(encoded);
-    } catch {
-      this.#destroyConnection(conn);
-      return;
-    }
-    // This timer bounds only an ANSWERED socket that lingers half-closed; it is
-    // never a deadline on the held verdict, which the provider's own hook
-    // timeout governs.
-    if (conn.nativeCloseTimer) clearTimeout(conn.nativeCloseTimer);
-    conn.nativeCloseTimer = setTimeout(() => this.#destroyConnection(conn), NATIVE_HOOK_CLOSE_TIMEOUT_MS);
-    conn.nativeCloseTimer.unref?.();
-  }
-
-  /**
-   * Idempotently observes one native review connection's close.
-   *
-   * Two independent lifetimes end here:
-   *
-   * - **Cancellation.** The host's signal is aborted ONLY while its review is
-   *   still in flight. Once the handler has settled, the socket is merely
-   *   delivering a reply, and closing it must not look like cancellation: a host
-   *   callback that registered an abort listener would otherwise be told to
-   *   abandon a review it already decided, with no way to tell that signal apart
-   *   from a real cancellation.
-   * - **Admission.** An admitted slot returns only when BOTH the handler has
-   *   settled and the socket has closed. If the handler is still running, aborting
-   *   cannot prove the host stopped, so the slot stays counted until that promise
-   *   settles; if the handler has settled, this close is the last half of the
-   *   reply's lifecycle and frees the slot now.
-   */
-  #closeNativeReviewLane(conn: ConnectionState): void {
-    const entry = conn.review;
-    if (!entry || entry.closed) return;
-    entry.closed = true;
-    entry.receipt?.settle("uncertain");
-    if (!entry.slotted) return;
-    if (entry.handlerSettled) this.#releaseNativeReviewSlot(entry);
-    else if (!entry.controller.signal.aborted) abortQuietly(entry.controller);
+    // authenticated above, so no partial request can hold a slot. Only the
+    // closed, sanitized request crosses: never the token, the generation, the
+    // routing id, or any provider field the decoder dropped.
+    delivery.start(decoded.request);
   }
 
   /** Idempotent native review revocation: closes held sockets and aborts in-flight work. */
   #releaseNativeReviewSource(record: NativeReviewSourceRecord): void {
-    if (record.released) return;
-    record.released = true;
+    if (!record.deliveries.revoke()) return;
     if (this.#nativeReviewSources.get(record.instanceId) === record) {
       this.#nativeReviewSources.delete(record.instanceId);
     }
     // Every held request of this exact launch is destroyed silently: its host
     // signal is aborted, its late verdict is dropped, and a later request line
     // with the same token is a stale close. No queue, replay, or retry.
-    for (const conn of [...this.#connections]) {
-      if (conn.review?.record === record) this.#destroyConnection(conn);
-    }
+    this.#destroyNativeConnections(record);
   }
 
-  /**
-   * Idempotently closes one native MCP lane: aborts every in-flight endpoint
-   * signal, detaches response delivery, and leaves the registration spent.
-   * Broker-wide slots are NOT returned here: an endpoint may be slow to honor
-   * its abort, so each slot stays counted until that endpoint promise settles
-   * (see #settleNativeMcp), and a later lane cannot exceed the global bound
-   * while the old owner work is still running. Late results are dropped.
-   */
-  #closeNativeMcpLane(conn: ConnectionState): void {
-    const mcp = conn.mcp;
-    if (!mcp || mcp.closed) return;
-    mcp.closed = true;
-    const pending = [...mcp.inFlight.values()];
-    mcp.inFlight.clear();
-    mcp.record.connections.delete(conn);
-    if (mcp.record.active === conn) {
-      // A Codex (#839) or Claude continuity (#911) lane's newest remaining
-      // open connection, if any.
-      let newest: ConnectionState | undefined;
-      for (const other of mcp.record.connections) newest = other;
-      mcp.record.active = newest;
+  /** Destroys every connection one hook or review registration authenticated, oldest socket first. */
+  #destroyNativeConnections(record: NativeHookSourceRecord | NativeReviewSourceRecord): void {
+    for (const conn of [...this.#connections]) {
+      if (conn.native !== undefined && conn.native.family !== "mcp" && conn.native.record === record) {
+        this.#destroyConnection(conn);
+      }
     }
-    for (const entry of pending) abortQuietly(entry.controller);
   }
 
   #onHello(conn: ConnectionState, hello: SessionHostHello): void {
-    if (conn.authed || conn.nativeHandled || conn.native !== undefined || conn.mcp !== undefined
-      || conn.review !== undefined) {
+    if (conn.authed || conn.nativeHandled || conn.native !== undefined) {
       // A repeated hello is a protocol violation, never a re-authentication. A
       // native-authenticated/one-shot socket must also never enter the Pi
       // family, even if a later dispatch path reaches this handler.
@@ -4541,16 +3874,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       clearTimeout(conn.authTimer);
       conn.authTimer = undefined;
     }
-    if (conn.nativeCloseTimer) {
-      clearTimeout(conn.nativeCloseTimer);
-      conn.nativeCloseTimer = undefined;
-    }
-    // Native delivery slots and bounded refusal accounting are independent of
-    // the Pi connection lifecycle; free both before tearing the socket down.
-    this.#releaseNativeHookSlot(conn);
-    this.#releaseNativeRefused(conn);
-    this.#closeNativeMcpLane(conn);
-    this.#closeNativeReviewLane(conn);
+    // A native delivery is independent of the Pi connection lifecycle; its owner
+    // settles this close before the socket is torn down.
+    conn.native?.delivery.close();
     try {
       conn.socket.destroy();
     } catch {
@@ -4564,19 +3890,9 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
       clearTimeout(conn.authTimer);
       conn.authTimer = undefined;
     }
-    if (conn.nativeCloseTimer) {
-      clearTimeout(conn.nativeCloseTimer);
-      conn.nativeCloseTimer = undefined;
-    }
-    // A native one-shot close is normal after its ACK and never becomes a
-    // failure or a Pi disconnect callback. Free only its separate slot and
-    // refusal accounting.
-    this.#releaseNativeHookSlot(conn);
-    this.#releaseNativeRefused(conn);
-    // A native MCP lane that closes for any reason aborts its in-flight work.
-    this.#closeNativeMcpLane(conn);
-    // A held native review request whose socket closed aborts its host signal.
-    this.#closeNativeReviewLane(conn);
+    // A native close never becomes a failure or a Pi disconnect callback; its
+    // owner decides what it frees, aborts, or still keeps counted.
+    conn.native?.delivery.close();
     if (conn.pending && !conn.authed) {
       conn.pending = false;
       this.#unauthCount -= 1;
@@ -4608,19 +3924,14 @@ class LocalStatusBroker implements NativeReviewStatusBroker {
     // Any authenticated one-shot socket still owned by this launch is closed
     // silently. Its callback (if any) already ran synchronously; late frames and
     // late closes can never invoke another callback or mutate a valid row.
-    for (const conn of [...this.#connections]) {
-      if (conn.native === record) this.#destroyConnection(conn);
-    }
+    this.#destroyNativeConnections(record);
   }
 
   /** Idempotent native MCP revocation: closes the lane silently and aborts in-flight work. */
   #releaseNativeMcpSource(record: NativeMcpSourceRecord): void {
-    if (record.released) return;
-    record.released = true;
+    if (!record.deliveries.revoke()) return;
     if (this.#nativeMcpSources.get(record.instanceId) === record) this.#nativeMcpSources.delete(record.instanceId);
-    for (const conn of [...record.connections]) this.#destroyConnection(conn);
-    const active = record.active;
-    if (active) this.#destroyConnection(active);
+    record.deliveries.closeConnections();
   }
 
   #releaseRegistration(record: RegistrationRecord): void {

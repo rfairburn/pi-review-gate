@@ -2066,6 +2066,13 @@
       "reason": "Sidebar host application logging: writer coverage on Windows.",
       "invocations": [{ "job": "session-host-alpha.yml#windows-acceptance", "filter": "full" }]
     },
+    "tests/boundary-broker.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Native broker delivery lifetimes.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/domain-transcript.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Claude transcript read lifetime.",

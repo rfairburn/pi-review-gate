@@ -3124,6 +3124,13 @@
         { "job": "ci.yml#windows-shell", "filter": "full" }
       ]
     },
+    "tests/contract-recipient.test.ts": {
+      "triage": "a",
+      "reason": "Windows runs the full suite: Native peer recipient guards.",
+      "invocations": [
+        { "job": "ci.yml#windows-shell", "filter": "full" }
+      ]
+    },
     "tests/ownership-continuity.test.ts": {
       "triage": "a",
       "reason": "Windows runs the full suite: Claude conversation continuity and successor selection.",
